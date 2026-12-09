@@ -17,6 +17,7 @@ namespace LocalEgress
         private readonly bool startHidden;
         private Config cfg;
         private readonly string dataDir;
+        private readonly string floatingState;
 
         private TabControl tabs;
         private OverviewPanel ov;
@@ -53,6 +54,7 @@ namespace LocalEgress
             startHidden = hidden;
             cfg = Config.Load(true);
             dataDir = AppPaths.DataDir;
+            floatingState = Path.Combine(dataDir, "floating.state");
             Directory.CreateDirectory(dataDir);
 
             AutoScaleDimensions = new SizeF(96F, 96F);
@@ -103,6 +105,7 @@ namespace LocalEgress
             {
                 if (startHidden) { Hide(); }
                 RefreshStatus();
+                RestoreFloating();
             });
             FormClosing += new FormClosingEventHandler(OnClosing);
         }
@@ -552,11 +555,32 @@ namespace LocalEgress
             if (pausing) PauseFor(5); else ResumeNow();
         }
 
+        private void ShowFloating(bool on)
+        {
+            if (ov == null || ov.Meter == null) return;
+            if (fm == null || fm.IsDisposed) fm = new FloatingMeter(ov.Meter, Path.Combine(dataDir, "floating.pos"));
+            if (on && !fm.Visible) fm.Show();
+            if (!on && fm.Visible) fm.Hide();
+            try { File.WriteAllText(floatingState, on ? "1" : "0"); } catch { }
+        }
+
+        private void RestoreFloating()
+        {
+            bool on = true;
+            try
+            {
+                if (File.Exists(floatingState)) on = File.ReadAllText(floatingState).Trim() != "0";
+            }
+            catch { }
+            if (on) BeginInvoke(new Action(delegate { ShowFloating(true); }));
+        }
+
         private void ToggleFloat()
         {
             if (ov == null || ov.Meter == null) { Toast("网速采样尚未启动。", true); return; }
             if (fm == null || fm.IsDisposed) fm = new FloatingMeter(ov.Meter, Path.Combine(dataDir, "floating.pos"));
             fm.Toggle();
+            try { File.WriteAllText(floatingState, fm.Visible ? "1" : "0"); } catch { }
         }
 
         private void CopyExitIp()
