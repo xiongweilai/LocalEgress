@@ -11,3 +11,4 @@ config/*.bak_*
 .DS_Store
 Thumbs.db
 /LocalEgress/
+demo2.exe
