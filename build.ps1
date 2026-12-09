@@ -90,7 +90,13 @@ Write-Host '== GUI =='
 Compile 'winexe' (Join-Path $out 'LocalEgress.Gui.exe') @(
     (Join-Path $src 'Gui.cs'),
     (Join-Path $src 'NetKit.cs'),
-    (Join-Path $src 'OverviewPanel.cs')
+    (Join-Path $src 'OverviewPanel.cs'),
+    (Join-Path $src 'Theme.cs'),
+    (Join-Path $src 'Pages.cs'),
+    (Join-Path $src 'Safety.cs'),
+    (Join-Path $src 'FloatingMeter.cs'),
+    (Join-Path $src 'Quality.cs'),
+    (Join-Path $src 'Checks.cs')
 ) @(
     (Join-Path $net 'System.dll'),
     (Join-Path $net 'System.Core.dll'),

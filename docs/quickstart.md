@@ -65,6 +65,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\status.ps1
 
 Screenshot: [overview.png](overview.png).
 
+## 3.2 GUI 1.0.3 additions
+
+- **上游 / 设置** pages now use friendly names and hints; the upstream type is selected by value, so a `socks5` config always shows SOCKS5. An unknown value is shown as `（未知：x）` and is never silently rewritten.
+- **Save is reversible**: every apply takes a byte-exact snapshot and asks “网络是否正常？” with a 30-second countdown. Timeout, Esc or “立即恢复” restores the previous file and re-applies it.
+- **Timed pause**: tray menu `直连 5/15/30 分钟`; the overview page shows the countdown and a “恢复接管” button. The deadline survives a GUI restart.
+- **Floating meter**: tray menu `悬浮网速`; always-on-top, draggable, position remembered.
+- **质量** tab: samples through the local upstream every 30 s (24-hour timeline, outages, export report). Data: `data\upstream-quality-*.csv`.
+- **检查** tab: TUN / DNS fake-ip / exit-vs-direct / IPv6 leak / system proxy / DNS servers.
+
 ## 4. Verify
 
 ```powershell

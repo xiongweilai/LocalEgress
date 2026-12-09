@@ -404,6 +404,9 @@ namespace LocalEgress.Ui
             }
         }
 
+        /// <summary>The running speed meter (null before Start). Shared with FloatingMeter.</summary>
+        public SpeedMeter Meter { get { return _meter; } }
+
         /// <summary>Last successfully detected exit IP (empty when unknown). Handy for tray menu "复制 IP".</summary>
         public string ExitIp { get { return _lastExitIp; } }
 

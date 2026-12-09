@@ -3,8 +3,6 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
-using System.Net;
-using System.Net.NetworkInformation;
 using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
@@ -17,33 +15,54 @@ namespace LocalEgress
     {
         private readonly bool startHidden;
         private Config cfg;
+        private readonly string dataDir;
 
         private TabControl tabs;
         private OverviewPanel ov;
-        private MenuItem miCopyIp;
-        private string lastServiceRaw = "";
-        private TextBox txtHost, txtFallbacks, txtLogs;
-        private NumericUpDown numPort;
-        private ComboBox cmbType, cmbPreset, cmbMode;
-        private CheckBox chkIpv6, chkDisableV6;
+        private UpstreamPage upPage;
+        private SettingsPage setPage;
+        private QualityPanel quality;
+        private CheckPanel checks;
+        private TextBox txtLogs;
+        private Label toast;
+        private Panel statusBar;
+
+        private UpstreamMonitor monitor;
+        private PauseScheduler pause;
+        private FloatingMeter fm;
+
         private NotifyIcon tray;
+        private MenuItem miCopyIp;
+        private MenuItem miResume;
+        private Icon iconGreen, iconYellow, iconGray, iconRed;
+        private Color lastColor = Color.Empty;
+
         private System.Windows.Forms.Timer statusTimer;
         private System.Windows.Forms.Timer logTimer;
+        private System.Windows.Forms.Timer toastTimer;
+
         private bool exiting;
         private volatile bool refreshing;
         private volatile bool refreshingLogs;
-        private Icon iconGreen, iconYellow, iconGray, iconRed;
-        private Color lastColor = Color.Empty;
+        private string lastServiceRaw = "";
 
         public MainForm(bool hidden)
         {
             startHidden = hidden;
-            cfg = Config.Load();
+            cfg = Config.Load(true);
+            dataDir = AppPaths.DataDir;
+            Directory.CreateDirectory(dataDir);
+
+            Font = SystemFonts.MessageBoxFont;
             Text = "LocalEgress " + ReadVersion();
-            Width = 800;
-            Height = 580;
+            Width = 900;
+            Height = 640;
             StartPosition = FormStartPosition.CenterScreen;
             ShowInTaskbar = !hidden;
+
+            monitor = new UpstreamMonitor(dataDir);
+            ApplyMonitorConfig();
+            pause = new PauseScheduler(Path.Combine(dataDir, "pause.until"));
 
             BuildUi();
             iconGreen = MakeIcon(Color.FromArgb(46, 204, 113));
@@ -51,6 +70,15 @@ namespace LocalEgress
             iconGray = MakeIcon(Color.FromArgb(149, 165, 166));
             iconRed = MakeIcon(Color.FromArgb(196, 43, 28));
             BuildTray();
+
+            monitor.Start();
+            quality.Start();
+            pause.Elapsed += new EventHandler(delegate
+            {
+                RunElevated("start");
+                Toast("暂停结束，已恢复接管。", false);
+            });
+            pause.Start();
 
             statusTimer = new System.Windows.Forms.Timer();
             statusTimer.Interval = 3000;
@@ -61,6 +89,10 @@ namespace LocalEgress
             logTimer.Interval = 3000;
             logTimer.Tick += new EventHandler(delegate { RefreshLogs(); });
             logTimer.Start();
+
+            toastTimer = new System.Windows.Forms.Timer();
+            toastTimer.Interval = 6000;
+            toastTimer.Tick += new EventHandler(delegate { toastTimer.Stop(); if (toast != null) toast.Text = ""; });
 
             Shown += new EventHandler(delegate
             {
@@ -78,92 +110,104 @@ namespace LocalEgress
                 if (File.Exists(p)) return File.ReadAllText(p, Encoding.UTF8).Trim();
             }
             catch { }
-            return "1.0.0";
+            return "1.0.3";
         }
+
+        private void ApplyMonitorConfig()
+        {
+            monitor.Type = cfg.upstream.type;
+            monitor.Host = cfg.upstream.host;
+            monitor.Port = cfg.upstream.port;
+            monitor.IntervalSec = 30;
+        }
+
+        // ---------------------------------------------------------------- UI
 
         private void BuildUi()
         {
             tabs = new TabControl();
             tabs.Dock = DockStyle.Fill;
-            Controls.Add(tabs);
 
             TabPage overview = new TabPage("概览");
             TabPage upstream = new TabPage("上游");
+            TabPage qualityTab = new TabPage("质量");
+            TabPage checkTab = new TabPage("检查");
             TabPage logs = new TabPage("日志");
             TabPage settings = new TabPage("设置");
             tabs.TabPages.Add(overview);
             tabs.TabPages.Add(upstream);
+            tabs.TabPages.Add(qualityTab);
+            tabs.TabPages.Add(checkTab);
             tabs.TabPages.Add(logs);
             tabs.TabPages.Add(settings);
 
-            // Overview
             ov = new OverviewPanel();
             ov.AdapterName = cfg.tun.adapter_name;
             ov.Dock = DockStyle.Fill;
+            ov.Tag = "keep";
             ov.PauseResumeClicked += new EventHandler(OnPauseResume);
             overview.Controls.Add(ov);
             ov.Start();
 
-            // Upstream
-            AddLabel(upstream, "类型", 20, 25);
-            cmbType = new ComboBox();
-            cmbType.Items.AddRange(new object[] { "socks5", "http" });
-            cmbType.Left = 110; cmbType.Top = 20; cmbType.Width = 120;
-            upstream.Controls.Add(cmbType);
+            upPage = new UpstreamPage();
+            upPage.Dock = DockStyle.Fill;
+            upPage.SaveClicked += new EventHandler(OnUpstreamSave);
+            upstream.Controls.Add(upPage);
+            LoadUpstreamPage();
 
-            AddLabel(upstream, "地址", 20, 65);
-            txtHost = new TextBox();
-            txtHost.Left = 110; txtHost.Top = 60; txtHost.Width = 240;
-            upstream.Controls.Add(txtHost);
+            quality = new QualityPanel(monitor);
+            quality.Dock = DockStyle.Fill;
+            qualityTab.Controls.Add(quality);
 
-            AddLabel(upstream, "端口", 20, 105);
-            numPort = new NumericUpDown();
-            numPort.Minimum = 1; numPort.Maximum = 65535;
-            numPort.Left = 110; numPort.Top = 100; numPort.Width = 120;
-            upstream.Controls.Add(numPort);
+            checks = new CheckPanel();
+            checks.Dock = DockStyle.Fill;
+            checks.Options.TunName = cfg.tun.adapter_name;
+            checks.Options.FakeIpPrefix = FakeIpPrefix();
+            checkTab.Controls.Add(checks);
 
-            AddLabel(upstream, "备用上游\n(每行 host:port)", 20, 145);
-            txtFallbacks = new TextBox();
-            txtFallbacks.Left = 110; txtFallbacks.Top = 140; txtFallbacks.Width = 400; txtFallbacks.Height = 90;
-            txtFallbacks.Multiline = true; txtFallbacks.ScrollBars = ScrollBars.Vertical;
-            upstream.Controls.Add(txtFallbacks);
-
-            AddButton(upstream, "测试主上游", 110, 250, delegate { TestUpstream(); });
-            AddButton(upstream, "保存并应用", 230, 250, delegate { SaveUpstream(); });
-
-            // Logs
             txtLogs = new TextBox();
-            txtLogs.Left = 10; txtLogs.Top = 10; txtLogs.Width = 760; txtLogs.Height = 380;
-            txtLogs.Multiline = true; txtLogs.ReadOnly = true; txtLogs.ScrollBars = ScrollBars.Both;
+            txtLogs.Dock = DockStyle.Fill;
+            txtLogs.Multiline = true;
+            txtLogs.ReadOnly = true;
+            txtLogs.ScrollBars = ScrollBars.Both;
             txtLogs.Font = new Font("Consolas", 9);
+            txtLogs.Tag = "mono";
             logs.Controls.Add(txtLogs);
-            AddButton(logs, "打开日志目录", 10, 400, delegate { OpenPath(AppPaths.LogsDir); });
-            AddButton(logs, "生成诊断包", 150, 400, delegate { RunElevated("doctor"); });
+            Theme.ApplyFont(logs);
 
-            // Settings
-            AddLabel(settings, "规则预设", 20, 25);
-            cmbPreset = new ComboBox();
-            cmbPreset.Items.AddRange(new object[] { "cn-direct", "global", "direct", "browser-only" });
-            cmbPreset.Left = 130; cmbPreset.Top = 20; cmbPreset.Width = 180;
-            settings.Controls.Add(cmbPreset);
+            setPage = new SettingsPage();
+            setPage.Dock = DockStyle.Fill;
+            setPage.SaveClicked += new EventHandler(OnSettingsSave);
+            settings.Controls.Add(setPage);
+            LoadSettingsPage();
 
-            AddLabel(settings, "代理策略", 20, 65);
-            cmbMode = new ComboBox();
-            cmbMode.Items.AddRange(new object[] { "managed", "respect-user" });
-            cmbMode.Left = 130; cmbMode.Top = 60; cmbMode.Width = 180;
-            settings.Controls.Add(cmbMode);
+            statusBar = new Panel();
+            statusBar.Dock = DockStyle.Bottom;
+            statusBar.Height = 26;
+            statusBar.BackColor = SystemColors.ControlLight;
+            toast = new Label();
+            toast.Dock = DockStyle.Fill;
+            toast.TextAlign = ContentAlignment.MiddleLeft;
+            toast.Padding = new Padding(10, 0, 0, 0);
+            statusBar.Controls.Add(toast);
 
-            chkIpv6 = new CheckBox();
-            chkIpv6.Text = "允许 IPv6（mihomo）"; chkIpv6.Left = 20; chkIpv6.Top = 100; chkIpv6.Width = 240;
-            settings.Controls.Add(chkIpv6);
+            Controls.Add(tabs);
+            Controls.Add(statusBar);
 
-            chkDisableV6 = new CheckBox();
-            chkDisableV6.Text = "禁用 TUN 网卡 IPv6（推荐）"; chkDisableV6.Left = 20; chkDisableV6.Top = 130; chkDisableV6.Width = 280;
-            settings.Controls.Add(chkDisableV6);
+            Theme.ApplyFont(upstream);
+            Theme.ApplyFont(settings);
+        }
 
-            AddButton(settings, "保存并应用", 20, 180, delegate { SaveSettings(); });
-
-            LoadConfigIntoUi();
+        private string FakeIpPrefix()
+        {
+            try
+            {
+                string r = cfg.dns.fake_ip_range;      // "198.18.0.1/16"
+                string[] p = r.Split('.');
+                if (p.Length >= 2) return p[0] + "." + p[1] + ".";
+            }
+            catch { }
+            return "198.18.";
         }
 
         private Label AddLabel(Control parent, string text, int x, int y)
@@ -191,14 +235,23 @@ namespace LocalEgress
             tray.Icon = iconGray;
             ContextMenu menu = new ContextMenu();
             menu.MenuItems.Add("显示窗口", new EventHandler(delegate { ShowWindow(); }));
-            menu.MenuItems.Add("启动服务", new EventHandler(delegate { RunElevated("start"); }));
-            menu.MenuItems.Add("停止服务", new EventHandler(delegate { RunElevated("stop"); }));
+            menu.MenuItems.Add("直连 5 分钟", new EventHandler(delegate { PauseFor(5); }));
+            menu.MenuItems.Add("直连 15 分钟", new EventHandler(delegate { PauseFor(15); }));
+            menu.MenuItems.Add("直连 30 分钟", new EventHandler(delegate { PauseFor(30); }));
+            miResume = new MenuItem("恢复接管", new EventHandler(delegate { ResumeNow(); }));
+            menu.MenuItems.Add(miResume);
+            menu.MenuItems.Add("-");
+            menu.MenuItems.Add("悬浮网速", new EventHandler(delegate { ToggleFloat(); }));
             miCopyIp = new MenuItem("复制出口 IP", new EventHandler(delegate { CopyExitIp(); }));
             miCopyIp.Enabled = false;
             menu.MenuItems.Add(miCopyIp);
             menu.MenuItems.Add("-");
-            menu.MenuItems.Add("退出", new EventHandler(delegate { exiting = true; if (ov != null) ov.Stop(); tray.Visible = false; Close(); Application.Exit(); }));
-            menu.Popup += new EventHandler(delegate { if (miCopyIp != null) miCopyIp.Enabled = ov != null && !string.IsNullOrEmpty(ov.ExitIp); });
+            menu.MenuItems.Add("退出", new EventHandler(delegate { exiting = true; Cleanup(); tray.Visible = false; Close(); Application.Exit(); }));
+            menu.Popup += new EventHandler(delegate
+            {
+                if (miCopyIp != null) miCopyIp.Enabled = ov != null && !string.IsNullOrEmpty(ov.ExitIp);
+                if (miResume != null) miResume.Enabled = pause != null && pause.Pending;
+            });
             tray.ContextMenu = menu;
             tray.DoubleClick += new EventHandler(delegate { ShowWindow(); });
         }
@@ -221,8 +274,20 @@ namespace LocalEgress
             }
             else
             {
-                if (ov != null) ov.Stop();
+                Cleanup();
             }
+        }
+
+        private void Cleanup()
+        {
+            try { if (statusTimer != null) statusTimer.Stop(); } catch { }
+            try { if (logTimer != null) logTimer.Stop(); } catch { }
+            try { if (toastTimer != null) toastTimer.Stop(); } catch { }
+            try { if (ov != null) ov.Stop(); } catch { }
+            try { if (quality != null) quality.Stop(); } catch { }
+            try { if (monitor != null) monitor.Dispose(); } catch { }
+            try { if (pause != null) pause.Dispose(); } catch { }
+            try { if (fm != null && !fm.IsDisposed) fm.Dispose(); } catch { }
         }
 
         private static Icon MakeIcon(Color color)
@@ -237,79 +302,196 @@ namespace LocalEgress
             return Icon.FromHandle(bmp.GetHicon());
         }
 
-        private void LoadConfigIntoUi()
+        // ---------------------------------------------------------------- config pages
+
+        private void LoadUpstreamPage()
         {
-            cmbType.SelectedItem = cfg.upstream.type;
-            txtHost.Text = cfg.upstream.host;
-            numPort.Value = Math.Max(1, Math.Min(65535, cfg.upstream.port));
+            UpstreamModel m = new UpstreamModel();
+            m.Type = cfg.upstream.type;
+            m.Host = cfg.upstream.host;
+            m.Port = cfg.upstream.port;
+            m.Fallbacks = new List<string>();
             if (cfg.upstream.fallbacks != null)
             {
-                StringBuilder sb = new StringBuilder();
-                foreach (UpstreamConfig fb in cfg.upstream.fallbacks) sb.AppendLine(fb.host + ":" + fb.port);
-                txtFallbacks.Text = sb.ToString();
+                foreach (UpstreamConfig fb in cfg.upstream.fallbacks) m.Fallbacks.Add(fb.host + ":" + fb.port);
             }
-            cmbPreset.SelectedItem = cfg.rules.preset;
-            cmbMode.SelectedItem = cfg.proxy_policy.mode;
-            chkIpv6.Checked = cfg.ip.ipv6;
-            chkDisableV6.Checked = cfg.ip.disable_ipv6_on_tun;
+            upPage.Load(m);
         }
 
-        private void SaveUpstream()
+        private void LoadSettingsPage()
         {
-            cfg.upstream.type = Convert.ToString(cmbType.SelectedItem);
-            cfg.upstream.host = txtHost.Text.Trim();
-            cfg.upstream.port = (int)numPort.Value;
-            List<UpstreamConfig> fbs = new List<UpstreamConfig>();
-            foreach (string line in txtFallbacks.Lines)
+            SettingsModel m = new SettingsModel();
+            m.Preset = cfg.rules.preset;
+            m.ProxyMode = cfg.proxy_policy.mode;
+            m.AllowIpv6 = cfg.ip.ipv6;
+            m.DisableTunIpv6 = cfg.ip.disable_ipv6_on_tun;
+            setPage.Load(m);
+        }
+
+        private void ReloadPagesFromConfig()
+        {
+            try
             {
-                string s = line.Trim();
+                cfg = Config.Load(true);
+                LoadUpstreamPage();
+                LoadSettingsPage();
+                checks.Options.TunName = cfg.tun.adapter_name;
+                checks.Options.FakeIpPrefix = FakeIpPrefix();
+                ApplyMonitorConfig();
+            }
+            catch (Exception ex) { Toast("重新载入配置失败：" + ex.Message, true); }
+        }
+
+        private static List<UpstreamConfig> ParseFallbacks(string type, List<string> lines)
+        {
+            List<UpstreamConfig> list = new List<UpstreamConfig>();
+            foreach (string raw in lines)
+            {
+                string s = raw == null ? "" : raw.Trim();
                 if (s.Length == 0) continue;
                 int idx = s.LastIndexOf(':');
                 if (idx <= 0) continue;
                 int port;
                 if (!int.TryParse(s.Substring(idx + 1), out port)) continue;
                 UpstreamConfig fb = new UpstreamConfig();
-                fb.type = cfg.upstream.type;
+                fb.type = type;
                 fb.host = s.Substring(0, idx);
                 fb.port = port;
                 fb.udp = true;
                 fb.health_timeout_ms = 500;
-                fbs.Add(fb);
+                list.Add(fb);
             }
-            cfg.upstream.fallbacks = fbs.ToArray();
-            ApplyConfig();
+            return list;
         }
 
-        private void SaveSettings()
+        private void SaveConfigFile()
         {
-            cfg.rules.preset = Convert.ToString(cmbPreset.SelectedItem);
-            cfg.proxy_policy.mode = Convert.ToString(cmbMode.SelectedItem);
-            cfg.ip.ipv6 = chkIpv6.Checked;
-            cfg.ip.disable_ipv6_on_tun = chkDisableV6.Checked;
-            ApplyConfig();
+            File.WriteAllText(AppPaths.ConfigFile, new JavaScriptSerializer().Serialize(cfg), new UTF8Encoding(false));
         }
 
-        private void ApplyConfig()
+        private void OnUpstreamSave(object sender, EventArgs e)
         {
-            try
+            string err = upPage.Validate();
+            if (err != null) { Toast(err, true); return; }
+            UpstreamModel m = upPage.Collect();
+            FileSnapshot snap;
+            try { snap = FileSnapshot.Take(AppPaths.ConfigFile); }
+            catch (Exception ex) { Toast("无法备份配置：" + ex.Message, true); return; }
+
+            SetBusy(true);
+            ThreadPool.QueueUserWorkItem(delegate(object state)
             {
-                cfg.Validate();
-                File.WriteAllText(AppPaths.ConfigFile, new JavaScriptSerializer().Serialize(cfg), new UTF8Encoding(false));
-                RunElevated("apply");
-                MessageBox.Show("已保存并提交应用（服务会重启，约 10 秒）");
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show("配置无效: " + ex.Message);
-            }
+                bool ok = false;
+                try
+                {
+                    cfg.upstream.type = m.Type;
+                    cfg.upstream.host = m.Host;
+                    cfg.upstream.port = m.Port;
+                    cfg.upstream.fallbacks = ParseFallbacks(m.Type, m.Fallbacks).ToArray();
+                    SaveConfigFile();
+                    ok = RunElevatedWait("apply");
+                }
+                catch (Exception) { ok = false; }
+
+                try
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        SetBusy(false);
+                        if (!ok) { RevertAsync(snap, "应用失败，已恢复到修改前的设置。"); return; }
+                        bool keep = ConfirmDialog.Ask(this, "确认设置", "设置已应用。网络是否正常？", 30);
+                        if (keep)
+                        {
+                            upPage.MarkSaved();
+                            monitor.Reconfigure(m.Type, m.Host, m.Port);
+                            Toast("设置已保留。", false);
+                        }
+                        else RevertAsync(snap, "已恢复到修改前的设置。");
+                    }));
+                }
+                catch (Exception) { }
+            });
         }
 
-        private void TestUpstream()
+        private void OnSettingsSave(object sender, EventArgs e)
         {
-            string host = txtHost.Text.Trim();
-            int port = (int)numPort.Value;
-            bool ok = Probes.Tcp(host, port, 800);
-            MessageBox.Show(ok ? "主上游可连接" : "主上游连接失败", "测试");
+            SettingsModel m = setPage.Collect();
+            FileSnapshot snap;
+            try { snap = FileSnapshot.Take(AppPaths.ConfigFile); }
+            catch (Exception ex) { Toast("无法备份配置：" + ex.Message, true); return; }
+
+            SetBusy(true);
+            ThreadPool.QueueUserWorkItem(delegate(object state)
+            {
+                bool ok = false;
+                try
+                {
+                    cfg.rules.preset = m.Preset;
+                    cfg.proxy_policy.mode = m.ProxyMode;
+                    cfg.ip.ipv6 = m.AllowIpv6;
+                    cfg.ip.disable_ipv6_on_tun = m.DisableTunIpv6;
+                    SaveConfigFile();
+                    ok = RunElevatedWait("apply");
+                }
+                catch (Exception) { ok = false; }
+
+                try
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        SetBusy(false);
+                        if (!ok) { RevertAsync(snap, "应用失败，已恢复到修改前的设置。"); return; }
+                        bool keep = ConfirmDialog.Ask(this, "确认设置", "设置已应用。网络是否正常？", 30);
+                        if (keep) { setPage.MarkSaved(); Toast("设置已保留。", false); }
+                        else RevertAsync(snap, "已恢复到修改前的设置。");
+                    }));
+                }
+                catch (Exception) { }
+            });
+        }
+
+        private void RevertAsync(FileSnapshot snap, string message)
+        {
+            SetBusy(true);
+            ThreadPool.QueueUserWorkItem(delegate(object state)
+            {
+                try { snap.Restore(); RunElevatedWait("apply"); }
+                catch (Exception) { }
+                try
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        SetBusy(false);
+                        ReloadPagesFromConfig();
+                        Toast(message, true);
+                    }));
+                }
+                catch (Exception) { }
+            });
+        }
+
+        private void SetBusy(bool busy)
+        {
+            if (upPage != null) upPage.Enabled = !busy;
+            if (setPage != null) setPage.Enabled = !busy;
+            if (busy) Toast("正在应用设置…", false);
+        }
+
+        // ---------------------------------------------------------------- pause / float
+
+        private void PauseFor(int minutes)
+        {
+            try { pause.Cancel(); } catch { }
+            RunElevated("stop");
+            pause.Begin(minutes);
+            Toast("已暂停 " + minutes + " 分钟，到点会自动恢复接管。", false);
+        }
+
+        private void ResumeNow()
+        {
+            try { pause.Cancel(); } catch { }
+            RunElevated("start");
+            Toast("已恢复接管。", false);
         }
 
         private void OnPauseResume(object sender, EventArgs e)
@@ -320,7 +502,14 @@ namespace LocalEgress
                 ? "暂停后全机流量将直连，系统代理会按策略还原。继续？"
                 : "恢复后将重新接管全机流量。继续？";
             if (MessageBox.Show(this, msg, "LocalEgress", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
-            RunElevated(pausing ? "stop" : "start");
+            if (pausing) PauseFor(5); else ResumeNow();
+        }
+
+        private void ToggleFloat()
+        {
+            if (ov == null || ov.Meter == null) { Toast("网速采样尚未启动。", true); return; }
+            if (fm == null || fm.IsDisposed) fm = new FloatingMeter(ov.Meter, Path.Combine(dataDir, "floating.pos"));
+            fm.Toggle();
         }
 
         private void CopyExitIp()
@@ -331,6 +520,16 @@ namespace LocalEgress
             }
             catch { }
         }
+
+        private void Toast(string text, bool error)
+        {
+            if (toast == null) return;
+            toast.Text = text;
+            toast.ForeColor = error ? Theme.Bad : Theme.Good;
+            if (toastTimer != null) { toastTimer.Stop(); toastTimer.Start(); }
+        }
+
+        // ---------------------------------------------------------------- status
 
         private void RefreshStatus()
         {
@@ -359,14 +558,28 @@ namespace LocalEgress
                     }
                     bool running = svcRaw == "running" || svcRaw == "idle";
                     bool paused = svcRaw == "paused" || svcRaw == "stopped";
+                    bool pausePending = pause != null && pause.Pending;
 
                     StatusModel m = new StatusModel();
-                    if (hasConflict) { m.Level = StatusLevel.Conflict; m.Headline = "检测到冲突"; }
+                    if (pausePending)
+                    {
+                        m.Level = StatusLevel.Off;
+                        m.Paused = true;
+                        m.Headline = "已暂停 · " + pause.RemainingText() + " 后自动恢复";
+                        m.Detail = "直连中；点“恢复接管”立即恢复。";
+                    }
+                    else if (hasConflict) { m.Level = StatusLevel.Conflict; m.Headline = "检测到冲突"; }
                     else if (running && ad && health) { m.Level = StatusLevel.Protected; m.Headline = "已接管 · 全机流量经 LocalEgress"; }
                     else if (running && up && (!ad || !health)) { m.Level = StatusLevel.Degraded; m.Headline = "部分异常 · 正在恢复"; }
-                    else { m.Level = StatusLevel.Off; m.Headline = paused ? "已暂停 · 当前直连" : "未接管 · 当前直连"; }
-                    m.Paused = paused;
-                    m.Detail = "TUN " + (ad ? "正常" : "未就绪") + " · 上游 " + cfg.upstream.type + " " + cfg.upstream.host + ":" + cfg.upstream.port + " · 健康 " + (health ? "ok" : "fail");
+                    else { m.Level = StatusLevel.Off; m.Paused = paused; m.Headline = paused ? "已暂停 · 当前直连" : "未接管 · 当前直连"; }
+                    if (pausePending)
+                    {
+                        m.Detail = "TUN " + (ad ? "正常" : "未就绪") + " · 上游 " + cfg.upstream.type + " " + cfg.upstream.host + ":" + cfg.upstream.port + " · 健康 " + (health ? "ok" : "fail");
+                    }
+                    else if (m.Detail.Length == 0)
+                    {
+                        m.Detail = "TUN " + (ad ? "正常" : "未就绪") + " · 上游 " + cfg.upstream.type + " " + cfg.upstream.host + ":" + cfg.upstream.port + " · 健康 " + (health ? "ok" : "fail");
+                    }
                     m.ActiveUpstream = active;
                     m.AddDetail("服务", svcText);
                     m.AddDetail("上游", cfg.upstream.type + " " + cfg.upstream.host + ":" + cfg.upstream.port + (up ? " (通)" : " (断)"));
@@ -378,12 +591,13 @@ namespace LocalEgress
 
                     try
                     {
-                        BeginInvoke(new MethodInvoker(delegate
+                        BeginInvoke(new Action(delegate
                         {
                             lastServiceRaw = svcRaw;
                             ov.SetStatus(m);
                             tray.Text = ov.TrayText();
                             if (miCopyIp != null) miCopyIp.Enabled = !string.IsNullOrEmpty(ov.ExitIp);
+                            if (miResume != null) miResume.Enabled = pausePending;
                             int colorArgb = m.Level == StatusLevel.Protected ? Color.FromArgb(46, 204, 113).ToArgb()
                                            : (m.Level == StatusLevel.Degraded ? Color.FromArgb(241, 196, 15).ToArgb()
                                            : (m.Level == StatusLevel.Conflict ? Color.FromArgb(196, 43, 28).ToArgb() : Color.FromArgb(149, 165, 166).ToArgb()));
@@ -422,18 +636,13 @@ namespace LocalEgress
                 catch (Exception ex) { text = "(log read failed: " + ex.Message + ")"; }
                 try
                 {
-                    BeginInvoke(new MethodInvoker(delegate
+                    BeginInvoke(new Action(delegate
                     {
-                        if (tabs.SelectedTab != null && tabs.SelectedTab.Text == "日志")
-                        {
-                            txtLogs.Text = text;
-                            txtLogs.SelectionStart = txtLogs.TextLength;
-                            txtLogs.ScrollToCaret();
-                        }
+                        if (tabs.SelectedTab != null && tabs.SelectedTab.Text == "日志") txtLogs.Text = text;
+                        refreshingLogs = false;
                     }));
                 }
-                catch { }
-                finally { refreshingLogs = false; }
+                catch { refreshingLogs = false; }
             });
         }
 
@@ -468,16 +677,6 @@ namespace LocalEgress
             catch { return null; }
         }
 
-        private static int ProxyEnable()
-        {
-            try
-            {
-                Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings");
-                return k == null ? 0 : Convert.ToInt32(k.GetValue("ProxyEnable", 0));
-            }
-            catch { return 0; }
-        }
-
         private void RunElevated(string args)
         {
             try
@@ -489,7 +688,26 @@ namespace LocalEgress
                 psi.WindowStyle = ProcessWindowStyle.Hidden;
                 Process.Start(psi);
             }
-            catch (Exception ex) { MessageBox.Show("需要管理员权限: " + ex.Message); }
+            catch (Exception ex) { Toast("需要管理员权限：" + ex.Message, true); }
+        }
+
+        private bool RunElevatedWait(string args)
+        {
+            try
+            {
+                string exe = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "LocalEgress.exe");
+                ProcessStartInfo psi = new ProcessStartInfo(exe, args);
+                psi.UseShellExecute = true;
+                psi.Verb = "runas";
+                psi.WindowStyle = ProcessWindowStyle.Hidden;
+                using (Process p = Process.Start(psi))
+                {
+                    if (p == null) return false;
+                    if (!p.WaitForExit(90000)) { try { p.Kill(); } catch { } return false; }
+                    return p.ExitCode == 0;
+                }
+            }
+            catch (Exception) { return false; }
         }
 
         private static void OpenPath(string path)

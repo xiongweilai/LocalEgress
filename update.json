@@ -1,6 +1,6 @@
 {
-  "version": "1.0.2",
+  "version": "1.0.3",
   "url": "",
   "sha256": "",
-  "notes": "TLS fix, exit/direct IP cards, live speed meter, redesigned overview, DPI awareness."
+  "notes": "GUI pages: themed upstream/settings, 30s safe rollback, timed pause + floating meter, upstream quality timeline, leak/consistency checks."
 }

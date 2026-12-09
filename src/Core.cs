@@ -94,27 +94,37 @@ namespace LocalEgress
 
         public static Config Load()
         {
+            return Load(false);
+        }
+
+        public static Config Load(bool lenient)
+        {
             if (!File.Exists(AppPaths.ConfigFile)) throw new FileNotFoundException("config not found: " + AppPaths.ConfigFile);
             string json = File.ReadAllText(AppPaths.ConfigFile, Encoding.UTF8);
             JavaScriptSerializer ser = new JavaScriptSerializer();
             Config c = ser.Deserialize<Config>(json);
             if (c == null) throw new InvalidDataException("config parse failed");
             if (c.version != 1) throw new InvalidDataException("unsupported config version: " + c.version);
-            c.Validate();
+            c.Validate(lenient);
             return c;
         }
 
         public void Validate()
         {
+            Validate(false);
+        }
+
+        public void Validate(bool lenient)
+        {
             if (upstream == null) throw new InvalidDataException("missing upstream");
-            if (upstream.type != "socks5" && upstream.type != "http") throw new InvalidDataException("upstream.type invalid");
+            if (!lenient && upstream.type != "socks5" && upstream.type != "http") throw new InvalidDataException("upstream.type invalid");
             if (upstream.port < 1 || upstream.port > 65535) throw new InvalidDataException("upstream.port out of range");
             if (upstream.fallbacks != null)
             {
                 foreach (UpstreamConfig fb in upstream.fallbacks)
                 {
                     if (fb == null) throw new InvalidDataException("upstream.fallbacks contains null");
-                    if (fb.type != "socks5" && fb.type != "http") throw new InvalidDataException("fallback.type invalid");
+                    if (!lenient && fb.type != "socks5" && fb.type != "http") throw new InvalidDataException("fallback.type invalid");
                     if (fb.port < 1 || fb.port > 65535) throw new InvalidDataException("fallback.port out of range");
                     if (string.IsNullOrEmpty(fb.host)) throw new InvalidDataException("fallback.host missing");
                 }

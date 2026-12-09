@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.3 — 2026-12-09
+
+- **GUI pages**: rebuilt 上游/设置 pages with stable value selection (SOCKS5 no longer displays as HTTP), unknown values preserved as “（未知：x）”, Chinese names/hints, consistent system font, mono log view.
+- **Safe apply**: every config change takes a byte-exact `FileSnapshot`, applies, then asks “网络是否正常？” with a 30-second countdown; closing/Esc/timeout reverts byte-exactly and re-applies.
+- **Timed pause**: tray menu “直连 5/15/30 分钟”, countdown on the overview page, persists across GUI restarts, auto-resumes.
+- **Floating meter**: always-on-top ↓/↑ window sharing the existing SpeedMeter (no extra sampling), position remembered.
+- **Quality**: `UpstreamMonitor` probes through the local upstream every 30 s, 24-hour timeline, outage list, export report; CSV kept 30 days.
+- **Checks**: one-click TUN / DNS fake-ip / exit-vs-direct / IPv6 leak / system-proxy consistency / DNS servers, with pass/warn/fail/info and copy.
+- Packaging 1.0.3.
+
 ## 1.0.2 — 2026-12-09
 
 - **TLS fix**: `Tls.Enable()` at startup plus `LocalEgress.Gui.exe.config`; "未能创建 SSL/TLS 安全通道" is gone.

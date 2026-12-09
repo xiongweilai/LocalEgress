@@ -13,6 +13,7 @@ LocalEgress is **not** a proxy client: it does not provide nodes, subscriptions,
 - **M4**: ✅ portable packaging (`scripts/package.ps1`), `VERSION`/`update.json` + `update-check`, GitHub Actions workflow, docs.
 - **M5**: ✅ 1.0.0 release package produced.
 - **1.0.2**: TLS fix (exit IP works), exit/direct IP cards, live speed meter with sparkline, redesigned overview, DPI awareness.
+- **1.0.3**: rebuilt upstream/settings pages, 30-second safe rollback for config changes, timed pause + floating meter, upstream quality timeline, leak/consistency checks.
 - Stack is .NET Framework 4.8 `csc` because no .NET SDK is available on the machine (see `docs/m1-report.md`).
 
 ## Commands
