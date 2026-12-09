@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -222,8 +222,19 @@ namespace LocalEgress
             int test = Probes.Run(AppPaths.MihomoExe, "-t -d \"" + AppPaths.MihomoDir + "\" -f \"" + AppPaths.GeneratedConfig + "\"");
             if (test != 0) { Console.WriteLine("mihomo -t failed: " + test); return 1; }
             Run("sc.exe", "stop " + ServiceName);
-            System.Threading.Thread.Sleep(2000);
-            int rc = Run("sc.exe", "start " + ServiceName);
+            for (int i = 0; i < 40; i++)
+            {
+                string st = Probes.Capture("sc.exe", "query " + ServiceName);
+                if (st.IndexOf("STOPPED", StringComparison.OrdinalIgnoreCase) >= 0) break;
+                System.Threading.Thread.Sleep(500);
+            }
+            int rc = 1;
+            for (int i = 0; i < 5; i++)
+            {
+                rc = Run("sc.exe", "start " + ServiceName);
+                if (rc == 0) break;
+                System.Threading.Thread.Sleep(1500);
+            }
             Console.WriteLine("applied");
             return rc;
         }
