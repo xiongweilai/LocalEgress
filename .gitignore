@@ -3,6 +3,8 @@ logs/
 data/
 dist/
 demo.exe
+config/localegress.json
+config/*.bak_*
 *.zip
 *.log
 *.bak
