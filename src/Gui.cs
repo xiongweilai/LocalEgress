@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Text;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
@@ -54,6 +55,8 @@ namespace LocalEgress
             dataDir = AppPaths.DataDir;
             Directory.CreateDirectory(dataDir);
 
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            AutoScaleMode = AutoScaleMode.Dpi;
             Font = SystemFonts.MessageBoxFont;
             Text = "LocalEgress " + ReadVersion();
             Width = 900;
@@ -102,6 +105,38 @@ namespace LocalEgress
                 RefreshStatus();
             });
             FormClosing += new FormClosingEventHandler(OnClosing);
+        }
+
+        [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hwnd);
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            BeginInvoke(new Action(delegate
+            {
+                try
+                {
+                    uint dpi = GetDpiForWindow(Handle);
+                    float s = dpi / 96f;
+                    if (s > 1.01f)
+                    {
+                        Width = (int)(900 * s);
+                        Height = (int)(640 * s);
+                    }
+                }
+                catch { }
+            }));
+        }
+
+        protected override void OnLoad(EventArgs e)
+        {
+            base.OnLoad(e);
+            uint dpi = GetDpiForWindow(Handle);
+            float s = dpi / 96f;
+            if (s > 1.01f)
+            {
+                Width = (int)(900 * s);
+                Height = (int)(640 * s);
+            }
         }
 
         private static string ReadVersion()
