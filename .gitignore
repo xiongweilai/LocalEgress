@@ -1,0 +1,10 @@
+bin/
+logs/
+data/
+dist/
+demo.exe
+*.zip
+*.log
+*.bak
+.DS_Store
+Thumbs.db

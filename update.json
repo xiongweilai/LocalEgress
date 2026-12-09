@@ -1,0 +1,6 @@
+{
+  "version": "1.0.2",
+  "url": "",
+  "sha256": "",
+  "notes": "TLS fix, exit/direct IP cards, live speed meter, redesigned overview, DPI awareness."
+}

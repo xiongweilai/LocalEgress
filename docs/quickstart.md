@@ -1,0 +1,96 @@
+# LocalEgress Quick Start
+
+LocalEgress is a local egress governance layer for Windows. It captures traffic with a TUN adapter and routes it by rules to an existing local SOCKS5/HTTP proxy (the "upstream"). It also manages the Windows system proxy so a crashed upstream does not leave you offline.
+
+## Requirements
+
+- Windows 10 22H2 or Windows 11 23H2+, x64
+- Administrator rights (to create the system task and the TUN adapter)
+- An existing local proxy app exposing SOCKS5 or HTTP on 127.0.0.1
+
+## 1. Get the core
+
+LocalEgress does not bundle the mihomo core. Put a verified copy into `bin\mihomo`:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\fetch-core.ps1 -FromLocal "D:\path\to\mihomo-with-wintun-geo"
+```
+
+The source folder must contain `mihomo.exe`, `wintun.dll`, `geoip.dat`, `geosite.dat`; `geoip.metadb` is optional but recommended (avoids a first-run download). Hashes are written to `bin\mihomo\SHA256SUMS.txt`.
+
+## 2. Configure
+
+Edit `config\localegress.json`. The only required change is the upstream port:
+
+```json
+"upstream": { "type": "socks5", "host": "127.0.0.1", "port": 11808, "udp": true }
+```
+
+Useful fields:
+
+| Field | Meaning |
+|---|---|
+| `rules.preset` | `cn-direct` (domestic direct, rest via upstream), `global` (all via upstream), `direct` (pause / full direct), `browser-only` (only `rules.proxy_processes` via upstream) |
+| `rules.direct_processes` | Processes that must never enter TUN (your proxy app). The shipped default is `[]`; add your proxy's process name(s), e.g. `["YourProxy.exe", "your-core.exe"]`, otherwise its own traffic can loop through the tunnel. |
+| `ip.ipv6` / `ip.disable_ipv6_on_tun` | IPv6 policy for TUN (default off, avoids NCSI flapping) |
+| `dns.gateway_route` | `auto` samples the non-TUN default gateway before TUN starts |
+| `proxy_policy.mode` | `managed` (tool controls system proxy) or `respect-user` |
+
+Validate without touching the system:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -DryRun
+```
+
+## 3. Install and start
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\status.ps1
+```
+
+`install.ps1` registers three tasks:
+
+- `LocalEgress-TUN-Auto` (SYSTEM, at logon): supervisor
+- `LocalEgress-ProxyGuard` (current user, at logon +5s): system-proxy governor
+- `LocalEgress-ProxyGuard-KeepAlive` (current user, every 5 min): restarts the governor if it dies
+
+## 3.1 GUI (1.0.2)
+
+`bin\app\LocalEgress.Gui.exe` (started at logon with `--tray`).
+
+- **Overview**: status banner, **exit IP** (via proxy), **direct IP** (domestic), local IP/gateway/DNS, live download/upload speed with a 60-second sparkline, and a collapsible detail list.
+- **Upstream / Logs / Settings**: same as before; privileged actions ask for confirmation and then call the CLI.
+- Tray: live speed in the tooltip, **复制出口 IP** (disabled until known).
+- If IP queries fail, the card shows a red "查询失败" with the concrete reason (TLS/DNS/timeout/HTTP).
+
+Screenshot: [overview.png](overview.png).
+
+## 4. Verify
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify.ps1
+```
+
+Checks: config, core, config render + `mihomo -t`, upstream TCP, TUN adapter, default route via TUN, proxy policy, Google/Baidu, exit IP family.
+
+## 5. Uninstall
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\uninstall.ps1
+```
+
+Removes tasks, stops mihomo, deletes the DNS route, flushes DNS and restores the system proxy from `data\proxy-backup.json`.
+
+## Troubleshooting
+
+| Symptom | Check |
+|---|---|
+| No internet after install | `status.ps1`; is upstream alive? Is proxy `Enable=0` while TUN is down? |
+| TUN adapter missing | Look for stale `SWD\WINTUN*` devices; the supervisor cleans them at start |
+| Google works, domestic slow | `rules.preset` should be `cn-direct`; ensure `GEOSITE,cn`/`GEOIP,CN` rendered |
+| Everything slow | Upstream node bandwidth, not LocalEgress; test the upstream directly |
+| System proxy keeps flapping | Another app is fighting for the proxy; use `respect-user` mode or stop the other app |
+
+## Scope
+
+No nodes, no subscriptions, no protocols, no anti-cheat guarantees. LocalEgress only routes and governs local traffic.

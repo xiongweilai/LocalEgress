@@ -1,0 +1,33 @@
+# Changelog
+
+## 1.0.2 — 2026-12-09
+
+- **TLS fix**: `Tls.Enable()` at startup plus `LocalEgress.Gui.exe.config`; "未能创建 SSL/TLS 安全通道" is gone.
+- **Overview redesign**: status banner, exit IP / direct IP / local tiles, live speed with a 60-second sparkline, collapsible details.
+- Exit IP (via proxy) and direct IP (domestic) are probed in the background; failures show a specific reason.
+- DPI-awareness manifest for crisp text at 125%/150%.
+- Tray shows live speed; new "复制出口 IP" menu item (disabled when unknown).
+- Packaging: GUI `.config` included and checksummed; `config/*.bak_*` excluded; shipped default `rules.direct_processes` is `[]`.
+- README scope wording: no node speed tests; the live interface speed meter is built in.
+
+## 1.0.1 — 2026-12-08
+
+- Fix GUI freezing: status refresh now runs on a background thread and reads `status.json` instead of calling `sc.exe` and TCP health checks from the UI thread.
+- Tray icons are created once and reused (no more GDI handle growth).
+- Log view reads only the last 256 KB on a background thread.
+- GUI logon task runs with highest privileges (`/rl HIGHEST`) so privileged actions do not raise a UAC prompt on every click.
+
+## 1.0.0 — 2026-12-08
+
+- **M1**: Windows service supervisor, CLI (`install/uninstall/start/stop/status/doctor/verify`), tray status light. Real-machine switch, reboot and uninstall/reinstall acceptance passed.
+- **M2**: three rule presets (plus browser-only), custom rule validation via `rules test`, upstream fallbacks with mihomo `fallback` group, conflict detection (other TUN/VPN, system proxy, WinHTTP, managed policy).
+- **M3**: WinForms GUI with tray, overview, upstream, logs and settings; GUI replaces the standalone tray at logon.
+- **M4**: portable packaging (`scripts/package.ps1`), `VERSION`, `update.json` + `update-check`, GitHub Actions workflow, architecture/troubleshooting/security/contributing docs.
+- **M5**: versioned release package and final acceptance.
+
+### Known limitations
+
+- Stack is .NET Framework 4.8 (`csc`) because no .NET SDK is available; migration to .NET 8 is planned.
+- Crash recovery takes ~17s (target ≤10s).
+- `rules test` approximates GeoSite/GeoIP; real matching is done by mihomo.
+- No installer (portable zip); Windows SmartScreen may warn because the binaries are unsigned.
