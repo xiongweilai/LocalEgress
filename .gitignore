@@ -10,3 +10,4 @@ config/*.bak_*
 *.bak
 .DS_Store
 Thumbs.db
+/LocalEgress/
