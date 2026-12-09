@@ -1,6 +1,6 @@
 {
-  "version": "1.0.3",
+  "version": "1.1.0",
   "url": "",
   "sha256": "",
-  "notes": "GUI pages: themed upstream/settings, 30s safe rollback, timed pause + floating meter, upstream quality timeline, leak/consistency checks."
+  "notes": "Service REST controller (loopback + secret + ACL), Connections page (who uses traffic / why proxied)."
 }

@@ -6,6 +6,7 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -76,6 +77,7 @@ namespace LocalEgress
     }
     public class GovernorConfig { public int poll_ms; public int tun_health_interval_s; public bool flush_dns; }
     public class DoctorConfig { public bool redact_paths; }
+    public class ControllerConfig { public bool enabled; public int port; public bool find_process; }
 
     public class Config
     {
@@ -91,6 +93,7 @@ namespace LocalEgress
         public SupervisorConfig supervisor;
         public GovernorConfig governor;
         public DoctorConfig doctor;
+        public ControllerConfig controller;
 
         public static Config Load()
         {
@@ -141,6 +144,9 @@ namespace LocalEgress
             if (supervisor.restart_backoff_s == null || supervisor.restart_backoff_s.Length == 0) supervisor.restart_backoff_s = new int[] { 5, 15, 60 };
             if (supervisor.health_target == null) supervisor.health_target = "1.1.1.1:443";
             if (ip == null) ip = new IpConfig();
+            if (controller == null) controller = new ControllerConfig();
+            if (controller.port < 1 || controller.port > 65535) controller.port = 9090;
+            if (controller.enabled && controller.port < 1) throw new InvalidDataException("controller.port out of range");
         }
     }
 
@@ -331,6 +337,84 @@ namespace LocalEgress
         }
     }
 
+    public sealed class ControllerInfo
+    {
+        public string url; public string secret; public int port;
+    }
+
+    public static class ControllerStore
+    {
+        public static string FilePath { get { return Path.Combine(AppPaths.DataDir, "controller.json"); } }
+
+        public static ControllerInfo Load()
+        {
+            try
+            {
+                if (!File.Exists(FilePath)) return null;
+                ControllerInfo ci = new JavaScriptSerializer().Deserialize<ControllerInfo>(File.ReadAllText(FilePath, Encoding.UTF8));
+                if (ci == null || string.IsNullOrEmpty(ci.secret) || ci.port < 1) return null;
+                Uri u = new Uri(ci.url);
+                if (!u.IsLoopback) return null;
+                return ci;
+            }
+            catch (Exception) { return null; }
+        }
+
+        /// <summary>Creates or reuses data\controller.json. Only loopback URLs and a random 32-byte secret.</summary>
+        public static ControllerInfo Ensure(Config cfg)
+        {
+            Directory.CreateDirectory(AppPaths.DataDir);
+            ControllerInfo ci = Load();
+            if (ci != null && IsFree(ci.port))
+            {
+                ProtectFile(FilePath);
+                return ci;
+            }
+            int start = cfg != null && cfg.controller != null ? cfg.controller.port : 9090;
+            int port = FindFree(start);
+            ci = new ControllerInfo();
+            ci.port = port;
+            ci.url = "http://127.0.0.1:" + port;
+            ci.secret = NewSecret();
+            File.WriteAllText(FilePath, new JavaScriptSerializer().Serialize(ci), new UTF8Encoding(false));
+            ProtectFile(FilePath);
+            return ci;
+        }
+
+        public static bool IsFree(int port)
+        {
+            try
+            {
+                TcpListener l = new TcpListener(IPAddress.Loopback, port);
+                l.Start();
+                l.Stop();
+                return true;
+            }
+            catch (Exception) { return false; }
+        }
+
+        private static int FindFree(int start)
+        {
+            for (int p = start; p < start + 50 && p <= 65535; p++) if (IsFree(p)) return p;
+            return start;
+        }
+
+        private static string NewSecret()
+        {
+            byte[] b = new byte[32];
+            using (RNGCryptoServiceProvider r = new RNGCryptoServiceProvider()) { r.GetBytes(b); }
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < b.Length; i++) sb.Append(b[i].ToString("x2"));
+            return sb.ToString();
+        }
+
+        public static void ProtectFile(string path)
+        {
+            try { Probes.Run("icacls.exe", "\"" + path + "\" /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F"); }
+            catch (Exception) { }
+        }
+    }
+
     public static class Renderer
     {
         public static string Render(Config cfg)
@@ -340,6 +424,13 @@ namespace LocalEgress
             sb.AppendLine("mode: rule");
             sb.AppendLine("ipv6: " + B(cfg.ip.ipv6));
             sb.AppendLine("log-level: warning");
+            if (cfg.controller != null && cfg.controller.enabled)
+            {
+                ControllerInfo ci = ControllerStore.Ensure(cfg);
+                sb.AppendLine("external-controller: 127.0.0.1:" + ci.port);
+                sb.AppendLine("secret: \"" + ci.secret + "\"");
+                if (cfg.controller.find_process) sb.AppendLine("find-process-mode: always");
+            }
             sb.AppendLine();
             sb.AppendLine("dns:");
             sb.AppendLine("  enable: true");
@@ -425,6 +516,7 @@ namespace LocalEgress
             if (cfg.rules.preset == "cn-direct" || cfg.rules.preset == "global") sb.AppendLine("  - MATCH,PROXY");
             else sb.AppendLine("  - MATCH,DIRECT");
             File.WriteAllText(AppPaths.GeneratedConfig, sb.ToString(), new UTF8Encoding(false));
+            if (cfg.controller != null && cfg.controller.enabled) ControllerStore.ProtectFile(AppPaths.GeneratedConfig);
             return AppPaths.GeneratedConfig;
         }
         private static string B(bool b) { return b ? "true" : "false"; }
@@ -469,6 +561,7 @@ namespace LocalEgress
         public int proxyEnable; public string proxyServer; public int mihomoPid;
         public string preset; public string service; public string lastError;
         public string activeUpstream; public string[] conflicts;
+        public bool controller;
         public void Save()
         {
             try
@@ -836,6 +929,7 @@ namespace LocalEgress
             s.lastError = lastError;
             s.activeUpstream = Probes.ActiveUpstream(cfg);
             s.conflicts = conflicts;
+            s.controller = cfg.controller != null && cfg.controller.enabled && ControllerStore.Load() != null;
             s.Save();
         }
     }

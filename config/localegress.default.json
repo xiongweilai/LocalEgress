@@ -92,5 +92,10 @@
                  },
     "doctor":  {
                    "redact_paths":  true
-               }
+               },
+    "controller":  {
+                       "enabled":  false,
+                       "port":  9090,
+                       "find_process":  true
+                   }
 }

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.0 — 2026-12-09
+
+- **Service REST controller (task S)**: optional `controller` config; when enabled, the service renders `external-controller: 127.0.0.1:<port>`, a random 32-byte secret and `find-process-mode: always`. Secret lives in `data\controller.json` with an ACL restricted to SYSTEM + Administrators; loopback only; disabled by default.
+- **Connections page**: per-process ↓/↑ rates and a connection list with process, destination, matched rule, outbound and “why proxied”.
+- Security: 401 without the bearer secret, 200 with it; no secret in logs; controller file and generated config ACL-protected.
+- CPU impact of `find-process-mode: always`: measured 0.1% vs 0.0% over 30 s.
+
 ## 1.0.3 — 2026-12-09
 
 - **GUI pages**: rebuilt 上游/设置 pages with stable value selection (SOCKS5 no longer displays as HTTP), unknown values preserved as “（未知：x）”, Chinese names/hints, consistent system font, mono log view.

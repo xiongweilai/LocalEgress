@@ -90,6 +90,22 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\uninstall.ps1
 
 Removes tasks, stops mihomo, deletes the DNS route, flushes DNS and restores the system proxy from `data\proxy-backup.json`.
 
+## 6. Connections page (1.1.0, optional)
+
+Off by default. To enable:
+
+```json
+"controller": { "enabled": true, "port": 9090, "find_process": true }
+```
+
+Apply, then restart the GUI. The service:
+
+- renders `external-controller: 127.0.0.1:<port>` plus a random 32-byte `secret`;
+- writes `data\controller.json` (`{"url":"http://127.0.0.1:9090","secret":"..."}`) with an ACL limiting read to SYSTEM + Administrators;
+- keeps the port loopback-only and writes no secret to the logs.
+
+The **连接** tab then shows per-process rates and per-connection process / destination / matched rule / outbound. Do not expose the port, do not copy `controller.json`, and delete it after disabling the controller.
+
 ## Troubleshooting
 
 | Symptom | Check |

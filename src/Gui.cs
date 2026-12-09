@@ -23,6 +23,7 @@ namespace LocalEgress
         private SettingsPage setPage;
         private QualityPanel quality;
         private CheckPanel checks;
+        private TalkersPanel talkers;
         private TextBox txtLogs;
         private Label toast;
         private Panel statusBar;
@@ -73,6 +74,7 @@ namespace LocalEgress
 
             monitor.Start();
             quality.Start();
+            talkers.Start();
             pause.Elapsed += new EventHandler(delegate
             {
                 RunElevated("start");
@@ -132,12 +134,14 @@ namespace LocalEgress
             TabPage upstream = new TabPage("上游");
             TabPage qualityTab = new TabPage("质量");
             TabPage checkTab = new TabPage("检查");
+            TabPage talkersTab = new TabPage("连接");
             TabPage logs = new TabPage("日志");
             TabPage settings = new TabPage("设置");
             tabs.TabPages.Add(overview);
             tabs.TabPages.Add(upstream);
             tabs.TabPages.Add(qualityTab);
             tabs.TabPages.Add(checkTab);
+            tabs.TabPages.Add(talkersTab);
             tabs.TabPages.Add(logs);
             tabs.TabPages.Add(settings);
 
@@ -164,6 +168,13 @@ namespace LocalEgress
             checks.Options.TunName = cfg.tun.adapter_name;
             checks.Options.FakeIpPrefix = FakeIpPrefix();
             checkTab.Controls.Add(checks);
+
+            talkers = new TalkersPanel();
+            talkers.Dock = DockStyle.Fill;
+            StatusSnapshot startup = ReadStatus();
+            if (startup != null && startup.controller)
+                talkers.Client = ControllerClient.FromFile(Path.Combine(dataDir, "controller.json"));
+            talkersTab.Controls.Add(talkers);
 
             txtLogs = new TextBox();
             txtLogs.Dock = DockStyle.Fill;
@@ -285,6 +296,7 @@ namespace LocalEgress
             try { if (toastTimer != null) toastTimer.Stop(); } catch { }
             try { if (ov != null) ov.Stop(); } catch { }
             try { if (quality != null) quality.Stop(); } catch { }
+            try { if (talkers != null) talkers.Stop(); } catch { }
             try { if (monitor != null) monitor.Dispose(); } catch { }
             try { if (pause != null) pause.Dispose(); } catch { }
             try { if (fm != null && !fm.IsDisposed) fm.Dispose(); } catch { }

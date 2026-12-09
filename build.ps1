@@ -96,7 +96,8 @@ Compile 'winexe' (Join-Path $out 'LocalEgress.Gui.exe') @(
     (Join-Path $src 'Safety.cs'),
     (Join-Path $src 'FloatingMeter.cs'),
     (Join-Path $src 'Quality.cs'),
-    (Join-Path $src 'Checks.cs')
+    (Join-Path $src 'Checks.cs'),
+    (Join-Path $src 'Talkers.cs')
 ) @(
     (Join-Path $net 'System.dll'),
     (Join-Path $net 'System.Core.dll'),
