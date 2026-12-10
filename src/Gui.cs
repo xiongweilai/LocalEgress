@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -48,6 +48,8 @@ namespace LocalEgress
         private volatile bool refreshing;
         private volatile bool refreshingLogs;
         private string lastServiceRaw = "";
+        private DateTime upstreamDownSince = DateTime.MinValue;
+        private bool upstreamDownNotified;
 
         public MainForm(bool hidden)
         {
@@ -667,6 +669,24 @@ namespace LocalEgress
                             lastServiceRaw = svcRaw;
                             ov.SetStatus(m);
                             tray.Text = ov.TrayText();
+                            bool monitorUpstream = !pausePending && (svcRaw == "running" || svcRaw == "idle");
+                            if (monitorUpstream && !up)
+                            {
+                                if (upstreamDownSince == DateTime.MinValue) upstreamDownSince = DateTime.UtcNow;
+                                if (!upstreamDownNotified && (DateTime.UtcNow - upstreamDownSince).TotalSeconds >= 60)
+                                {
+                                    upstreamDownNotified = true;
+                                    tray.ShowBalloonTip(8000, "上游端口不通",
+                                        cfg.upstream.type + " " + cfg.upstream.host + ":" + cfg.upstream.port
+                                        + " 已连续 60 秒不可达，LocalEgress 可能无法接管。", ToolTipIcon.Warning);
+                                    Toast("上游端口已连续 60 秒不通，请检查速连。", true);
+                                }
+                            }
+                            else
+                            {
+                                upstreamDownSince = DateTime.MinValue;
+                                upstreamDownNotified = false;
+                            }
                             if (miCopyIp != null) miCopyIp.Enabled = !string.IsNullOrEmpty(ov.ExitIp);
                             if (miResume != null) miResume.Enabled = pausePending;
                             int colorArgb = m.Level == StatusLevel.Protected ? Color.FromArgb(46, 204, 113).ToArgb()

@@ -6,15 +6,16 @@ LocalEgress is **not** a proxy client: it does not provide nodes, subscriptions,
 
 ## Status
 
-- **M0 (P0)**: ✅ complete (2026-12-08) — configuration-driven portable package, verified on a real machine.
-- **M1**: ✅ complete — Windows service, CLI, tray status light; switch, reboot, uninstall/reinstall acceptance passed.
-- **M2**: ✅ rules presets + `rules test`, upstream fallbacks (`fallback` group), conflict detection.
-- **M3**: ✅ WinForms GUI (tray, overview, upstream, logs, settings); replaces the standalone tray at logon.
-- **M4**: ✅ portable packaging (`scripts/package.ps1`), `VERSION`/`update.json` + `update-check`, GitHub Actions workflow, docs.
-- **M5**: ✅ 1.0.0 release package produced.
+- **M0 (P0)**: 鉁?complete (2026-12-08) 鈥?configuration-driven portable package, verified on a real machine.
+- **M1**: 鉁?complete 鈥?Windows service, CLI, tray status light; switch, reboot, uninstall/reinstall acceptance passed.
+- **M2**: 鉁?rules presets + `rules test`, upstream fallbacks (`fallback` group), conflict detection.
+- **M3**: 鉁?WinForms GUI (tray, overview, upstream, logs, settings); replaces the standalone tray at logon.
+- **M4**: 鉁?portable packaging (`scripts/package.ps1`), `VERSION`/`update.json` + `update-check`, GitHub Actions workflow, docs.
+- **M5**: 鉁?1.0.0 release package produced.
 - **1.0.2**: TLS fix (exit IP works), exit/direct IP cards, live speed meter with sparkline, redesigned overview, DPI awareness.
 - **1.0.3**: rebuilt upstream/settings pages, 30-second safe rollback for config changes, timed pause + floating meter, upstream quality timeline, leak/consistency checks.
 - **1.1.0**: optional loopback REST controller (secret + ACL) and the Connections page (who uses traffic / why a site is proxied).
+- **1.1.1**: quality-page bandwidth sampling, 60 s upstream-port tray alert, ownership-based IPv6 check.
 - Stack is .NET Framework 4.8 `csc` because no .NET SDK is available on the machine (see `docs/m1-report.md`).
 
 ## Commands

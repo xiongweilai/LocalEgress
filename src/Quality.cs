@@ -1,4 +1,4 @@
-﻿// Quality.cs — "is my upstream actually any good?"
+// Quality.cs — "is my upstream actually any good?"
 //   ProxyProbe      : one end-to-end request THROUGH the upstream (SOCKS5 or HTTP CONNECT), classifying failures
 //   UpstreamMonitor : samples every N seconds, keeps 24 h in memory, appends daily CSV files, prunes after 30 days
 //   QualityStats    : uptime %, average / P95 latency, outage list
@@ -13,7 +13,10 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
 using System.IO;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
@@ -34,6 +37,15 @@ namespace LocalEgress.Ui
     {
         public readonly string Stage;
         public ProbeException(string stage, string message) : base(message) { Stage = stage; }
+    }
+
+    public sealed class BandwidthResult
+    {
+        public bool Ok;
+        public long Kbps;
+        public long Bytes;
+        public long Ms;
+        public string Error;
     }
 
     public static class ProxyProbe
@@ -98,6 +110,79 @@ namespace LocalEgress.Ui
             }
             sw.Stop();
             r.Ms = sw.ElapsedMilliseconds;
+            return r;
+        }
+
+        /// <summary>Download a bounded body THROUGH the upstream and report KB/s. Used by the quality page.</summary>
+        public static BandwidthResult Measure(string type, string host, int port, string targetHost, int targetPort,
+                                              string path, int bytes, int timeoutMs)
+        {
+            BandwidthResult r = new BandwidthResult();
+            Stopwatch sw = Stopwatch.StartNew();
+            TcpClient tc = new TcpClient();
+            Stream st = null;
+            try
+            {
+                IAsyncResult ar = tc.BeginConnect(host, port, null, null);
+                if (!ar.AsyncWaitHandle.WaitOne(timeoutMs)) throw new ProbeException("port", "连接上游端口超时");
+                tc.EndConnect(ar);
+                tc.ReceiveTimeout = timeoutMs;
+                tc.SendTimeout = timeoutMs;
+                NetworkStream ns = tc.GetStream();
+                if (string.Equals(type, "socks5", StringComparison.OrdinalIgnoreCase))
+                    Socks5Connect(ns, targetHost, targetPort);
+                else
+                    HttpConnect(ns, targetHost, targetPort);
+
+                if (targetPort == 443)
+                {
+                    SslStream ssl = new SslStream(ns, false);
+                    ssl.AuthenticateAsClient(targetHost);
+                    st = ssl;
+                }
+                else st = ns;
+                st.ReadTimeout = timeoutMs;
+                st.WriteTimeout = timeoutMs;
+
+                byte[] req = Encoding.ASCII.GetBytes("GET " + path + " HTTP/1.1\r\nHost: " + targetHost
+                    + "\r\nUser-Agent: LocalEgress/1.1\r\nAccept: */*\r\nConnection: close\r\n\r\n");
+                st.Write(req, 0, req.Length);
+                string line = ReadLine(st);
+                int code = StatusCode(line);
+                if (code < 200 || code >= 400) throw new ProbeException("remote", "目标返回异常：" + (line ?? "无响应"));
+                for (int i = 0; i < 64; i++)
+                {
+                    string l = ReadLine(st);
+                    if (string.IsNullOrEmpty(l)) break;
+                }
+
+                byte[] buf = new byte[16384];
+                long total = 0;
+                long started = sw.ElapsedMilliseconds;
+                while (total < bytes)
+                {
+                    int k;
+                    try { k = st.Read(buf, 0, buf.Length); }
+                    catch (IOException) { break; }
+                    if (k <= 0) break;
+                    total += k;
+                }
+                long elapsed = Math.Max(1, sw.ElapsedMilliseconds - started);
+                r.Bytes = total;
+                r.Ms = elapsed;
+                r.Kbps = (long)(total / 1024.0 * 1000.0 / elapsed);
+                r.Ok = total > 0;
+                if (!r.Ok) r.Error = "未收到数据";
+            }
+            catch (ProbeException pe) { r.Error = pe.Message; }
+            catch (Exception ex) { r.Error = ex.Message; }
+            finally
+            {
+                try { if (st != null) st.Dispose(); } catch (Exception) { }
+                tc.Close();
+            }
+            sw.Stop();
+            if (r.Ms == 0) r.Ms = sw.ElapsedMilliseconds;
             return r;
         }
 
@@ -176,7 +261,7 @@ namespace LocalEgress.Ui
             return buf;
         }
 
-        private static string ReadLine(NetworkStream s)
+        private static string ReadLine(Stream s)
         {
             StringBuilder sb = new StringBuilder();
             try
@@ -226,12 +311,18 @@ namespace LocalEgress.Ui
         public string TargetPath = "/generate_204";
         public int IntervalSec = 30;
         public int TimeoutMs = 5000;
+        public int BandwidthEverySec = 300;
 
         private readonly string _dir;
         private readonly object _lock = new object();
         private readonly List<QualitySample> _ring = new List<QualitySample>();
         private System.Threading.Timer _timer;
+        private System.Threading.Timer _bwTimer;
         private int _busy;
+        private int _bwBusy;
+        private long _bwAt, _bwKbps, _bwBytes;
+        private int _bwMs;
+        private string _bwError;
         private DateTime _lastCleanup = DateTime.MinValue;
 
         public UpstreamMonitor(string dataDir) { _dir = dataDir; }
@@ -254,6 +345,8 @@ namespace LocalEgress.Ui
             LoadHistory();
             int period = Math.Max(5, IntervalSec) * 1000;
             _timer = new System.Threading.Timer(new TimerCallback(Tick), null, 2000, period);
+            int bwPeriod = Math.Max(60, BandwidthEverySec) * 1000;
+            _bwTimer = new System.Threading.Timer(new TimerCallback(BandwidthTick), null, 20000, bwPeriod);
         }
 
         public void Dispose()
@@ -261,6 +354,58 @@ namespace LocalEgress.Ui
             System.Threading.Timer t = _timer;
             _timer = null;
             if (t != null) t.Dispose();
+            System.Threading.Timer b = _bwTimer;
+            _bwTimer = null;
+            if (b != null) b.Dispose();
+        }
+
+        public string BandwidthText()
+        {
+            lock (_lock)
+            {
+                if (_bwAt == 0) return "待测（每 5 分钟）";
+                if (!string.IsNullOrEmpty(_bwError)) return "失败：" + _bwError;
+                if (_bwKbps >= 1024) return (_bwKbps / 1024.0).ToString("0.0", CultureInfo.InvariantCulture) + " MB/s";
+                return _bwKbps.ToString(CultureInfo.InvariantCulture) + " KB/s";
+            }
+        }
+
+        private void BandwidthTick(object state)
+        {
+            if (Interlocked.Exchange(ref _bwBusy, 1) == 1) return;
+            try
+            {
+                BandwidthResult br = ProxyProbe.Measure(Type, Host, Port, "speed.cloudflare.com", 443,
+                    "/__down?bytes=1048576", 1048576, 25000);
+                long now = DateTime.UtcNow.Ticks;
+                lock (_lock)
+                {
+                    _bwAt = now;
+                    _bwKbps = br.Kbps;
+                    _bwBytes = br.Bytes;
+                    _bwMs = (int)Math.Min(br.Ms, int.MaxValue);
+                    _bwError = br.Ok ? null : (br.Error == null ? "未知错误" : br.Error);
+                }
+                AppendBandwidth(now, br);
+            }
+            catch (Exception) { }
+            finally { Interlocked.Exchange(ref _bwBusy, 0); }
+        }
+
+        private void AppendBandwidth(long utcTicks, BandwidthResult br)
+        {
+            try
+            {
+                Directory.CreateDirectory(_dir);
+                DateTime local = new DateTime(utcTicks, DateTimeKind.Utc).ToLocalTime();
+                string f = Path.Combine(_dir, "upstream-bandwidth-" + local.ToString("yyyyMMdd", CultureInfo.InvariantCulture) + ".csv");
+                string line = local.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) + ","
+                    + br.Kbps.ToString(CultureInfo.InvariantCulture) + "," + br.Ms.ToString(CultureInfo.InvariantCulture)
+                    + "," + br.Bytes.ToString(CultureInfo.InvariantCulture) + ","
+                    + (br.Ok ? "ok" : (br.Error == null ? "err" : br.Error.Replace(",", " "))) + "\r\n";
+                File.AppendAllText(f, line, new UTF8Encoding(false));
+            }
+            catch (Exception) { }
         }
 
         public QualitySample[] Snapshot()
@@ -358,6 +503,10 @@ namespace LocalEgress.Ui
             try
             {
                 foreach (string f in Directory.GetFiles(_dir, "upstream-quality-*.csv"))
+                {
+                    if ((DateTime.Now - File.GetLastWriteTime(f)).TotalDays > 30) File.Delete(f);
+                }
+                foreach (string f in Directory.GetFiles(_dir, "upstream-bandwidth-*.csv"))
                 {
                     if ((DateTime.Now - File.GetLastWriteTime(f)).TotalDays > 30) File.Delete(f);
                 }
@@ -610,7 +759,7 @@ namespace LocalEgress.Ui
     {
         private readonly UpstreamMonitor _mon;
         private readonly System.Windows.Forms.Timer _timer;
-        private Label _uptime, _avg, _p95, _outages, _note;
+        private Label _uptime, _avg, _p95, _outages, _bw, _note;
         private TimelineBar _bar;
         private ListView _list;
         private QualityStats _last;
@@ -632,6 +781,7 @@ namespace LocalEgress.Ui
             stats.Controls.Add(MakeStat("平均延迟", out _avg));
             stats.Controls.Add(MakeStat("P95 延迟", out _p95));
             stats.Controls.Add(MakeStat("中断次数", out _outages));
+            stats.Controls.Add(MakeStat("下载带宽（1MB）", out _bw));
             root.Controls.Add(stats, 0, 0);
 
             _bar = new TimelineBar();
@@ -748,8 +898,15 @@ namespace LocalEgress.Ui
             }
             _list.EndUpdate();
 
+            string bt = _mon.BandwidthText();
+            _bw.Text = bt;
+            _bw.ForeColor = bt.StartsWith("失败", StringComparison.Ordinal) ? Theme.Bad
+                          : (bt.StartsWith("待测", StringComparison.Ordinal) ? Theme.Muted : Theme.Good);
+
             _note.Text = "探测：每 " + _mon.IntervalSec.ToString(CultureInfo.InvariantCulture) + " 秒经上游（"
-                + _mon.Describe() + "）访问 " + _mon.TargetHost + "；绿=正常，黄=部分失败，红=全部失败，灰=无数据。";
+                + _mon.Describe() + "）访问 " + _mon.TargetHost + "；绿=正常，黄=部分失败，红=全部失败，灰=无数据。"
+                + " 带宽：每 " + Math.Max(60, _mon.BandwidthEverySec).ToString(CultureInfo.InvariantCulture)
+                + " 秒经上游下载 1MB 测试。";
         }
 
         private void Export()
@@ -762,6 +919,8 @@ namespace LocalEgress.Ui
             try
             {
                 string text = _last.BuildReport(_mon.Describe(), _mon.TargetHost, _mon.IntervalSec);
+                text += "\r\n带宽（最近）：" + _mon.BandwidthText() + "；采样间隔 "
+                    + Math.Max(60, _mon.BandwidthEverySec).ToString(CultureInfo.InvariantCulture) + " 秒。\r\n";
                 File.WriteAllText(dlg.FileName, text, new UTF8Encoding(true));
             }
             catch (Exception ex)
