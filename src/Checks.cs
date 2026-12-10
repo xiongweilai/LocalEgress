@@ -1,4 +1,4 @@
-﻿// Checks.cs — one-click leak / consistency check with traffic-light results.
+// Checks.cs — one-click leak / consistency check with traffic-light results.
 //   1. TUN adapter up?                      4. IPv6 reachable directly (possible bypass)?
 //   2. DNS handled by mihomo (fake-ip)?     5. System proxy consistent with TUN?
 //   3. Exit IP vs direct IP (split works?)  6. DNS servers in use (info)
@@ -9,9 +9,11 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Globalization;
+using System.IO;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -134,16 +136,128 @@ namespace LocalEgress.Ui
 
         private static CheckItem CheckIpv6(CheckOptions o, bool tunUp)
         {
-            const string name = "IPv6 泄漏";
+            const string name = "IPv6 出网";
+
+            List<string> local = PhysicalGlobalIpv6(o);
+            if (local.Count == 0)
+                return new CheckItem(name, CheckLevel.Pass,
+                    "本机物理网卡没有全局 IPv6 地址（本机无公网 IPv6），无需担心 IPv6 出网");
+
             IpResult r = IpProbe.Query(o.Ipv6Endpoints, o.TimeoutMs);
             bool reachable = r.Ok && r.Ip != null && r.Ip.IndexOf(':') >= 0;
             if (!reachable)
-                return new CheckItem(name, CheckLevel.Pass, "没有可用的 IPv6 出网路径，不会产生 IPv6 泄漏");
-            if (!tunUp)
-                return new CheckItem(name, CheckLevel.Info, "TUN 未启用；本机可用 IPv6 出网（" + r.Ip + "）");
+                return new CheckItem(name, CheckLevel.Pass,
+                    "本机有全局 IPv6 地址，但未能通过 IPv6 出网"
+                    + (r.Error == null ? "" : "（" + r.Error + "）") + "，无 IPv6 出网路径");
+
+            IpResult exit = IpProbe.Query(o.ProxyEndpoints, o.TimeoutMs);
+            if (!exit.Ok || string.IsNullOrEmpty(exit.Ip))
+                return new CheckItem(name, CheckLevel.Info,
+                    "检测到 IPv6 出网，地址 " + r.Ip + "；出口 IPv4 查询失败，无法比较归属");
+
+            IpOwner v6 = LookupOwner(r.Ip, o.TimeoutMs);
+            IpOwner v4 = LookupOwner(exit.Ip, o.TimeoutMs);
+            string basis;
+            bool same;
+            if (!CompareOwner(v4, v6, out same, out basis))
+                return new CheckItem(name, CheckLevel.Info,
+                    "检测到 IPv6 出网，地址 " + r.Ip + "；无法确认归属（出口 " + exit.Ip
+                    + (v4.Org == null ? "" : " " + v4.Org) + "；IPv6 " + (v6.Org == null ? "" : v6.Org) + "）");
+
+            string prefix = tunUp ? "" : "TUN 未启用；";
+            if (same)
+                return new CheckItem(name, CheckLevel.Pass,
+                    prefix + "检测到 IPv6 出网，地址 " + r.Ip + " 与出口 " + exit.Ip
+                    + " 同属 " + basis + "，未发现异常");
             return new CheckItem(name, CheckLevel.Warn,
-                "本机可以直接用 IPv6 出网（" + r.Ip + "）：IPv6 流量不经过代理，可能暴露真实地址。"
-                + "需要避免时，请关闭网卡的 IPv6 或让 IPv6 也进入 TUN。");
+                prefix + "检测到 IPv6 出网，地址 " + r.Ip + " 不属于出口（出口 " + exit.Ip
+                + " 属于 " + (v4.Org == null ? "未知" : v4.Org) + "；IPv6 属于 "
+                + (v6.Org == null ? "未知" : v6.Org) + "）");
+        }
+
+        private sealed class IpOwner
+        {
+            public bool Ok;
+            public string Org;
+            public string Asn;
+            public string Country;
+        }
+
+        private static IpOwner LookupOwner(string ip, int timeoutMs)
+        {
+            IpOwner o = new IpOwner();
+            try
+            {
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create("https://ipinfo.io/" + ip + "/json");
+                req.Timeout = timeoutMs;
+                req.ReadWriteTimeout = timeoutMs;
+                req.UserAgent = "LocalEgress/1.1";
+                using (WebResponse resp = req.GetResponse())
+                using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                {
+                    string json = sr.ReadToEnd();
+                    Match org = Regex.Match(json, "\"org\"\\s*:\\s*\"([^\"]*)\"");
+                    if (org.Success) o.Org = org.Groups[1].Value;
+                    Match asn = Regex.Match(o.Org == null ? "" : o.Org, "AS\\d+");
+                    if (asn.Success) o.Asn = asn.Value;
+                    Match country = Regex.Match(json, "\"country\"\\s*:\\s*\"([^\"]*)\"");
+                    if (country.Success) o.Country = country.Groups[1].Value;
+                    o.Ok = !string.IsNullOrEmpty(o.Org);
+                }
+            }
+            catch (Exception) { o.Ok = false; }
+            return o;
+        }
+
+        private static bool CompareOwner(IpOwner a, IpOwner b, out bool same, out string basis)
+        {
+            same = false;
+            basis = null;
+            if (a == null || b == null || !a.Ok || !b.Ok) return false;
+            if (!string.IsNullOrEmpty(a.Asn) && !string.IsNullOrEmpty(b.Asn))
+            {
+                same = string.Equals(a.Asn, b.Asn, StringComparison.OrdinalIgnoreCase);
+                basis = a.Asn + " " + a.Org;
+                return true;
+            }
+            same = string.Equals(a.Org, b.Org, StringComparison.OrdinalIgnoreCase);
+            basis = a.Org;
+            return true;
+        }
+
+        /// <summary>Global unicast IPv6 on a physical Ethernet/Wi-Fi NIC, excluding TUN/virtual/loopback.</summary>
+        private static List<string> PhysicalGlobalIpv6(CheckOptions o)
+        {
+            List<string> list = new List<string>();
+            try
+            {
+                foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (nic.OperationalStatus != OperationalStatus.Up) continue;
+                    if (string.Equals(nic.Name, o.TunName, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (nic.NetworkInterfaceType != NetworkInterfaceType.Ethernet
+                        && nic.NetworkInterfaceType != NetworkInterfaceType.Wireless80211) continue;
+                    string desc = (nic.Name + " " + nic.Description).ToLowerInvariant();
+                    string[] skip = new string[] { "virtual", "vmware", "hyper-v", "vethernet", "tap", "tun",
+                        "wsl", "docker", "vpn", "tailscale", "zerotier", "loopback", "bluetooth", "meta" };
+                    bool bad = false;
+                    foreach (string s in skip) { if (desc.IndexOf(s, StringComparison.Ordinal) >= 0) { bad = true; break; } }
+                    if (bad) continue;
+
+                    foreach (UnicastIPAddressInformation ua in nic.GetIPProperties().UnicastAddresses)
+                    {
+                        IPAddress a = ua.Address;
+                        if (a.AddressFamily != System.Net.Sockets.AddressFamily.InterNetworkV6) continue;
+                        if (a.IsIPv6LinkLocal || a.IsIPv6SiteLocal || a.IsIPv6Multicast || a.IsIPv6Teredo) continue;
+                        byte[] b = a.GetAddressBytes();
+                        if (b.Length != 16 || (b[0] & 0xE0) != 0x20) continue;   // 2000::/3 global unicast
+                        string s = a.ToString();
+                        if (!list.Contains(s)) list.Add(s);
+                    }
+                }
+            }
+            catch (Exception) { }
+            return list;
         }
 
         private static CheckItem CheckSystemProxy(bool tunUp)
