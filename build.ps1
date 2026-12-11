@@ -93,6 +93,7 @@ Compile 'winexe' (Join-Path $out 'LocalEgress.Gui.exe') @(
     (Join-Path $src 'OverviewPanel.cs'),
     (Join-Path $src 'Theme.cs'),
     (Join-Path $src 'Pages.cs'),
+    (Join-Path $src 'UpstreamDiscovery.cs'),
     (Join-Path $src 'Safety.cs'),
     (Join-Path $src 'FloatingMeter.cs'),
     (Join-Path $src 'Quality.cs'),

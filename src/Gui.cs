@@ -5,6 +5,8 @@ using System.Drawing;
 using System.IO;
 using System.Text;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
@@ -17,6 +19,7 @@ namespace LocalEgress
         private readonly bool startHidden;
         private Config cfg;
         private readonly string dataDir;
+        private readonly string uiDataDir;
         private readonly string floatingState;
 
         private TabControl tabs;
@@ -50,14 +53,18 @@ namespace LocalEgress
         private string lastServiceRaw = "";
         private DateTime upstreamDownSince = DateTime.MinValue;
         private bool upstreamDownNotified;
+        private volatile bool autoDetecting;
+        private DateTime lastAutoDetect = DateTime.MinValue;
 
         public MainForm(bool hidden)
         {
             startHidden = hidden;
             cfg = Config.Load(true);
             dataDir = AppPaths.DataDir;
-            floatingState = Path.Combine(dataDir, "floating.state");
+            uiDataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LocalEgress");
+            floatingState = Path.Combine(uiDataDir, "floating.state");
             Directory.CreateDirectory(dataDir);
+            Directory.CreateDirectory(uiDataDir);
 
             AutoScaleDimensions = new SizeF(96F, 96F);
             AutoScaleMode = AutoScaleMode.Dpi;
@@ -68,9 +75,9 @@ namespace LocalEgress
             StartPosition = FormStartPosition.CenterScreen;
             ShowInTaskbar = !hidden;
 
-            monitor = new UpstreamMonitor(dataDir);
+            monitor = new UpstreamMonitor(uiDataDir);
             ApplyMonitorConfig();
-            pause = new PauseScheduler(Path.Combine(dataDir, "pause.until"));
+            pause = new PauseScheduler(Path.Combine(uiDataDir, "pause.until"));
 
             BuildUi();
             iconGreen = MakeIcon(Color.FromArgb(46, 204, 113));
@@ -362,6 +369,7 @@ namespace LocalEgress
             m.Type = cfg.upstream.type;
             m.Host = cfg.upstream.host;
             m.Port = cfg.upstream.port;
+            m.AutoDetect = cfg.upstream.auto_detect;
             m.Fallbacks = new List<string>();
             if (cfg.upstream.fallbacks != null)
             {
@@ -392,6 +400,35 @@ namespace LocalEgress
                 ApplyMonitorConfig();
             }
             catch (Exception ex) { Toast("重新载入配置失败：" + ex.Message, true); }
+        }
+
+        private static string CandidateKey(string type, string host, int port)
+        {
+            return (type ?? "").ToLowerInvariant() + "|" + host + ":" + port;
+        }
+
+        private static string[] AddConfirmed(string[] existing, string type, string host, int port)
+        {
+            string key = CandidateKey(type, host, port);
+            List<string> list = new List<string>();
+            if (existing != null)
+            {
+                foreach (string s in existing)
+                {
+                    if (!string.IsNullOrEmpty(s) && !list.Contains(s)) list.Add(s);
+                }
+            }
+            if (!list.Contains(key)) list.Add(key);
+            return list.ToArray();
+        }
+
+        private bool IsConfirmed(UpstreamCandidate c)
+        {
+            if (cfg.upstream.confirmed == null) return false;
+            string key = CandidateKey(c.Type, c.Host, c.Port);
+            foreach (string s in cfg.upstream.confirmed)
+                if (string.Equals(s, key, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
         }
 
         private static List<UpstreamConfig> ParseFallbacks(string type, List<string> lines)
@@ -439,6 +476,8 @@ namespace LocalEgress
                     cfg.upstream.type = m.Type;
                     cfg.upstream.host = m.Host;
                     cfg.upstream.port = m.Port;
+                    cfg.upstream.auto_detect = m.AutoDetect;
+                    cfg.upstream.confirmed = AddConfirmed(cfg.upstream.confirmed, m.Type, m.Host, m.Port);
                     cfg.upstream.fallbacks = ParseFallbacks(m.Type, m.Fallbacks).ToArray();
                     SaveConfigFile();
                     ok = RunElevatedWait("apply");
@@ -560,7 +599,7 @@ namespace LocalEgress
         private void ShowFloating(bool on)
         {
             if (ov == null || ov.Meter == null) return;
-            if (fm == null || fm.IsDisposed) fm = new FloatingMeter(ov.Meter, Path.Combine(dataDir, "floating.pos"));
+            if (fm == null || fm.IsDisposed) fm = new FloatingMeter(ov.Meter, Path.Combine(uiDataDir, "floating.pos"));
             if (on && !fm.Visible) fm.Show();
             if (!on && fm.Visible) fm.Hide();
             try { File.WriteAllText(floatingState, on ? "1" : "0"); } catch { }
@@ -580,7 +619,7 @@ namespace LocalEgress
         private void ToggleFloat()
         {
             if (ov == null || ov.Meter == null) { Toast("网速采样尚未启动。", true); return; }
-            if (fm == null || fm.IsDisposed) fm = new FloatingMeter(ov.Meter, Path.Combine(dataDir, "floating.pos"));
+            if (fm == null || fm.IsDisposed) fm = new FloatingMeter(ov.Meter, Path.Combine(uiDataDir, "floating.pos"));
             fm.Toggle();
             try { File.WriteAllText(floatingState, fm.Visible ? "1" : "0"); } catch { }
         }
@@ -600,6 +639,88 @@ namespace LocalEgress
             toast.Text = text;
             toast.ForeColor = error ? Theme.Bad : Theme.Good;
             if (toastTimer != null) { toastTimer.Stop(); toastTimer.Start(); }
+        }
+
+        // ---------------------------------------------------------------- auto upstream
+
+        private void MaybeAutoDetectUpstream()
+        {
+            if (!cfg.upstream.auto_detect || autoDetecting) return;
+            if (upstreamDownSince == DateTime.MinValue) return;
+            if ((DateTime.UtcNow - upstreamDownSince).TotalSeconds < 8) return;
+            if ((DateTime.UtcNow - lastAutoDetect).TotalSeconds < 30) return;
+
+            autoDetecting = true;
+            lastAutoDetect = DateTime.UtcNow;
+            ThreadPool.QueueUserWorkItem(delegate(object state)
+            {
+                UpstreamCandidate best = null;
+                try
+                {
+                    List<UpstreamCandidate> found = UpstreamDiscovery.Scan(700);
+                    foreach (UpstreamCandidate c in found)
+                    {
+                        if (IsConfirmed(c)) { best = c; break; }
+                    }
+                }
+                catch { }
+
+                if (best == null)
+                {
+                    autoDetecting = false;
+                    return;
+                }
+                if (string.Equals(best.Type, cfg.upstream.type, StringComparison.OrdinalIgnoreCase)
+                    && best.Host == cfg.upstream.host && best.Port == cfg.upstream.port)
+                {
+                    autoDetecting = false;
+                    return;
+                }
+                string from = cfg.upstream.type + " " + cfg.upstream.host + ":" + cfg.upstream.port;
+
+                FileSnapshot snap = null;
+                bool ok = false;
+                try
+                {
+                    snap = FileSnapshot.Take(AppPaths.ConfigFile);
+                    cfg.upstream.type = best.Type;
+                    cfg.upstream.host = best.Host;
+                    cfg.upstream.port = best.Port;
+                    SaveConfigFile();
+                    ok = RunElevatedWait("apply");
+                }
+                catch (Exception) { ok = false; }
+
+                if (!ok)
+                {
+                    autoDetecting = false;
+                    if (snap != null) RevertAsync(snap, "自动切换上游失败，已恢复原设置。");
+                    return;
+                }
+
+                try
+                {
+                    string logDir = Path.Combine(dataDir, "logs");
+                    Directory.CreateDirectory(logDir);
+                    File.AppendAllText(Path.Combine(logDir, "upstream-switch.log"),
+                        DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + from + " -> " + best.Display + "\r\n");
+                }
+                catch { }
+
+                try
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        LoadUpstreamPage();
+                        monitor.Reconfigure(best.Type, best.Host, best.Port);
+                        upstreamDownSince = DateTime.MinValue;
+                        upstreamDownNotified = false;
+                        Toast("上游已自动切换：" + from + " -> " + best.Display, false);
+                        autoDetecting = false;
+                    }));
+                }
+                catch (Exception) { autoDetecting = false; }
+            });
         }
 
         // ---------------------------------------------------------------- status
@@ -676,11 +797,12 @@ namespace LocalEgress
                                 if (!upstreamDownNotified && (DateTime.UtcNow - upstreamDownSince).TotalSeconds >= 60)
                                 {
                                     upstreamDownNotified = true;
-                                    tray.ShowBalloonTip(8000, "上游端口不通",
+                                    tray.ShowBalloonTip(8000, "当前直连 · 未接管",
                                         cfg.upstream.type + " " + cfg.upstream.host + ":" + cfg.upstream.port
-                                        + " 已连续 60 秒不可达，LocalEgress 可能无法接管。", ToolTipIcon.Warning);
-                                    Toast("上游端口已连续 60 秒不通，请检查速连。", true);
+                                        + " 已连续 60 秒不可达；当前直连，未接管代理流量。", ToolTipIcon.Warning);
+                                    Toast("上游端口已连续 60 秒不可达，当前直连，未接管代理流量。", true);
                                 }
+                                if (cfg.upstream.auto_detect) MaybeAutoDetectUpstream();
                             }
                             else
                             {
@@ -814,12 +936,35 @@ namespace LocalEgress
         {
             LocalEgress.Ui.Tls.Enable();
             bool hidden = args.Length > 0 && args[0] == "--tray";
-            bool created;
-            Mutex mutex = new Mutex(true, "LocalEgressGui", out created);
-            if (!created) return;
+            Mutex mutex = null;
+            try
+            {
+                SecurityIdentifier world = new SecurityIdentifier(WellKnownSidType.WorldSid, null);
+                MutexSecurity sec = new MutexSecurity();
+                sec.AddAccessRule(new MutexAccessRule(world, MutexRights.FullControl, AccessControlType.Allow));
+                bool created;
+                mutex = new Mutex(true, @"Global\LocalEgressGui", out created, sec);
+                if (!created) return;
+            }
+            catch
+            {
+                bool created;
+                mutex = new Mutex(true, "LocalEgressGui", out created);
+                if (!created) return;
+            }
+
+            // A stale GUI from an older install may still be alive; only one is allowed.
+            int self = Process.GetCurrentProcess().Id;
+            foreach (Process p in Process.GetProcessesByName("LocalEgress.Gui"))
+            {
+                if (p.Id == self) continue;
+                try { p.Kill(); } catch { }
+            }
+
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             Application.Run(new MainForm(hidden));
+            GC.KeepAlive(mutex);
         }
     }
 }

@@ -1,4 +1,4 @@
-﻿// Pages.cs — rebuilt "上游" and "设置" pages. They only exchange simple models with the host form, so the existing
+// Pages.cs — rebuilt "上游" and "设置" pages. They only exchange simple models with the host form, so the existing
 // config load/save code stays where it is:   page.Load(model)  →  user edits  →  SaveClicked  →  page.Collect().
 // Fixes the upstream-type bug seen in the screenshot (socks5 config displayed as "http"): the type combo is filled with
 // stable values and selected by value; an unknown value is shown as "（未知：x）" and written back unchanged.
@@ -8,6 +8,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Globalization;
+using System.Threading;
 using System.Windows.Forms;
 
 namespace LocalEgress.Ui
@@ -19,19 +20,80 @@ namespace LocalEgress.Ui
         public string Type = "socks5";
         public string Host = "127.0.0.1";
         public int Port = 11808;
+        public bool AutoDetect;
         public List<string> Fallbacks = new List<string>();   // "host:port" per entry
     }
 
-    public sealed class UpstreamPage : UserControl
+    internal static class CandidatePicker
     {
-        public event EventHandler SaveClicked;
+        public static UpstreamCandidate Pick(IWin32Window owner, List<UpstreamCandidate> list)
+        {
+            if (list == null || list.Count == 0) return null;
+            if (list.Count == 1)
+            {
+                string text = "检测到本机代理：\r\n\r\n  " + list[0].Display
+                    + "\r\n\r\n使用这个上游？";
+                DialogResult r;
+                if (owner != null)
+                    r = MessageBox.Show(owner, text, "LocalEgress 确认上游", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                else
+                    r = MessageBox.Show(text, "LocalEgress 确认上游", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                return r == DialogResult.Yes ? list[0] : null;
+            }
+
+            using (Form f = new Form())
+            {
+                f.Text = "LocalEgress 选择上游";
+                f.StartPosition = FormStartPosition.CenterParent;
+                f.Width = 430;
+                f.Height = 300;
+                f.MinimizeBox = false;
+                f.MaximizeBox = false;
+                f.FormBorderStyle = FormBorderStyle.FixedDialog;
+
+                ListBox lb = new ListBox();
+                lb.Dock = DockStyle.Fill;
+                lb.IntegralHeight = false;
+                foreach (UpstreamCandidate c in list) lb.Items.Add(c.Display);
+                if (lb.Items.Count > 0) lb.SelectedIndex = 0;
+
+                FlowLayoutPanel bar = new FlowLayoutPanel();
+                bar.Dock = DockStyle.Bottom;
+                bar.FlowDirection = FlowDirection.RightToLeft;
+                bar.Height = 40;
+                Button ok = new Button();
+                ok.Text = "使用";
+                ok.DialogResult = DialogResult.OK;
+                ok.Width = 90;
+                Button cancel = new Button();
+                cancel.Text = "取消";
+                cancel.DialogResult = DialogResult.Cancel;
+                cancel.Width = 90;
+                bar.Controls.Add(ok);
+                bar.Controls.Add(cancel);
+
+                f.Controls.Add(lb);
+                f.Controls.Add(bar);
+                f.AcceptButton = ok;
+                f.CancelButton = cancel;
+                if (f.ShowDialog(owner) == DialogResult.OK && lb.SelectedIndex >= 0)
+                    return list[lb.SelectedIndex];
+                return null;
+            }
+        }
+    }
+
+    public sealed class UpstreamPage : UserControl
+    {        public event EventHandler SaveClicked;
 
         private readonly ComboBox _type = new ComboBox();
         private readonly TextBox _host = new TextBox();
         private readonly NumericUpDown _port = new NumericUpDown();
         private readonly TextBox _fallbacks = new TextBox();
+        private readonly Button _detect = new Button();
         private readonly Button _test = new Button();
         private readonly Button _save = new Button();
+        private readonly CheckBox _auto = new CheckBox();
         private readonly Label _result = new Label();
         private readonly Label _dirty = new Label();
         private string _loadedKey = "";
@@ -62,15 +124,23 @@ namespace LocalEgress.Ui
             FlowLayoutPanel buttons = new FlowLayoutPanel();
             buttons.AutoSize = true;
             buttons.WrapContents = false;
+            _detect.Text = "检测本机代理";
+            _detect.Width = 120;
+            _detect.Height = 30;
             _test.Text = "测试主上游";
             _test.Width = 110;
             _test.Height = 30;
             _save.Text = "保存并应用";
             _save.Width = 110;
             _save.Height = 30;
+            buttons.Controls.Add(_detect);
             buttons.Controls.Add(_test);
             buttons.Controls.Add(_save);
             fb.AddFull(buttons);
+
+            _auto.Text = "上游断开时自动检测并切换（本机 HTTP/SOCKS5）";
+            _auto.AutoSize = true;
+            fb.AddFull(_auto);
 
             _result.AutoSize = true;
             _result.MaximumSize = new Size(560, 0);
@@ -87,6 +157,8 @@ namespace LocalEgress.Ui
             _host.TextChanged += delegate(object s, EventArgs e) { UpdateDirty(); };
             _port.ValueChanged += delegate(object s, EventArgs e) { UpdateDirty(); };
             _fallbacks.TextChanged += delegate(object s, EventArgs e) { UpdateDirty(); };
+            _auto.CheckedChanged += delegate(object s, EventArgs e) { UpdateDirty(); };
+            _detect.Click += delegate(object s, EventArgs e) { RunDetect(); };
             _test.Click += delegate(object s, EventArgs e) { RunTest(); };
             _save.Click += delegate(object s, EventArgs e) { OnSave(); };
         }
@@ -100,6 +172,7 @@ namespace LocalEgress.Ui
             if (p > 65535) p = 65535;
             _port.Value = p;
             _fallbacks.Text = string.Join("\r\n", m.Fallbacks.ToArray());
+            _auto.Checked = m.AutoDetect;
             _loadedKey = Key();
             UpdateDirty();
             if (known) ShowResult("", true);
@@ -119,6 +192,7 @@ namespace LocalEgress.Ui
             m.Type = Choice.GetValue(_type) ?? "socks5";
             m.Host = _host.Text.Trim();
             m.Port = (int)_port.Value;
+            m.AutoDetect = _auto.Checked;
             foreach (string line in _fallbacks.Text.Split('\n'))
             {
                 string t = line.Trim();
@@ -146,6 +220,7 @@ namespace LocalEgress.Ui
         {
             UpstreamModel m = Collect();
             return (m.Type ?? "") + "|" + m.Host + "|" + m.Port.ToString(CultureInfo.InvariantCulture) + "|"
+                   + (m.AutoDetect ? "auto" : "manual") + "|"
                    + string.Join(";", m.Fallbacks.ToArray());
         }
 
@@ -170,6 +245,35 @@ namespace LocalEgress.Ui
             }
             EventHandler h = SaveClicked;
             if (h != null) h(this, EventArgs.Empty);
+        }
+
+        private void RunDetect()
+        {
+            _detect.Enabled = false;
+            _test.Enabled = false;
+            ShowResult("正在扫描回环监听端口并实测 HTTP/SOCKS5…", true);
+            ThreadPool.QueueUserWorkItem(delegate(object state)
+            {
+                List<UpstreamCandidate> found = new List<UpstreamCandidate>();
+                try { found = UpstreamDiscovery.Scan(700); }
+                catch { }
+                Post(delegate
+                {
+                    _detect.Enabled = true;
+                    _test.Enabled = true;
+                    UpstreamCandidate best = CandidatePicker.Pick(FindForm(), found);
+                    if (best == null)
+                    {
+                        ShowResult("未选择上游。请确认 VPN/机场已启动，并开放本地端口。", false);
+                        return;
+                    }
+                    Choice.Select(_type, best.Type);
+                    _host.Text = best.Host;
+                    _port.Value = best.Port;
+                    UpdateDirty();
+                    ShowResult("已选择 " + best.Display + "；点“保存并应用”。", true);
+                });
+            });
         }
 
         private void RunTest()

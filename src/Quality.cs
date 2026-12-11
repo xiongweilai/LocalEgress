@@ -113,6 +113,59 @@ namespace LocalEgress.Ui
             return r;
         }
 
+        /// <summary>Read the exit IP through a no-auth SOCKS5/HTTP upstream. Returns "?" on failure.</summary>
+        public static string GetExitIp(string type, string host, int port, int timeoutMs)
+        {
+            TcpClient tc = new TcpClient();
+            NetworkStream s = null;
+            try
+            {
+                IAsyncResult ar = tc.BeginConnect(host, port, null, null);
+                if (!ar.AsyncWaitHandle.WaitOne(timeoutMs)) return "?";
+                tc.EndConnect(ar);
+                tc.ReceiveTimeout = timeoutMs;
+                tc.SendTimeout = timeoutMs;
+                s = tc.GetStream();
+                if (string.Equals(type, "socks5", StringComparison.OrdinalIgnoreCase))
+                    Socks5Connect(s, "api.ipify.org", 80);
+                else
+                    HttpConnect(s, "api.ipify.org", 80);
+
+                byte[] req = Encoding.ASCII.GetBytes("GET / HTTP/1.1\r\nHost: api.ipify.org\r\nUser-Agent: LocalEgress/1.1\r\nConnection: close\r\n\r\n");
+                s.Write(req, 0, req.Length);
+                string line = ReadLine(s);
+                if (StatusCode(line) < 200 || StatusCode(line) >= 400) return "?";
+                for (int i = 0; i < 64; i++)
+                {
+                    string l = ReadLine(s);
+                    if (string.IsNullOrEmpty(l)) break;
+                }
+                StringBuilder sb = new StringBuilder();
+                byte[] buf = new byte[256];
+                int total = 0;
+                while (total < 128)
+                {
+                    int k;
+                    try { k = s.Read(buf, 0, buf.Length); }
+                    catch (IOException) { break; }
+                    if (k <= 0) break;
+                    sb.Append(Encoding.ASCII.GetString(buf, 0, k));
+                    total += k;
+                }
+                string body = sb.ToString().Trim();
+                int nl = body.IndexOfAny(new char[] { '\r', '\n' });
+                if (nl >= 0) body = body.Substring(0, nl).Trim();
+                if (body.Length > 0 && body.Length <= 64) return body;
+                return "?";
+            }
+            catch { return "?"; }
+            finally
+            {
+                try { if (s != null) s.Dispose(); } catch { }
+                try { tc.Close(); } catch { }
+            }
+        }
+
         /// <summary>Download a bounded body THROUGH the upstream and report KB/s. Used by the quality page.</summary>
         public static BandwidthResult Measure(string type, string host, int port, string targetHost, int targetPort,
                                               string path, int bytes, int timeoutMs)

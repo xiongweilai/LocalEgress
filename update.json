@@ -1,6 +1,6 @@
-{
-  "version": "1.1.1",
-  "url": "",
-  "sha256": "",
-  "notes": "Quality page bandwidth sampling; tray alert when upstream port is unreachable for 60 s."
+﻿{
+    "version":  "1.1.2",
+    "url":  "",
+    "sha256":  "",
+    "notes":  "Auto-detect local HTTP/SOCKS5 upstream; GUI auto-switch when the configured upstream is down."
 }

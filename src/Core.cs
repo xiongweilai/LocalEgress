@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -44,6 +44,8 @@ namespace LocalEgress
     {
         public string type; public string host; public int port; public bool udp;
         public string username; public string password_dpapi; public int health_timeout_ms;
+        public bool auto_detect;
+        public string[] confirmed;
         public UpstreamConfig[] fallbacks;
     }
     public class TunConfig
