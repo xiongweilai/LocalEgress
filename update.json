@@ -1,0 +1,6 @@
+{
+    "version":  "1.1.7",
+    "url":  "",
+    "sha256":  "",
+    "notes":  "P3: export the redacted diagnostic bundle straight from the checks page (same Core implementation as LocalEgress diag), the last log without a ceiling (upstream-switch.log) now rotates with the others and log_keep is clamped to 1-20, a packaging gate that aborts on owner/identity/profile paths/secrets/non-documented private addresses, a preview-first rollback script, and docs/contract-spec.md freezing the behaviour a rewrite has to match."
+}

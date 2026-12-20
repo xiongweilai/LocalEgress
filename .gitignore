@@ -1,0 +1,33 @@
+bin/
+logs/
+data/
+dist/
+demo.exe
+config/localegress.json
+config/*.bak_*
+*.zip
+*.log
+*.bak
+.DS_Store
+Thumbs.db
+/LocalEgress/
+demo2.exe
+
+# --- local evidence / runtime artifacts: never commit (2026-12-19 privacy cleanup) ---
+backup/
+backup_/
+*.out
+*.err
+test/deploy-root/
+test/reload-root/
+test/build/
+sc-qc.txt
+service-state.txt
+*.bak_*
+*.bak_replacefix
+*.bak-pre-*
+
+# internal handoff / analysis docs: kept locally, not published
+HANDOFF.md
+docs/review-report-*.md
+docs/roadmap.md
