@@ -1,0 +1,943 @@
+//! The supervisor: lease → core → liveness → status tick → recovery → graceful stop.
+//!
+//! Contract §3 (status snapshot), §9 (recovery), §10 (the tick budget) and §11 (log ceilings). One tick is
+//! 2 s and rewrites `status.json` atomically; the controller is probed at start and after a recovery, not on
+//! every tick, because a probe carries an 8 s timeout and a hung controller must not stall the heartbeat.
+//! The start-up budget is 15 s (a cold core has to load its geo databases before it binds), but a core that
+//! exits is noticed on the first poll instead of being waited out.
+//!
+//! Stop order is fixed and matters: the core dies with its job object first, then the final snapshot says
+//! `health: false` / `leasePhase: RELEASING`, then the lease is released. A reader (GUI, `verify.ps1`) never
+//! sees "healthy" after the core is gone.
+
+use std::fs;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use le_core::controller::ControllerClient;
+use le_core::fsx::{read_text, local_stamp, RotatingLogger};
+use le_core::journal::RecoveryRequest;
+use le_core::lease::{Lease, LeaseError, LeaseOptions, LeasePhase, DEFAULT_STALE_AFTER, LEASE_OWNER};
+use le_core::render;
+use le_core::status::StatusSnapshot;
+use le_core::win::adapter;
+use le_core::{AppPaths, LocalEgressConfig};
+
+/// Bound on the upstream socket check. A listening socket answers in microseconds; anything slower is a
+/// fact worth reporting as "not reachable" rather than blocking the heartbeat.
+const UPSTREAM_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
+
+use crate::core_proc::{self, CoreProcess, CoreSpec};
+use crate::hotspot::{self, Action as HotspotAction, Binding, Machine as HotspotMachine, Phase};
+
+/// Lab override for the core command line; unset in production.
+pub const CORE_CMD_ENV: &str = "LOCALEGRESS_CORE_CMD";
+
+/// How the supervisor behaves. Defaults are the contract values; the lab overrides the core command.
+#[derive(Debug, Clone)]
+pub struct SupervisorConfig {
+    pub root: PathBuf,
+    /// `status.json` rewrite period (contract §3: about one second; the shipped build uses 2 s).
+    pub tick: Duration,
+    /// Budget for the core to answer on the controller port.
+    pub liveness_timeout: Duration,
+    /// How often to look at the stop flag while waiting.
+    pub poll: Duration,
+    /// Age after which an `ACTIVE` journal is considered abandoned.
+    pub stale_after: Duration,
+    pub mutex_name: String,
+    /// `Some` when `LOCALEGRESS_CORE_CMD` is set.
+    pub core_command: Option<String>,
+}
+
+impl SupervisorConfig {
+    pub fn for_root(root: impl Into<PathBuf>) -> Self {
+        let core_command = std::env::var(CORE_CMD_ENV).ok().filter(|value| !value.trim().is_empty());
+        Self {
+            root: root.into(),
+            tick: Duration::from_secs(2),
+            // A cold mihomo has to mmap a 60 MB binary, load three geo databases and create the TUN before
+            // it binds the controller; 8 s was tight enough that a slow disk read as "controller dead".
+            // 15 s still fails far earlier than a human would notice, and a core that exits is caught
+            // immediately by the child-process check inside the wait loop.
+            liveness_timeout: Duration::from_secs(15),
+            poll: Duration::from_millis(100),
+            stale_after: DEFAULT_STALE_AFTER,
+            mutex_name: le_core::lease::DEFAULT_MUTEX_NAME.to_string(),
+            core_command,
+        }
+    }
+}
+
+/// Why `run` returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunOutcome {
+    /// Another instance holds the lease. Nothing was written.
+    LeaseBusy(String),
+    Stopped,
+    Failed(String),
+}
+
+impl RunOutcome {
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::Stopped => 0,
+            Self::Failed(_) => 1,
+            Self::LeaseBusy(_) => 4,
+        }
+    }
+}
+
+pub struct Supervisor {
+    cfg: SupervisorConfig,
+}
+
+impl Supervisor {
+    pub fn new(cfg: SupervisorConfig) -> Self {
+        Self { cfg }
+    }
+
+    /// Run until `stop` is set. The caller owns the flag (console handler, SCM handler or a test).
+    pub fn run(&self, stop: &AtomicBool) -> RunOutcome {
+        let paths = AppPaths::from_root(self.cfg.root.clone());
+        let settings = read_settings(&paths);
+
+        // The lease comes first: a second instance must not write a single byte of the root.
+        let lease_options = LeaseOptions::new(paths.state_file())
+            .with_mutex_name(self.cfg.mutex_name.clone())
+            .with_stale_after(self.cfg.stale_after);
+        let (mut lease, takeover) = match Lease::acquire(&lease_options) {
+            Ok(pair) => pair,
+            Err(LeaseError::Busy { .. } | LeaseError::Mutex(_)) => {
+                return RunOutcome::LeaseBusy(format!(
+                    "another LocalEgress instance holds {}",
+                    self.cfg.mutex_name
+                ))
+            }
+            Err(other) => return RunOutcome::Failed(format!("lease: {other}")),
+        };
+
+        let logs = Logs {
+            guard: RotatingLogger::from_supervisor(paths.logs_dir().join("guard.log"), &settings.supervisor),
+            watcher: RotatingLogger::from_supervisor(paths.logs_dir().join("watcher.log"), &settings.supervisor),
+        };
+        logs.guard(&format!(
+            "supervisor start: root {} version {}",
+            paths.root().display(),
+            le_core::version::read(paths.root()).unwrap_or_else(|| "unknown".to_string())
+        ));
+        if let Some(takeover) = takeover {
+            logs.guard(&format!(
+                "lease {} taken over: {} (previous {} {})",
+                lease.lease_id(),
+                takeover.reason,
+                takeover.previous_phase,
+                takeover.previous_lease_id
+            ));
+        }
+        logs.guard(&format!("lease {} acquired, phase {}", lease.lease_id(), lease.phase()));
+
+        let mut status = StatusSnapshot {
+            service: "starting".to_string(),
+            lease_owner: LEASE_OWNER.to_string(),
+            lease_id: lease.lease_id().to_string(),
+            lease_phase: lease.phase().as_str().to_string(),
+            // `hotspotCompat` in the snapshot means "the TUN is yielded right now", not "the feature is
+            // configured". The config flag lives in the runtime below; the snapshot starts honest: false.
+            hotspot_compat: false,
+            ..Default::default()
+        };
+        self.publish(&paths, &mut status, &logs);
+
+        // The file the core is started with is rendered here, not shipped: a stale config from the previous
+        // install would otherwise run with rules nobody asked for. A failed render is reported and does not
+        // stop the service — the previous file stays, and `status.json` says what went wrong.
+        self.render_configs(&paths, &settings, &mut status, &logs);
+
+        let mut hotspot = HotspotRuntime::new(&paths, &settings, &logs);
+        let mut live = LiveState::new(&settings);
+        live.observe(&settings, &mut status);
+        self.publish(&paths, &mut status, &logs);
+
+        let mut core = self.start_core(&paths, &mut status, &logs);
+        // A core that failed to start, or one that does not answer, must not be reported as running.
+        if core.is_some() && self.wait_for_controller(&paths, stop, &mut status, &logs, core.as_ref()) {
+            if let Err(err) = lease.activate() {
+                logs.guard(&format!("activating the lease failed: {err}"));
+            }
+            status.lease_phase = lease.phase().as_str().to_string();
+            status.controller = true;
+            status.health = true;
+            status.service = "running".to_string();
+            status.recovery_blocked = false;
+            status.recovery_blocked_reason.clear();
+            logs.guard(&format!(
+                "core {} answered on the controller port",
+                core.as_ref().map_or(0, CoreProcess::pid)
+            ));
+        }
+
+        let mut next_tick = Instant::now();
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+
+            // 1. A dead core is a fact, not a retry loop: say so and stay honest until a recovery is asked for.
+            if let Some(running) = core.as_ref() {
+                if !running.is_running() {
+                    let code = running.exit_code().map_or_else(|| "unknown".to_string(), |c| c.to_string());
+                    let pid = running.pid();
+                    logs.guard(&format!("core {pid} exited unexpectedly (code {code})"));
+                    status.mihomo_pid = 0;
+                    status.controller = false;
+                    status.health = false;
+                    status.service = "recovery-required".to_string();
+                    status.recovery_blocked = true;
+                    status.recovery_blocked_reason = format!("core process exited with code {code}");
+                    status.last_error = status.recovery_blocked_reason.clone();
+                    core = None;
+                    self.publish(&paths, &mut status, &logs);
+                }
+            }
+
+            // 2. A recovery request is consumed exactly once, whether or not it can be honoured.
+            if let Some(request) = take_recovery_request(&paths.recovery_request_file()) {
+                logs.guard(&format!(
+                    "recovery requested by {} at {}",
+                    if request.requested_by.is_empty() { "unknown" } else { &request.requested_by },
+                    if request.requested_at.is_empty() { "unknown" } else { &request.requested_at }
+                ));
+                status.recovery_requested_at = request.requested_at.clone();
+                if let Some(mut old) = core.take() {
+                    let pid = old.pid();
+                    old.terminate();
+                    logs.guard(&format!("core {pid} stopped for recovery"));
+                }
+                status.recovery_blocked = true;
+                status.recovery_blocked_reason = "recovery in progress".to_string();
+                self.publish(&paths, &mut status, &logs);
+                core = self.start_core(&paths, &mut status, &logs);
+                if core.is_some() && self.wait_for_controller(&paths, stop, &mut status, &logs, core.as_ref()) {
+                    status.controller = true;
+                    status.health = true;
+                    status.service = "running".to_string();
+                    status.recovery_blocked = false;
+                    status.recovery_blocked_reason.clear();
+                    logs.guard("recovery finished: controller answered");
+                }
+            }
+
+            // 3. The heartbeat, and with it the hotspot debounce: two ticks to yield the tunnel, five to
+            //    take it back. Both are counted in heartbeats, so the wall-clock delay follows `tick`.
+            if Instant::now() >= next_tick {
+                // The live facts first, the hotspot second: yielding the tunnel is what sets `adapter` to
+                // false in hotspot mode, and an observation taken afterwards must not argue with it.
+                live.observe(&settings, &mut status);
+                hotspot.tick(&mut status, &logs);
+                self.publish(&paths, &mut status, &logs);
+                next_tick = Instant::now() + self.cfg.tick;
+            }
+
+            sleep_unless_stopped(self.cfg.poll, stop);
+        }
+
+        hotspot.shutdown(&mut status, &logs);
+        self.stop(paths, &mut lease, core, &mut status, &logs)
+    }
+
+    /// Render `bin\mihomo\config.generated.yaml` from the live config and the live adapter table.
+    fn render_configs(
+        &self,
+        paths: &AppPaths,
+        settings: &LocalEgressConfig,
+        status: &mut StatusSnapshot,
+        logs: &Logs,
+    ) {
+        match render::render_for(paths, settings) {
+            Ok(setup) => {
+                for warning in &setup.rendered.warnings {
+                    logs.guard(&format!("render warning: {warning}"));
+                }
+                for dropped in &setup.rendered.dropped {
+                    logs.guard(&format!("render dropped {dropped}"));
+                }
+                match setup.commit() {
+                    Ok(()) => logs.guard(&format!(
+                        "rendered {} ({} lines, interface {}, controller {})",
+                        setup.target.display(),
+                        setup.rendered.path_lines(),
+                        setup.rendered.pinned.as_deref().unwrap_or("auto-detect"),
+                        setup
+                            .controller
+                            .as_ref()
+                            .map_or("off".to_string(), |binding| format!("127.0.0.1:{}", binding.port))
+                    )),
+                    Err(err) => {
+                        logs.guard(&format!("rendering failed: {err}"));
+                        status.last_error = err.to_string();
+                    }
+                }
+            }
+            Err(err) => {
+                logs.guard(&format!("rendering failed: {err}; the existing config is used unchanged"));
+                status.last_error = err.to_string();
+            }
+        }
+    }
+
+    fn start_core(&self, paths: &AppPaths, status: &mut StatusSnapshot, logs: &Logs) -> Option<CoreProcess> {
+        let mut spec = match &self.cfg.core_command {
+            Some(command) => match CoreSpec::from_command_line(command, paths.root()) {
+                Ok(spec) => spec,
+                Err(err) => {
+                    self.block(status, logs, format!("core command is unusable: {err}"));
+                    return None;
+                }
+            },
+            None => CoreSpec::default_for(paths.root()),
+        };
+        // A lab stub is not chatty, but its output is just as useful when it refuses to bind.
+        if spec.log.is_none() {
+            spec.log = Some(core_proc::log_path(paths.root()));
+        }
+        logs.watcher(&format!(
+            "starting core: {} (cwd {})",
+            spec.command_line(),
+            spec.cwd.display()
+        ));
+        match CoreProcess::start(&spec) {
+            Ok(core) => {
+                status.mihomo_pid = core.pid();
+                logs.guard(&format!("core started, pid {}", core.pid()));
+                Some(core)
+            }
+            Err(err) => {
+                self.block(status, logs, format!("core did not start: {err}"));
+                None
+            }
+        }
+    }
+
+    /// Print the core's own last lines: the reason the controller port stayed shut is in there.
+    fn dump_core_log(&self, paths: &AppPaths, logs: &Logs) {
+        let path = core_proc::log_path(paths.root());
+        for line in core_proc::tail_log(&path, 20) {
+            logs.guard(&format!("mihomo: {line}"));
+        }
+    }
+
+    fn wait_for_controller(
+        &self,
+        paths: &AppPaths,
+        stop: &AtomicBool,
+        status: &mut StatusSnapshot,
+        logs: &Logs,
+        core: Option<&CoreProcess>,
+    ) -> bool {
+        let client = match ControllerClient::load(&paths.controller_file()) {
+            Ok(client) => client,
+            Err(err) => {
+                self.block(status, logs, format!("controller record unusable: {err}"));
+                return false;
+            }
+        };
+        let deadline = Instant::now() + self.cfg.liveness_timeout;
+        let mut last = String::from("no attempt made");
+        while Instant::now() < deadline {
+            if stop.load(Ordering::SeqCst) {
+                self.block(status, logs, "stopped while waiting for the core".to_string());
+                return false;
+            }
+            // A core that already exited will never bind: waiting out the rest of the budget only hides
+            // the exit code and delays the honest state by fifteen seconds.
+            if let Some(running) = core {
+                if !running.is_running() {
+                    let code = running
+                        .exit_code()
+                        .map_or_else(|| "unknown".to_string(), |code| code.to_string());
+                    let reason = format!("core exited before the controller answered (code {code})");
+                    self.block(status, logs, reason);
+                    status.mihomo_pid = 0;
+                    self.dump_core_log(paths, logs);
+                    return false;
+                }
+            }
+            match client.get_configs() {
+                Ok(_) => return true,
+                Err(err) => last = err.to_string(),
+            }
+            sleep_unless_stopped(self.cfg.poll * 2, stop);
+        }
+        self.block(
+            status,
+            logs,
+            format!(
+                "controller did not answer within {}s: {last}",
+                self.cfg.liveness_timeout.as_secs()
+            ),
+        );
+        // Still alive but mute: the core's own log says whether it is binding, parsing, or stuck on the TUN.
+        self.dump_core_log(paths, logs);
+        false
+    }
+
+    fn block(&self, status: &mut StatusSnapshot, logs: &Logs, reason: String) {
+        logs.guard(&format!("recovery blocked: {reason}"));
+        status.health = false;
+        status.controller = false;
+        status.service = "recovery-required".to_string();
+        status.recovery_blocked = true;
+        status.recovery_blocked_reason = reason.clone();
+        status.last_error = reason;
+    }
+
+    fn publish(&self, paths: &AppPaths, status: &mut StatusSnapshot, logs: &Logs) {
+        status.time = local_stamp();
+        status.lease_owner = LEASE_OWNER.to_string();
+        let text = match serde_json::to_vec_pretty(status) {
+            Ok(text) => text,
+            Err(err) => {
+                logs.guard(&format!("serialising status.json failed: {err}"));
+                return;
+            }
+        };
+        if let Err(err) = le_core::fsx::atomic_write(&paths.status_file(), &text) {
+            logs.guard(&format!("writing status.json failed: {err}"));
+        }
+    }
+
+    fn stop(
+        &self,
+        paths: AppPaths,
+        lease: &mut Lease,
+        core: Option<CoreProcess>,
+        status: &mut StatusSnapshot,
+        logs: &Logs,
+    ) -> RunOutcome {
+        logs.guard("stop requested: taking the core down first");
+        if let Some(mut core) = core {
+            let pid = core.pid();
+            core.terminate();
+            logs.guard(&format!(
+                "core {pid} terminated by its job object; still running afterwards: {}",
+                core.is_running()
+            ));
+        }
+        status.mihomo_pid = 0;
+        status.health = false;
+        status.controller = false;
+        status.service = "stopped".to_string();
+        status.lease_phase = LeasePhase::Releasing.as_str().to_string();
+        self.publish(&paths, status, logs);
+
+        if let Err(err) = lease.release() {
+            logs.guard(&format!("releasing the lease failed: {err}"));
+            return RunOutcome::Failed(format!("releasing the lease failed: {err}"));
+        }
+        logs.guard("lease released; supervisor stopped");
+        RunOutcome::Stopped
+    }
+}
+
+/// The facts the heartbeat can see without touching machine state: whether the tunnel device is up, whether
+/// the upstream socket answers, which preset and upstream the loaded config names, and which **physical**
+/// adapter the traffic leaves through.
+///
+/// Why this exists: all five fields used to keep their defaults, and an empty `outboundInterface` made the
+/// window fall back to the default route — which *is* the TUN, so it printed `Meta / 198.18.0.1` and
+/// `route direct` while the tunnel was in fact carrying everything.
+struct LiveState {
+    /// `tun.adapter_name` from the loaded config.
+    tun_name: String,
+    upstream: UpstreamName,
+    preset: String,
+    /// Last measured physical egress; refreshed slowly because it walks the route table.
+    outbound: String,
+    outbound_at: Option<Instant>,
+    /// Cached upstream socket, so a host name is not resolved on every beat.
+    upstream_addr: Option<SocketAddr>,
+    upstream_at: Option<Instant>,
+}
+
+/// `socks5 127.0.0.1:11808` — the same shape the C# build wrote into `activeUpstream`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UpstreamName {
+    kind: &'static str,
+    host: String,
+    port: u16,
+}
+
+impl UpstreamName {
+    fn from_config(cfg: &LocalEgressConfig) -> Self {
+        Self { kind: cfg.upstream.kind.as_str(), host: cfg.upstream.host.clone(), port: cfg.upstream.port }
+    }
+
+    fn label(&self) -> String {
+        format!("{} {}:{}", self.kind, self.host, self.port)
+    }
+
+    /// The socket to probe. An address literal costs nothing; a name resolves once and is cached.
+    fn socket(&self) -> Option<SocketAddr> {
+        if let Ok(ip) = self.host.parse::<Ipv4Addr>() {
+            return Some(SocketAddr::new(IpAddr::V4(ip), self.port));
+        }
+        if let Ok(ip) = self.host.parse::<Ipv6Addr>() {
+            return Some(SocketAddr::new(IpAddr::V6(ip), self.port));
+        }
+        use std::net::ToSocketAddrs;
+        (self.host.as_str(), self.port).to_socket_addrs().ok()?.next()
+    }
+}
+
+impl LiveState {
+    fn new(settings: &LocalEgressConfig) -> Self {
+        Self {
+            tun_name: settings.tun.adapter_name.clone(),
+            upstream: UpstreamName::from_config(settings),
+            preset: settings.rules.preset.as_str().to_string(),
+            outbound: String::new(),
+            outbound_at: None,
+            upstream_addr: None,
+            upstream_at: None,
+        }
+    }
+
+    /// Refresh the five fields. Called once per heartbeat, before the hotspot tick owns `adapter`.
+    fn observe(&mut self, settings: &LocalEgressConfig, status: &mut StatusSnapshot) {
+        status.preset = self.preset.clone();
+        status.active_upstream = self.upstream.label();
+        status.adapter = self.tunnel_is_up();
+
+        // A 20 s cadence for the egress: the answer only changes when a NIC is plugged or a route moves.
+        let now = Instant::now();
+        let stale = match self.outbound_at {
+            Some(at) => now.duration_since(at) > Duration::from_secs(20),
+            None => true,
+        };
+        if stale {
+            let measured = render::outbound_interface(settings);
+            if !measured.is_empty() {
+                self.outbound = measured;
+            }
+            self.outbound_at = Some(now);
+        }
+        status.outbound_interface = self.outbound.clone();
+
+        status.upstream = self.upstream_answers(now);
+    }
+
+    fn tunnel_is_up(&self) -> bool {
+        let name = self.tun_name.trim();
+        if name.is_empty() {
+            return false;
+        }
+        match adapter::find_by_name(name) {
+            Ok(Some(info)) => info.is_up && info.ipv4.is_some(),
+            _ => false,
+        }
+    }
+
+    /// A TCP connect to the upstream is the cheapest honest answer to "is the proxy socket listening".
+    /// It says nothing about whether the upstream can carry traffic — `health` is the end-to-end probe.
+    fn upstream_answers(&mut self, now: Instant) -> bool {
+        let addr = match self.upstream_addr {
+            Some(addr) => addr,
+            None => match self.upstream.socket() {
+                Some(addr) => {
+                    self.upstream_addr = Some(addr);
+                    self.upstream_at = Some(now);
+                    addr
+                }
+                None => return false,
+            },
+        };
+        if TcpStream::connect_timeout(&addr, UPSTREAM_PROBE_TIMEOUT).is_ok() {
+            return true;
+        }
+        // A refused or dead address is also how a changed DHCP lease looks: forget the cached name, but
+        // not more than once a minute, or a dead upstream would trigger a resolve on every beat.
+        let ageing = match self.upstream_at {
+            Some(at) => now.duration_since(at) > Duration::from_secs(60),
+            None => true,
+        };
+        if ageing {
+            self.upstream_addr = None;
+        }
+        false
+    }
+}
+
+/// Hotspot compatibility as the supervisor runs it: the debounce from [`crate::hotspot`] plus the two things
+/// it needs — the adapter table and a controller client.
+///
+/// Nothing here ever invents an address. The binding comes from the adapter that actually holds a
+/// `192.168.137.x` address, and `Binding::new` refuses `0.0.0.0` before a request is built.
+struct HotspotRuntime {
+    machine: HotspotMachine,
+    client: Option<ControllerClient>,
+    port: u16,
+    enabled: bool,
+    /// The adapter name of the binding in force, for `status.json`'s `hotspotAdapter`.
+    adapter_name: String,
+    /// One line, once, when the feature is on but there is no controller to talk to.
+    warned: bool,
+}
+
+impl HotspotRuntime {
+    fn new(paths: &AppPaths, settings: &LocalEgressConfig, logs: &Logs) -> Self {
+        let enabled = settings.hotspot_compat_enabled();
+        let port = settings.supervisor.hotspot_proxy_port;
+        let client = if enabled {
+            match ControllerClient::load(&paths.controller_file()) {
+                Ok(client) => Some(client),
+                Err(err) => {
+                    logs.guard(&format!(
+                        "hotspot compat is enabled but the controller record is unusable ({err}); \
+                         the mode will not engage until it is readable"
+                    ));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        Self { machine: HotspotMachine::new(), client, port, enabled, adapter_name: String::new(), warned: false }
+    }
+
+    fn tick(&mut self, status: &mut StatusSnapshot, logs: &Logs) {
+        if !self.enabled {
+            // The knob may have been turned off while the mode was active; `observe(None, false)` is what
+            // produces the immediate exit in that case.
+            if self.machine.phase() == Phase::Idle {
+                return;
+            }
+            let action = self.machine.observe(None, false);
+            self.apply(action, status, logs);
+            return;        }
+
+        let observed_adapter = le_core::win::adapter::hotspot().ok().flatten();
+        let observed: Option<Binding> = observed_adapter
+            .as_ref()
+            .and_then(|adapter| hotspot::derive(adapter, self.port));
+        let name = observed_adapter.map(|adapter| adapter.name).unwrap_or_default();
+
+        let action = self.machine.observe(observed, true);
+        if matches!(action, HotspotAction::Enter(_)) {
+            self.adapter_name = name;
+        }
+        self.apply(action, status, logs);
+    }
+
+    fn apply(&mut self, action: HotspotAction, status: &mut StatusSnapshot, logs: &Logs) {
+        match action {
+            HotspotAction::None => {}
+            HotspotAction::Enter(binding) => {
+                let Some(client) = &self.client else {
+                    if !self.warned {
+                        self.warned = true;
+                        logs.guard("hotspot detected but no controller client is available; not engaging");
+                    }
+                    self.machine.settled(false);
+                    return;
+                };
+                match hotspot::engage(client, &binding) {
+                    Ok(()) => {
+                        self.machine.settled(true);
+                        status.hotspot_compat = true;
+                        status.hotspot_proxy = binding.endpoint();
+                        status.hotspot_adapter = self.adapter_name.clone();
+                        // By design, not a fault: the tunnel is gone and the phone proxy is the path.
+                        status.adapter = false;
+                        status.health = false;
+                        logs.guard(&format!(
+                            "hotspot compat on: {binding}; tun disabled, phone proxy listening, windows firewall rule \
+                             {} scoped to {}",
+                            le_core::win::firewall::rule_name(binding.port),
+                            binding.cidr
+                        ));
+                    }
+                    Err(err) => {
+                        self.machine.settled(false);
+                        logs.guard(&format!("hotspot compat engage failed: {err}"));
+                        status.last_error = err;
+                    }
+                }
+            }
+            HotspotAction::Exit { port } => {
+                let Some(client) = &self.client else {
+                    // Without a client there is nothing to undo; the machine goes back to idle and the
+                    // status keeps saying what is actually true (the core was never re-pointed).
+                    self.machine.settled(true);
+                    status.hotspot_compat = false;
+                    status.hotspot_proxy.clear();
+                    status.hotspot_adapter.clear();
+                    return;
+                };
+                match hotspot::disengage(client, port) {
+                    Ok(()) => {
+                        self.machine.settled(true);
+                        status.hotspot_compat = false;
+                        status.hotspot_proxy.clear();
+                        status.hotspot_adapter.clear();
+                        logs.guard(&format!(
+                            "hotspot compat off: tun re-enabled, phone proxy closed, firewall rule {} removed",
+                            le_core::win::firewall::rule_name(port)
+                        ));
+                    }
+                    Err(err) => {
+                        self.machine.settled(false);
+                        logs.guard(&format!("hotspot compat exit failed: {err}"));
+                        status.last_error = err;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Leave the machine the way we found it: an active binding is undone before the core is stopped.
+    fn shutdown(&mut self, status: &mut StatusSnapshot, logs: &Logs) {
+        let Some(active) = self.machine.active().cloned() else {
+            return;
+        };
+        let Some(client) = &self.client else {
+            return;
+        };
+        match hotspot::disengage(client, active.port) {
+            Ok(()) => {
+                logs.guard("hotspot compat cleaned up on shutdown");
+                status.hotspot_compat = false;
+                status.hotspot_proxy.clear();
+                status.hotspot_adapter.clear();
+            }
+            Err(err) => logs.guard(&format!("hotspot compat cleanup failed: {err}")),
+        }
+        self.machine.reset();
+    }
+}
+
+/// The three log areas this component writes. Both use the clamped `log_rotate_mb` / `log_keep`.
+struct Logs {    guard: RotatingLogger,
+    watcher: RotatingLogger,
+}
+
+impl Logs {
+    fn guard(&self, message: &str) {
+        let _ = self.guard.write_line(message);
+    }
+
+    fn watcher(&self, message: &str) {
+        let _ = self.watcher.write_line(message);
+    }
+}
+
+fn read_settings(paths: &AppPaths) -> LocalEgressConfig {
+    // A missing or unreadable config is normal for a lab root: the defaults are the contract's defaults.
+    read_text(&paths.config_file())
+        .and_then(|text| LocalEgressConfig::from_json(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Read and delete `data\recovery-request.json`. A request that cannot be parsed is still consumed: it was
+/// written by an older component and will not become readable by leaving it there.
+fn take_recovery_request(path: &Path) -> Option<RecoveryRequest> {
+    let text = read_text(path)?;
+    let request = RecoveryRequest::from_json(&text).unwrap_or_default();
+    if let Err(err) = fs::remove_file(path) {
+        // Refuse to loop forever on a request we cannot delete, but record the reason.
+        eprintln!("le-service: could not consume {}: {err}", path.display());
+    }
+    Some(request)
+}
+
+fn sleep_unless_stopped(total: Duration, stop: &AtomicBool) {
+    let deadline = Instant::now() + total;
+    while Instant::now() < deadline {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25).min(total));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use le_core::fsx::atomic_write;
+
+    fn lab(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "le-r2-sup-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("data")).expect("lab dir");
+        dir
+    }
+
+    fn lab_cfg(root: &Path, tag: &str) -> SupervisorConfig {
+        SupervisorConfig {
+            root: root.to_path_buf(),
+            mutex_name: format!(
+                r"Global\LocalEgress.r2.sup.{tag}.{}.{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ),
+            // A binary that certainly exists and that exits by itself keeps the test hermetic.
+            core_command: Some(format!("\"{}\" --list", std::env::current_exe().expect("exe").display())),
+            tick: Duration::from_millis(50),
+            liveness_timeout: Duration::from_millis(300),
+            poll: Duration::from_millis(10),
+            stale_after: Duration::from_secs(90),
+        }
+    }
+
+    #[test]
+    fn the_heartbeat_fills_the_live_fields_instead_of_leaving_them_empty() {
+        // The first real switch left these at their defaults: the window then fell back to the default
+        // route (the TUN) and printed `Meta / 198.18.0.1` with `route direct`.
+        let mut cfg = LocalEgressConfig::default();
+        cfg.tun.adapter_name = "le-r8-adapter-that-does-not-exist".to_string();
+        cfg.upstream.host = "127.0.0.1".to_string();
+        cfg.upstream.port = 1;
+        let mut live = LiveState::new(&cfg);
+        let mut status = StatusSnapshot::default();
+
+        live.observe(&cfg, &mut status);
+
+        assert_eq!(status.preset, cfg.rules.preset.as_str(), "preset comes from the loaded config");
+        assert_eq!(
+            status.active_upstream,
+            format!("{} {}:{}", cfg.upstream.kind.as_str(), cfg.upstream.host, cfg.upstream.port)
+        );
+        assert!(!status.adapter, "there is no adapter by that name");
+        assert!(!status.upstream, "nothing listens on port 1");
+        // The egress is measured, not defaulted: on a machine with a usable NIC it names it, and it is never
+        // the tunnel because `render::outbound_interface` filters virtual adapters out.
+        assert_ne!(status.outbound_interface, cfg.tun.adapter_name);
+    }
+
+    #[test]
+    fn a_listening_upstream_reads_as_reachable() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let mut cfg = LocalEgressConfig::default();
+        cfg.upstream.host = "127.0.0.1".to_string();
+        cfg.upstream.port = port;
+        let mut live = LiveState::new(&cfg);
+        let mut status = StatusSnapshot::default();
+
+        live.observe(&cfg, &mut status);
+
+        assert!(status.upstream, "a listening socket must read as reachable");
+        drop(listener);
+    }
+
+    #[test]
+    fn the_upstream_label_names_the_kind_and_the_socket() {
+        let mut cfg = LocalEgressConfig::default();
+        cfg.upstream.kind = le_core::config::UpstreamKind::Http;
+        cfg.upstream.host = "127.0.0.1".to_string();
+        cfg.upstream.port = 11808;
+        let name = UpstreamName::from_config(&cfg);
+        assert_eq!(name.label(), "http 127.0.0.1:11808");
+        assert_eq!(name.socket().map(|addr| addr.port()), Some(11808), "a literal resolves without DNS");
+    }
+
+    #[test]
+    fn a_second_instance_backs_off_without_writing() {
+        let root = lab("busy");
+        let cfg = lab_cfg(&root, "busy");
+        let stop = AtomicBool::new(false);
+
+        // The mutex is held by another thread: within one thread Windows grants a recursive acquire, so the
+        // contention has to come from a second thread to model a second process.
+        std::thread::scope(|scope| {
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let name = cfg.mutex_name.clone();
+            scope.spawn(move || {
+                let guard = le_core::win::mutex::NamedMutex::acquire(&name).expect("hold");
+                ready_tx.send(()).expect("signal");
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                drop(guard);
+            });
+            ready_rx.recv_timeout(Duration::from_secs(5)).expect("holder ready");
+
+            let outcome = Supervisor::new(cfg.clone()).run(&stop);
+            assert!(matches!(outcome, RunOutcome::LeaseBusy(_)), "{outcome:?}");
+            assert_eq!(outcome.exit_code(), 4);
+            assert!(!root.join("data").join("status.json").exists(), "a loser writes nothing");
+            let _ = release_tx.send(());
+        });
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_missing_core_is_reported_as_blocked_not_healthy() {
+        let root = lab("nocore");
+        let mut cfg = lab_cfg(&root, "nocore");
+        cfg.core_command = Some(format!("\"{}\"", root.join("missing-stub.exe").display()));
+        let stop = AtomicBool::new(false);
+
+        let outcome = std::thread::scope(|scope| {
+            let handle = scope.spawn(|| Supervisor::new(cfg.clone()).run(&stop));
+            // Two ticks are enough: the core cannot start, so the snapshot must say so immediately.
+            std::thread::sleep(Duration::from_millis(300));
+
+            let status = StatusSnapshot::from_json(
+                &read_text(&root.join("data").join("status.json")).expect("status written"),
+            )
+            .expect("parses");
+            assert!(status.recovery_blocked, "{status:?}");
+            assert!(!status.health, "must not claim health without a core");
+            assert!(status.recovery_blocked_reason.contains("core did not start"), "{status:?}");
+            assert_eq!(status.lease_id.len(), 32);
+            assert_eq!(status.lease_owner, LEASE_OWNER);
+
+            stop.store(true, Ordering::SeqCst);
+            handle.join().expect("supervisor thread")
+        });
+        assert_eq!(outcome, RunOutcome::Stopped);
+
+        let final_status = StatusSnapshot::from_json(
+            &read_text(&root.join("data").join("status.json")).expect("final status"),
+        )
+        .expect("parses");
+        assert_eq!(final_status.lease_phase, "RELEASING");
+        assert_eq!(final_status.service, "stopped");
+        assert_eq!(final_status.mihomo_pid, 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_recovery_request_is_consumed_once() {
+        let root = lab("recovery");
+        let request = root.join("data").join("recovery-request.json");
+        atomic_write(&request, br#"{"requestedAt":"2026-12-20 19:00:00","requestedBy":"gui"}"#)
+            .expect("seed");
+        let taken = take_recovery_request(&request).expect("consumed");
+        assert_eq!(taken.requested_by, "gui");
+        assert!(!request.exists(), "the drop file is deleted");
+        assert!(take_recovery_request(&request).is_none(), "and only consumed once");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_missing_config_falls_back_to_contract_defaults() {
+        let root = lab("config");
+        let settings = read_settings(&AppPaths::from_root(&root));
+        assert_eq!(settings.supervisor.log_rotate_mb, 10);
+        assert!((1..=20).contains(&settings.supervisor.log_keep));
+        let _ = fs::remove_dir_all(&root);
+    }
+}

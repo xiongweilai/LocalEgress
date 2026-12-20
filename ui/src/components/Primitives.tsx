@@ -1,0 +1,397 @@
+import type { ReactNode } from "react";
+
+export function Dot({
+  tone,
+  size = 7,
+}: {
+  tone: "ok" | "warn" | "bad" | "idle" | "unknown";
+  size?: number;
+}) {
+  const color =
+    tone === "ok"
+      ? "bg-ok"
+      : tone === "warn"
+        ? "bg-warn"
+        : tone === "bad"
+          ? "bg-bad"
+          : "bg-[#D1D5DB]";
+  return (
+    <span
+      aria-hidden
+      className={`inline-block shrink-0 rounded-full ${color}`}
+      style={{ width: size, height: size }}
+    />
+  );
+}
+
+/** Flat, borderless, and only visible as a surface once the pointer or the keyboard is on it. */
+export function GhostButton({
+  children,
+  onClick,
+  title,
+  disabled,
+}: {
+  children: ReactNode;
+  onClick: () => void;
+  title?: string;
+  disabled?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      title={title}
+      onClick={onClick}
+      disabled={disabled}
+      className="reveal inline-flex h-8 items-center gap-2 px-2.5 text-[12.5px] text-ink disabled:cursor-default disabled:text-faint disabled:hover:bg-transparent"
+    >
+      {children}
+    </button>
+  );
+}
+
+/** The one committing action on a form. Small and dark — an element, not a banner. */
+export function PrimaryButton({
+  children,
+  onClick,
+  title,
+  disabled,
+}: {
+  children: ReactNode;
+  onClick: () => void;
+  title?: string;
+  disabled?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      title={title}
+      onClick={onClick}
+      disabled={disabled}
+      className="inline-flex h-8 items-center rounded-lg bg-ink px-3 text-[12.5px] font-medium text-white transition-opacity duration-150 ease-out disabled:cursor-default disabled:bg-[#D1D5DB]"
+    >
+      {children}
+    </button>
+  );
+}
+
+export function IconButton({
+  children,
+  onClick,
+  title,
+}: {
+  children: ReactNode;
+  onClick: () => void;
+  title: string;
+}) {
+  return (
+    <button
+      type="button"
+      title={title}
+      aria-label={title}
+      onClick={onClick}
+      className="reveal flex h-8 w-9 items-center justify-center text-faint hover:text-ink"
+    >
+      {children}
+    </button>
+  );
+}
+
+export function SectionLabel({ children }: { children: ReactNode }) {
+  return <div className="mb-1 text-[11px] tracking-[0.04em] text-faint">{children}</div>;
+}
+
+/**
+ * Three type sizes, three jobs. `primary` is the number the window exists for (23px, semibold, ink);
+ * `secondary` is context the user reads only after the primary one (15px, medium, #374151); `tertiary`
+ * is the same thing for a dense list. A label never gets bolder than the value it labels.
+ */
+export function Metric({
+  label,
+  value,
+  note,
+  title,
+  trailing,
+  labelTrailing,
+  level = "primary",
+}: {
+  label: string;
+  value: string;
+  note?: string;
+  title?: string;
+  trailing?: ReactNode;
+  /** A quiet companion for the label row — keeps a 15-character address on one line. */
+  labelTrailing?: ReactNode;
+  level?: "primary" | "secondary" | "tertiary";
+}) {
+  const valueClass =
+    level === "primary"
+      ? "text-[22px] font-semibold leading-none tracking-[-0.01em] tabular-nums text-ink"
+      : level === "secondary"
+        ? "text-[15px] font-medium leading-tight tabular-nums text-body"
+        : "text-[13px] font-medium leading-tight tabular-nums text-body";
+  return (
+    <div className="min-w-0" title={title}>
+      <div className="mb-2 flex items-center gap-1.5">
+        <span className="text-[11px] tracking-[0.04em] text-muted">{label}</span>
+        {labelTrailing}
+      </div>
+      <div className="flex min-w-0 items-center gap-2">
+        <div className={`truncate ${valueClass}`}>{value}</div>
+        {trailing}
+      </div>
+      {note ? (
+        <div className="mt-1.5 truncate text-[11.5px] text-faint" title={note}>
+          {note}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/** A thin pill: a tag, not a badge with a fill. */
+export function Tag({
+  children,
+  tone = "neutral",
+  title,
+}: {
+  children: ReactNode;
+  tone?: "neutral" | "ok" | "warn" | "bad" | "info";
+  title?: string;
+}) {
+  const style =
+    tone === "bad"
+      ? "bg-[#FEF2F2] text-bad"
+      : tone === "warn"
+        ? "bg-[#FFFBEB] text-warn"
+        : tone === "ok"
+          ? "bg-[#ECFDF5] text-ok"
+          : tone === "info"
+            ? "bg-[#EFF6FF] text-info"
+            : "bg-hover text-muted";
+  return (
+    <span className={`pill ${style}`} title={title}>
+      {children}
+    </span>
+  );
+}
+
+/** The 10 px country code: a whisper next to a 23 px address, not a second badge. */
+export function CodeTag({ children, title }: { children: ReactNode; title?: string }) {
+  return (
+    <span className="pill-xs bg-[#F3F4F6] text-muted" title={title}>
+      {children}
+    </span>
+  );
+}
+
+/** Label above a borderless field; only the underline is drawn, so no box ever sits on the canvas. */
+export function Field({
+  label,
+  hint,
+  children,
+}: {
+  label: string;
+  hint?: string;
+  children: ReactNode;
+}) {
+  return (
+    <label className="block min-w-0">
+      <div className="mb-1 flex items-baseline justify-between gap-2">
+        <span className="text-[11px] tracking-[0.04em] text-faint">{label}</span>
+        {hint ? <span className="truncate text-[11px] tabular-nums text-faint">{hint}</span> : null}
+      </div>
+      {children}
+    </label>
+  );
+}
+
+export const inputClass =
+  "h-8 w-full border-0 border-b border-[#E5E7EB] bg-transparent px-0 text-[13px] text-ink outline-none transition-colors duration-150 ease-out placeholder:text-faint focus:border-ink";
+
+export const monoInputClass = `${inputClass} font-mono text-[12.5px] tabular-nums`;
+
+/** Two or three mutually exclusive choices, sitting flat on the canvas. */
+export function Segmented<T extends string>({
+  value,
+  options,
+  onChange,
+  disabled,
+}: {
+  value: T;
+  options: { id: T; label: string }[];
+  onChange: (next: T) => void;
+  disabled?: boolean;
+}) {
+  return (
+    <div className="inline-flex items-center gap-0.5">
+      {options.map((option) => {
+        const active = option.id === value;
+        return (
+          <button
+            key={option.id}
+            type="button"
+            disabled={disabled}
+            onClick={() => {
+              if (!active) onChange(option.id);
+            }}
+            className={[
+              "inline-flex h-7 items-center rounded-lg px-2.5 text-[12px] transition-colors duration-150 ease-out",
+              active ? "bg-hover font-medium text-ink" : "text-muted hover:bg-hover hover:text-ink",
+              disabled ? "cursor-default opacity-60" : "",
+            ].join(" ")}
+          >
+            {option.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+/** A switch with no track: a 28×16 outline that fills when on. */
+export function Toggle({
+  checked,
+  onChange,
+  label,
+  disabled,
+}: {
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  label: string;
+  disabled?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      disabled={disabled}
+      onClick={() => onChange(!checked)}
+      className={[
+        "relative h-4 w-7 shrink-0 rounded-full transition-colors duration-150 ease-out",
+        checked ? "bg-ink" : "bg-[#E5E7EB]",
+        disabled ? "cursor-default opacity-60" : "",
+      ].join(" ")}
+    >
+      <span
+        className="absolute top-[2px] h-3 w-3 rounded-full bg-white transition-all duration-150 ease-out"
+        style={{ left: checked ? 14 : 2 }}
+      />
+    </button>
+  );
+}
+
+export function SearchBox({
+  value,
+  onChange,
+  placeholder,
+}: {
+  value: string;
+  onChange: (next: string) => void;
+  placeholder: string;
+}) {
+  return (
+    <div className="flex h-8 min-w-0 items-center gap-2">
+      <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden className="shrink-0 text-faint">
+        <circle cx="5.2" cy="5.2" r="3.6" stroke="currentColor" strokeWidth="1.1" />
+        <path d="M8 8l2.6 2.6" stroke="currentColor" strokeWidth="1.1" strokeLinecap="round" />
+      </svg>
+      <input
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+        placeholder={placeholder}
+        className="h-8 w-full min-w-0 border-0 border-b border-transparent bg-transparent text-[12.5px] text-ink outline-none transition-colors duration-150 ease-out placeholder:text-faint focus:border-[#E5E7EB]"
+      />
+    </div>
+  );
+}
+
+/**
+ * A line and nothing else: no grid, no axis, no fill. Two series share one scale so ↓ and ↑ stay
+ * comparable; when there are fewer than two samples it draws nothing at all.
+ *
+ * Two restrained colours instead of ink and a grey: at 40 px tall, a black line beside a #D1D5DB one
+ * reads as one line and its shadow. Blue is downspeed, green is upspeed, and neither is saturated.
+ */
+export function Sparkline({
+  down,
+  up,
+  height = 40,
+}: {
+  down: number[];
+  up: number[];
+  height?: number;
+}) {
+  const length = Math.max(down.length, up.length);
+  if (length < 2) return null;
+  const peak = Math.max(...down, ...up, 1);
+  const path = (series: number[]) => {
+    if (series.length < 2) return "";
+    const step = 100 / (series.length - 1);
+    return series
+      .map((value, index) => {
+        const x = index * step;
+        const y = height - (Math.max(0, value) / peak) * (height - 2) - 1;
+        return `${index === 0 ? "M" : "L"}${x.toFixed(2)} ${y.toFixed(2)}`;
+      })
+      .join(" ");
+  };
+  return (
+    <svg
+      viewBox={`0 0 100 ${height}`}
+      preserveAspectRatio="none"
+      className="w-full"
+      style={{ height }}
+      aria-hidden
+    >
+      <path d={path(up)} fill="none" stroke="#10B981" strokeWidth="1.1" vectorEffect="non-scaling-stroke" />
+      <path d={path(down)} fill="none" stroke="#2563EB" strokeWidth="1.3" vectorEffect="non-scaling-stroke" />
+    </svg>
+  );
+}
+
+/**
+ * A latency line for the quality page: the same "line and nothing else" rule, but with the vertical
+ * scale stated in the y domain instead of drawn as gridlines, and gaps left as gaps — a sample that
+ * did not exist is not a zero.
+ */
+export function SeriesChart({
+  series,
+  height = 96,
+  color = "#2563EB",
+  ceiling,
+}: {
+  series: { value: number; present: boolean }[];
+  height?: number;
+  color?: string;
+  ceiling?: number;
+}) {
+  if (series.length < 2) return null;
+  const peak = Math.max(ceiling ?? 0, ...series.filter((point) => point.present).map((p) => p.value), 1);
+  const stepX = 100 / (series.length - 1);
+  let drawing = false;
+  const segments: string[] = [];
+  series.forEach((point, index) => {
+    if (!point.present) {
+      drawing = false;
+      return;
+    }
+    const x = index * stepX;
+    // 4 px of headroom: a flat series at its own peak must not sit on the top edge of the box.
+    const y = 4 + (1 - Math.max(0, point.value) / peak) * (height - 8);
+    segments.push(`${drawing ? "L" : "M"}${x.toFixed(2)} ${y.toFixed(2)}`);
+    drawing = true;
+  });
+  return (
+    <svg
+      viewBox={`0 0 100 ${height}`}
+      preserveAspectRatio="none"
+      className="w-full"
+      style={{ height }}
+      aria-hidden
+    >
+      <path d={segments.join(" ")} fill="none" stroke={color} strokeWidth="1.4" vectorEffect="non-scaling-stroke" />
+    </svg>
+  );
+}

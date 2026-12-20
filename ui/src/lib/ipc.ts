@@ -1,0 +1,365 @@
+/**
+ * The IPC boundary. Every shape here mirrors a `Serialize` struct in `crates/le-gui/src/dto.rs`,
+ * `apply.rs` or `probe_cmd.rs`; there is no other channel between the view and the machine.
+ *
+ * The controller secret has no field here at all — not an empty one, no field — so no view can ever
+ * print it, log it, or put it in a clipboard.
+ */
+import { invoke } from "@tauri-apps/api/core";
+
+export interface StatusSnapshot {
+  time: string;
+  upstream: boolean;
+  adapter: boolean;
+  health: boolean;
+  proxyEnable: number;
+  proxyServer: string;
+  mihomoPid: number;
+  preset: string;
+  service: string;
+  lastError: string;
+  activeUpstream: string;
+  conflicts: string[];
+  controller: boolean;
+  hotspotCompat: boolean;
+  hotspotAdapter: string;
+  hotspotProxy: string;
+  outboundInterface: string;
+  leaseId: string;
+  leasePhase: string;
+  leaseOwner: string;
+  recoveryBlocked: boolean;
+  recoveryBlockedReason: string;
+  recoveryRequestedAt: string;
+}
+
+export interface SnapshotDto {
+  root: string;
+  version: string | null;
+  status: StatusSnapshot;
+  statusPresent: boolean;
+  statusError: string;
+}
+
+export interface VersionDto {
+  root: string;
+  version: string | null;
+}
+
+export interface ListenerDto {
+  address: string;
+  port: number;
+  pid: number;
+  process: string;
+  pinned: boolean;
+  wildcard: boolean;
+}
+
+export interface AdapterDto {
+  name: string;
+  description: string;
+  ifIndex: number;
+  isUp: boolean;
+  isWireless: boolean;
+  ipv4: string;
+  prefixLen: number;
+  gateway: string;
+  isHotspot: boolean;
+  isDefault: boolean;
+  /** `tun` | `loopback` | `hotspot` | `wireless` | `ethernet` | `down` */
+  kind: string;
+}
+
+export interface RouteDto {
+  interfaceIndex: number;
+  gateway: string;
+  prefixLen: number;
+  adapter: string;
+}
+
+export interface AdaptersDto {
+  adapters: AdapterDto[];
+  defaultRoute: RouteDto | null;
+  hotspot: string;
+}
+
+export interface ConfigDto {
+  present: boolean;
+  error: string;
+  upstreamKind: string;
+  upstreamHost: string;
+  upstreamPort: number;
+  upstreamUdp: boolean;
+  fallbacks: string[];
+  autoDetect: boolean;
+  tunEnabled: boolean;
+  tunAdapter: string;
+  tunStack: string;
+  tunMtu: number;
+  ipv6: boolean;
+  disableIpv6OnTun: boolean;
+  dnsMode: string;
+  rulesPreset: string;
+  proxyMode: string;
+  findProcess: boolean;
+  hotspotCompat: boolean;
+  hotspotProxyPort: number;
+  logRotateMb: number;
+  logKeep: number;
+  controllerEnabled: boolean;
+  controllerPort: number;
+}
+
+export type CheckState = "ok" | "warn" | "bad" | "unknown";
+
+export interface CheckDto {
+  id: string;
+  label: string;
+  state: CheckState;
+  detail: string;
+}
+
+export interface DiagDto {
+  path: string;
+  files: number;
+  absent: number;
+  secrets: number;
+  ips: number;
+  maskedPaths: number;
+  dryRun: boolean;
+}
+
+export interface LogTailDto {
+  name: string;
+  lines: string[];
+  totalLines: number;
+  error: string;
+}
+
+export interface RecoveryDto {
+  requestedAt: string;
+  path: string;
+}
+
+// ---------------------------------------------------------------------------
+// live traffic
+// ---------------------------------------------------------------------------
+
+export interface ConnectionRowDto {
+  process: string;
+  destination: string;
+  rule: string;
+  outbound: string;
+  download: number;
+  upload: number;
+}
+
+export interface ProcessSummaryDto {
+  process: string;
+  download: number;
+  upload: number;
+  count: number;
+  proxiedPct: number;
+}
+
+export interface ConnectionsDto {
+  checkedAt: string;
+  downloadTotal: number;
+  uploadTotal: number;
+  active: number;
+  processes: ProcessSummaryDto[];
+  rows: ConnectionRowDto[];
+}
+
+// ---------------------------------------------------------------------------
+// probes
+// ---------------------------------------------------------------------------
+
+export interface ProbeDto {
+  proxyIp: string;
+  proxyCountry: string;
+  directIp: string;
+  /** Why the proxied side has no address: a timeout, an unreachable controller, a negative-cache hit. */
+  proxyError: string;
+  /** Why the direct side has no address, in the same terms. */
+  directError: string;
+  /** `ok` | `partial` | `failed` */
+  state: string;
+  detail: string;
+  checkedAt: string;
+  cached: boolean;
+}
+
+export interface LocalProxyDto {
+  port: number;
+  address: string;
+  process: string;
+  pid: number;
+  /** `proxy` when the image looks like a proxy, `port` when only the port is interesting. */
+  kind: string;
+  loopback: boolean;
+}
+
+export interface EndpointTestDto {
+  ok: boolean;
+  millis: number;
+  detail: string;
+}
+
+// ---------------------------------------------------------------------------
+// writes
+// ---------------------------------------------------------------------------
+
+export interface WriteReportDto {
+  configPath: string;
+  changed: string[];
+  verified: string[];
+  /** `verified` | `unchanged` | `pending` */
+  liveState: string;
+  liveDetail: string;
+  pending: string[];
+  checkedAt: string;
+}
+
+export interface ReloadReportDto {
+  configPath: string;
+  verified: string[];
+  summary: string;
+  checkedAt: string;
+}
+
+export interface UpstreamEditDto {
+  kind: string;
+  host: string;
+  port: number;
+  fallbacks: string[];
+  autoDetect: boolean;
+}
+
+export interface SettingsEditDto {
+  preset: string;
+  proxyMode: string;
+  ipv6: boolean;
+  disableIpv6OnTun: boolean;
+  hotspotCompat: boolean;
+  hotspotProxyPort: number;
+  logRotateMb: number;
+  logKeep: number;
+}
+
+// ---------------------------------------------------------------------------
+// custom rules
+// ---------------------------------------------------------------------------
+
+export interface RuleDto {
+  /** `domain` | `domain-suffix` | `process` | `ip-cidr` — or a legacy spelling kept verbatim. */
+  kind: string;
+  value: string;
+  /** `PROXY` | `DIRECT` | `REJECT` — the only three mihomo accepts. */
+  action: string;
+  note: string;
+  /** False for a stored rule the shipped renderer would skip: shown, kept, never silently dropped. */
+  supported: boolean;
+  yaml: string;
+}
+
+export interface RulesDto {
+  configPath: string;
+  present: boolean;
+  preset: string;
+  rules: RuleDto[];
+  preview: string;
+  error: string;
+  types: string[];
+  maxRules: number;
+}
+
+// ---------------------------------------------------------------------------
+// the 24 h quality window
+// ---------------------------------------------------------------------------
+
+export interface QualityPointDto {
+  epoch: number;
+  latencyMs: number;
+  /** `ok` | `degraded` | `down` */
+  state: string;
+  active: number;
+}
+
+export interface QualityEventDto {
+  start: string;
+  seconds: number;
+  reason: string;
+}
+
+export interface QualityDto {
+  checkedAt: string;
+  since: string;
+  samples: number;
+  sampleSeconds: number;
+  windowSeconds: number;
+  onlinePct: number;
+  avgLatencyMs: number;
+  interruptions: number;
+  proxyPct: number;
+  /** 24 slots, oldest → newest: `none` | `ok` | `degraded` | `down`. */
+  bar: string[];
+  points: QualityPointDto[];
+  events: QualityEventDto[];
+  degradedMs: number;
+  metricsDir: string;
+  files: number;
+  maxFiles: number;
+  note: string;
+}
+
+// ---------------------------------------------------------------------------
+// calls
+// ---------------------------------------------------------------------------
+
+export const readSnapshot = () => invoke<SnapshotDto>("read_snapshot");
+export const readVersion = () => invoke<VersionDto>("read_version");
+export const listListeners = () => invoke<ListenerDto[]>("list_listeners");
+export const listAdapters = () => invoke<AdaptersDto>("list_adapters");
+export const readConfig = () => invoke<ConfigDto>("read_config");
+export const readChecks = () => invoke<CheckDto[]>("read_checks");
+export const readConnections = () => invoke<ConnectionsDto>("read_connections");
+
+export const readLogTail = (name: string, lines?: number) =>
+  invoke<LogTailDto>("read_log_tail", { name, lines: lines ?? null });
+
+export const exportDiag = (out: string | null, logs: number | null, dryRun: boolean) =>
+  invoke<DiagDto>("export_diag", { out, logs, dryRun });
+
+export const requestRecovery = () => invoke<RecoveryDto>("request_recovery");
+export const openRoot = () => invoke<void>("open_root");
+export const copyText = (text: string) => invoke<void>("copy_text", { text });
+export const hideWindow = () => invoke<void>("hide_window");
+export const quitApp = () => invoke<void>("quit_app");
+
+export const probeExitIps = (force: boolean) => invoke<ProbeDto>("probe_exit_ips", { force });
+export const cachedExitIps = () => invoke<ProbeDto | null>("cached_exit_ips");
+export const detectLocalProxies = () => invoke<LocalProxyDto[]>("detect_local_proxies");
+export const testUpstream = (proto: string, host: string, port: number) =>
+  invoke<EndpointTestDto>("test_upstream", { proto, host, port });
+
+export const saveUpstream = (edit: UpstreamEditDto) =>
+  invoke<WriteReportDto>("save_upstream", { edit });
+export const saveSettings = (edit: SettingsEditDto) =>
+  invoke<WriteReportDto>("save_settings", { edit });
+export const setPreset = (preset: string) => invoke<WriteReportDto>("set_preset", { preset });
+export const setPaused = (paused: boolean) => invoke<WriteReportDto>("set_paused", { paused });
+export const reloadConfigs = () => invoke<ReloadReportDto>("reload_configs");
+
+export const readRules = () => invoke<RulesDto>("read_rules");
+export const previewRules = (rules: RuleDto[], preset: string) =>
+  invoke<string>("preview_rules", { rules, preset });
+export const saveRules = (rules: RuleDto[]) => invoke<WriteReportDto>("save_rules", { rules });
+export const readQuality = () => invoke<QualityDto>("read_quality");
+
+/** A Tauri command failure arrives as a plain string. Keep it printable, never swallow it. */
+export function errorText(error: unknown): string {
+  if (typeof error === "string") return error;
+  if (error instanceof Error) return error.message;
+  return String(error);
+}

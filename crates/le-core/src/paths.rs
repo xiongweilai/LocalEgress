@@ -1,0 +1,127 @@
+//! Layout resolution — `docs\contract-spec.md` §1.
+//!
+//! `<root>` comes from `LOCALEGRESS_ROOT` when set, otherwise from two levels above the running
+//! executable (`bin\app\x.exe` → `<root>`). The production root is the machine-wide install directory.
+
+use std::path::{Path, PathBuf};
+
+#[derive(Clone)]
+pub struct AppPaths {
+    root: PathBuf,
+}
+
+impl AppPaths {
+    pub const ROOT_ENV: &str = "LOCALEGRESS_ROOT";
+
+    /// Resolve the root the way every shipped component does.
+    pub fn discover() -> Self {
+        if let Some(root) = std::env::var_os(Self::ROOT_ENV) {
+            let root = PathBuf::from(root);
+            if !root.as_os_str().is_empty() {
+                return Self { root };
+            }
+        }
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
+        let root = exe
+            .parent() // bin\app
+            .and_then(Path::parent) // bin
+            .and_then(Path::parent) // <root>
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        Self { root }
+    }
+
+    pub fn from_root(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn version_file(&self) -> PathBuf {
+        self.root.join("VERSION")
+    }
+
+    pub fn config_file(&self) -> PathBuf {
+        self.root.join("config").join("localegress.json")
+    }
+
+    pub fn data_dir(&self) -> PathBuf {
+        self.root.join("data")
+    }
+
+    pub fn logs_dir(&self) -> PathBuf {
+        self.data_dir().join("logs")
+    }
+
+    pub fn status_file(&self) -> PathBuf {
+        self.data_dir().join("status.json")
+    }
+
+    pub fn state_file(&self) -> PathBuf {
+        self.data_dir().join("state.json")
+    }
+
+    pub fn state_last_file(&self) -> PathBuf {
+        self.data_dir().join("state.last.json")
+    }
+
+    pub fn recovery_request_file(&self) -> PathBuf {
+        self.data_dir().join("recovery-request.json")
+    }
+
+    pub fn proxy_backup_file(&self) -> PathBuf {
+        self.data_dir().join("proxy-backup.json")
+    }
+
+    pub fn controller_file(&self) -> PathBuf {
+        self.data_dir().join("controller.json")
+    }
+
+    pub fn generated_config(&self) -> PathBuf {
+        self.root.join("bin").join("mihomo").join("config.generated.yaml")
+    }
+
+    pub fn bin_app_dir(&self) -> PathBuf {
+        self.root.join("bin").join("app")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_paths_hang_off_the_root() {
+        let p = AppPaths::from_root(r"C:\ProgramData\LocalEgress");
+        assert_eq!(p.version_file(), PathBuf::from(r"C:\ProgramData\LocalEgress\VERSION"));
+        assert_eq!(
+            p.config_file(),
+            PathBuf::from(r"C:\ProgramData\LocalEgress\config\localegress.json")
+        );
+        assert_eq!(p.status_file(), PathBuf::from(r"C:\ProgramData\LocalEgress\data\status.json"));
+        assert_eq!(
+            p.generated_config(),
+            PathBuf::from(r"C:\ProgramData\LocalEgress\bin\mihomo\config.generated.yaml")
+        );
+        assert_eq!(p.logs_dir(), PathBuf::from(r"C:\ProgramData\LocalEgress\data\logs"));
+    }
+
+    #[test]
+    fn env_var_wins_and_empty_env_is_ignored() {
+        // Serialised inside one test so the process-wide variable cannot race another test.
+        let previous = std::env::var_os(AppPaths::ROOT_ENV);
+
+        std::env::set_var(AppPaths::ROOT_ENV, r"D:\lab-root");
+        assert_eq!(AppPaths::discover().root(), Path::new(r"D:\lab-root"));
+
+        std::env::set_var(AppPaths::ROOT_ENV, "");
+        assert_ne!(AppPaths::discover().root(), Path::new(r"D:\lab-root"));
+
+        match previous {
+            Some(v) => std::env::set_var(AppPaths::ROOT_ENV, v),
+            None => std::env::remove_var(AppPaths::ROOT_ENV),
+        }
+    }
+}

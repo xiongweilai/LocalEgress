@@ -1,0 +1,263 @@
+//! `LocalEgress_Gui.exe` — the desktop window over the same contract the service writes.
+//!
+//! Tauri v2 + a React/TypeScript view (built into `ui\dist`). The window owns no state of its own: it
+//! reads `VERSION`, `data\status.json`, `config\localegress.json` and the native tables through the
+//! commands in [`commands`], polls, and renders.
+//!
+//! Writes are limited to what the window can prove: `export_diag`, `request_recovery`, and the five
+//! configuration paths in [`apply`], each of which validates, writes atomically and demands a
+//! `GET /configs` read-back for the fields mihomo owns. Nothing here stops, starts or restarts the
+//! service — a failed apply stays a visible error instead of an invisible restart.
+//!
+//! Closing the window hides it; the tray icon brings it back.
+//!
+//! One window per session: the first instance owns `Local\LocalEgress.Gui.SingleInstance` and listens on the
+//! `Local\LocalEgress.Gui.Show` event, so a second double-click rings the running window instead of adding a
+//! second window and a second tray ring beside it.
+
+// A release build is a window, not a console session: without this a double-clicked exe opens a black
+// console box behind the window (and closing that box kills the app).
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod apply;
+mod clipboard;
+mod commands;
+mod diag_export;
+mod dto;
+mod metrics_cmd;
+mod probe_cmd;
+mod tray;
+
+#[cfg(test)]
+mod testing;
+
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Manager, WindowEvent};
+
+use commands::AppState;
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, WAIT_OBJECT_0};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE,
+};
+
+/// The single-instance lock. `Local\` scopes it to the logon session, which is the right scope for a tray
+/// window: two users signed in side by side each get their own window.
+const INSTANCE_MUTEX: &str = r"Local\LocalEgress.Gui.SingleInstance";
+/// Ringed by a second launch, waited on by the first. Auto-reset, so one ring wakes the waiter once.
+const SHOW_EVENT: &str = r"Local\LocalEgress.Gui.Show";
+
+/// The two kernel objects that make this a single-instance app.
+///
+/// They are created by the first instance and released by `Drop` at the end of `main`; the kernel also drops
+/// them when the process dies, so a crashed window never leaves a lock behind that would refuse to start again.
+struct Instance {
+    mutex: HANDLE,
+    show: HANDLE,
+}
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        // SAFETY: both handles come from `claim_single_instance`. `CloseHandle` on a zero handle fails
+        // harmlessly, which is why the failure branches below can leave one unset.
+        unsafe {
+            CloseHandle(self.mutex);
+            CloseHandle(self.show);
+        }
+    }
+}
+
+/// Take the single-instance lock, or hand the running instance a "show yourself" ring and exit.
+///
+/// A second copy is not merely redundant: it opens a second window, builds a second tray icon, and — because
+/// both copies render and reload the same `config.generated.yaml` — can fight the first one over the core.
+fn claim_single_instance() -> Instance {
+    let mutex_name = le_core::win::wide_str(INSTANCE_MUTEX);
+    let event_name = le_core::win::wide_str(SHOW_EVENT);
+    // SAFETY: null security attributes, `bInitialOwner = FALSE` (this needs the object to *exist*, not to own
+    // it — ownership would tie the lock to the creating thread), and a NUL-terminated name.
+    let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
+    if mutex.is_null() {
+        // No named object available at all. A window that refuses to open is worse than two windows.
+        eprintln!("LocalEgress GUI: could not create the single-instance mutex, starting without it");
+    } else {
+        // SAFETY: thread-local, read immediately after the call that sets it.
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            // SAFETY: the first instance created this event; opening it only needs modify access, and a null
+            // result (the window is starting up or shutting down) simply means nobody to ring.
+            let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, event_name.as_ptr()) };
+            if !event.is_null() {
+                // SAFETY: `event` is a live event handle owned by this call.
+                unsafe {
+                    SetEvent(event);
+                    CloseHandle(event);
+                }
+            }
+            std::process::exit(0);
+        }
+    }
+
+    // SAFETY: null security attributes, `bManualReset = FALSE` (auto-reset), not initially signalled, name
+    // NUL-terminated. `CreateEventW` is create-or-open, so this is the same object a second launch opens.
+    let show = unsafe { CreateEventW(std::ptr::null(), 0, 0, event_name.as_ptr()) };
+    if show.is_null() {
+        eprintln!("LocalEgress GUI: could not create the wake-up event; other recall paths still work");
+    }
+    Instance { mutex, show }
+}
+
+/// A kernel event handle handed to the watcher thread.
+///
+/// Raw handles are `*mut c_void`, which is not `Send`; the wrapper says why this one may cross a thread
+/// boundary. `WaitForSingleObject` on an event is exactly the cross-thread use it is designed for, and the
+/// handle outlives the thread because `Instance` owns it until the process ends. It is stored as an integer
+/// rather than a pointer so the thread closure captures a plain number and only builds the pointer locally.
+#[derive(Clone, Copy)]
+struct ShowSignal(isize);
+
+// SAFETY: see above — the value is a process-wide kernel handle, never dereferenced, and only passed to
+// `WaitForSingleObject` from one thread.
+unsafe impl Send for ShowSignal {}
+
+/// Wait on the show event for the life of the process and bring the window back every time it is rung.
+///
+/// The wake-up is handed to the event loop instead of touching the window from this thread: Tauri's window
+/// calls are queued work for the runtime, and a hidden window is restored reliably only when that work runs
+/// where the window was created.
+fn watch_for_second_launch(app: tauri::AppHandle, show: ShowSignal) {
+    if show.0 == 0 {
+        return;
+    }
+    std::thread::spawn(move || loop {
+        // SAFETY: `show` is a live auto-reset event for the lifetime of the process; `app` is an owned clone.
+        let rc = unsafe { WaitForSingleObject(show.0 as HANDLE, INFINITE) };
+        if rc != WAIT_OBJECT_0 {
+            return;
+        }
+        let handle = app.clone();
+        if app.run_on_main_thread(move || show_main(&handle)).is_err() {
+            return;
+        }
+    });
+}
+
+/// A 32×32 ink ring: the *window* icon, which identifies the app and does not change with traffic state. The
+/// tray ring is the status light and lives in [`tray`].
+fn mark_icon() -> tauri::image::Image<'static> {
+    tray::ring((0x11, 0x11, 0x11))
+}
+
+/// Bring the window back from the tray, un-minimised and in front. Order matters: a window that is only
+/// hidden ignores focus until it is shown, and a minimised one stays in the taskbar until it is restored.
+fn show_main(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+/// Really exit: the window and the tray ring go away and the process ends.
+///
+/// Closing the window only hides it, so "Quit" cannot reuse that path — it has to destroy both and then leave
+/// the event loop. The service is untouched: it keeps running, exactly as the tray tooltip says when hiding.
+fn quit(app: &tauri::AppHandle) {
+    if let Some(tray) = app.tray_by_id("main") {
+        let _ = tray.set_visible(false);
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.destroy();
+    }
+    app.exit(0);
+}
+
+fn main() {
+    // Before Tauri, before the tray: a second copy has nothing to build, it only has to wake the first.
+    let instance = claim_single_instance();
+    let show_event = ShowSignal(instance.show as isize);
+
+    let outcome = tauri::Builder::default()
+        .manage(AppState::discover())
+        .invoke_handler(tauri::generate_handler![
+            commands::read_snapshot,
+            commands::read_version,
+            commands::list_listeners,
+            commands::list_adapters,
+            commands::read_config,
+            commands::read_checks,
+            commands::read_log_tail,
+            commands::read_connections,
+            commands::read_rules,
+            commands::preview_rules,
+            commands::save_rules,
+            commands::read_quality,
+            commands::probe_exit_ips,
+            commands::cached_exit_ips,
+            commands::detect_local_proxies,
+            commands::test_upstream,
+            commands::save_upstream,
+            commands::save_settings,
+            commands::set_preset,
+            commands::set_paused,
+            commands::reload_configs,
+            commands::export_diag,
+            commands::request_recovery,
+            commands::open_root,
+            commands::copy_text,
+            commands::hide_window,
+            commands::quit_app,
+        ])
+        .setup(move |app| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.set_icon(mark_icon());
+            }
+            // Right-click menu. Left click stays "show the window" — `show_menu_on_left_click(false)` is what
+            // keeps the menu from swallowing the toggle users expect from a tray icon.
+            let open = MenuItem::with_id(app, "open", "Open LocalEgress", true, None::<&str>)?;
+            let separator = PredefinedMenuItem::separator(app)?;
+            let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&open, &separator, &quit_item])?;
+
+            TrayIconBuilder::with_id("main")
+                // Grey until the first status read: claiming green before anything is known would be a lie.
+                // No tooltip here — `tray::spawn` sets the real one before the event loop settles, so the shell
+                // never sees a placeholder string it would keep beside the live one.
+                .icon(tray::ring(tray::GRAY))
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "open" => show_main(app),
+                    "quit" => quit(app),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_main(tray.app_handle());
+                    }
+                })
+                .build(app)?;
+            // The tray ring is a status light: poll `status.json` and repaint only when the look changes.
+            tray::spawn(app.handle().clone(), app.state::<AppState>().paths.clone());
+            // A second double-click rings this event; the window may be hidden in the tray by then.
+            watch_for_second_launch(app.handle().clone(), show_event);
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Close means hide: the window is the read-only face of a service that keeps running.
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .run(tauri::generate_context!());
+
+    if let Err(err) = outcome {
+        eprintln!("LocalEgress GUI failed to start: {err}");
+        std::process::exit(1);
+    }
+}

@@ -1,0 +1,75 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    margin: 0;
+    background: #ffffff;
+    color: #111111;
+    font-family: Inter, "Segoe UI Variable", "Microsoft YaHei UI", sans-serif;
+    font-feature-settings: "cv05" 1;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  /* A quiet scrollbar: no track, no arrows, no border. */
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: transparent;
+    border-radius: 9999px;
+  }
+  *:hover::-webkit-scrollbar-thumb {
+    background: #e5e7eb;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: #d1d5db;
+  }
+}
+
+@layer components {
+  /* The one interaction surface: flat on white until hovered or focused by keyboard. */
+  .reveal {
+    @apply rounded-lg bg-transparent transition-colors duration-150 ease-out;
+  }
+  .reveal:hover {
+    @apply bg-hover;
+  }
+  .reveal:focus-visible {
+    @apply bg-hover outline-none;
+  }
+
+  .metric-value {
+    @apply text-[26px] font-medium leading-none tracking-tight tabular-nums text-ink;
+  }
+
+  .row-label {
+    @apply text-[11px] font-normal tracking-[0.04em] text-faint;
+  }
+
+  .pill {
+    @apply inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-1.5 py-0.5 text-[11px] leading-none;
+  }
+
+  /* A quieter pill for a two-letter country code: it sits beside a 23px number and must not compete. */
+  .pill-xs {
+    @apply inline-flex shrink-0 items-center whitespace-nowrap rounded px-1 py-[2px] text-[10px] font-medium leading-none tracking-[0.04em];
+  }
+
+  /* The hairline under a block title: one edge, never a box. */
+  .hairline {
+    @apply border-b border-line;
+  }
+}

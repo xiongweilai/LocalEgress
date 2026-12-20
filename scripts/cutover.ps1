@@ -1,0 +1,442 @@
+<#
+.SYNOPSIS
+    Preview or perform the switch from the shipped C# build (1.1.7) to the Rust build.
+
+.DESCRIPTION
+    The switch replaces three binaries under <InstallRoot>\bin\app and retires the files the Rust build does
+    not have. Everything else - config\, data\, the service registration, the root VERSION file - is left
+    exactly as it is.
+
+    Without a switch this script is READ ONLY. It prints what it would back up, what it would replace, what
+    it would retire, where the rollback command is, and the verification commands to run afterwards. It
+    creates no directory, copies no file and does not talk to the service.
+
+    With -Apply (Administrator, run by hand) it:
+      1. refuses to continue unless the release folder holds all three binaries,
+      2. backs up every file in <InstallRoot>\bin\app to <InstallRoot>\backup\cutover-<stamp>\,
+      3. writes a manifest so -Rollback can undo exactly this switch,
+      4. stops the service if it happens to be running, copies the three binaries, retires the C#-only
+         files into the backup, starts the service again,
+      5. prints the one-line rollback command.
+
+    With -Rollback it restores the newest (or -Backup <dir>) cutover backup: retired and replaced files are
+    copied back and files the switch added are deleted.
+
+    Nothing here edits the firewall, the proxy settings or the user's config.
+
+.PARAMETER Apply
+    Perform the switch. Requires an elevated shell; refused otherwise.
+
+.PARAMETER Rollback
+    Undo the newest cutover backup (or the one named by -Backup).
+
+.PARAMETER Release
+    The release folder to install. Defaults to the newest dist\release-* next to this script's parent.
+
+.PARAMETER InstallRoot
+    The data root of the installed product. Default C:\ProgramData\LocalEgress.
+
+.PARAMETER Backup
+    With -Rollback: the cutover backup folder to restore. With -Apply: where to put this switch's backup.
+    Default for -Apply is <InstallRoot>\backup\cutover-<stamp>.
+
+.PARAMETER KeepVersion
+    Do not touch <InstallRoot>\VERSION. By default the switch writes the release version (2.0.3) into it,
+    because the file is what the install reports and the C# build wrote 1.1.7 there.
+
+.PARAMETER Version
+    The version string written on -Apply. Default: 2.0.3.
+
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File scripts\cutover.ps1
+    Read-only preview.
+
+.EXAMPLE
+    # elevated shell
+    powershell -ExecutionPolicy Bypass -File scripts\cutover.ps1 -Apply
+
+.EXAMPLE
+    # elevated shell, back to C# 1.1.7
+    powershell -ExecutionPolicy Bypass -File scripts\cutover.ps1 -Rollback
+#>
+[CmdletBinding()]
+param(
+    [switch]$Apply,
+    [switch]$Rollback,
+    [string]$Release,
+    [string]$InstallRoot = 'C:\ProgramData\LocalEgress',
+    [string]$Backup,
+    [switch]$KeepVersion,
+    [string]$Version = '2.0.3'
+)
+
+$ErrorActionPreference = 'Stop'
+$ServiceName = 'LocalEgress'
+$AppDirName = 'app'
+
+# The Rust build ships three executables; the binary names on disk are the ones the service registration
+# and the Start menu already point at.
+$Binaries = @(
+    @{ Source = 'LocalEgress.exe';         Target = 'LocalEgress.exe';         Role = 'CLI / installer helper' },
+    @{ Source = 'LocalEgress.Service.exe';  Target = 'LocalEgress.Service.exe';  Role = 'service (SCM entry)' },
+    @{ Source = 'LocalEgress.Gui.exe';      Target = 'LocalEgress.Gui.exe';      Role = 'desktop UI' }
+)
+# Files the C# build needs and the Rust build does not. Retired into the backup, never deleted outright.
+$Retired = @('LocalEgress.Core.dll', 'LocalEgress.Tray.exe', 'LocalEgress.Gui.exe.config')
+
+function Write-Head([string]$text) {
+    Write-Host ''
+    Write-Host "== $text" -ForegroundColor Cyan
+}
+
+function Write-Note([string]$text) {
+    Write-Host "   $text"
+}
+
+function Test-Admin {
+    $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object System.Security.Principal.WindowsPrincipal($identity)
+    return $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Get-SizeText([long]$bytes) {
+    if ($bytes -ge 1MB) { return ('{0:N2} MB' -f ($bytes / 1MB)) }
+    if ($bytes -ge 1KB) { return ('{0:N1} KB' -f ($bytes / 1KB)) }
+    return "$bytes B"
+}
+
+function Get-ServiceImagePath {
+    $key = "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName"
+    if (-not (Test-Path -LiteralPath $key)) { return $null }
+    $value = (Get-ItemProperty -LiteralPath $key -Name ImagePath -ErrorAction SilentlyContinue).ImagePath
+    if ($null -eq $value) { return $null }
+    return $value.Trim('"')
+}
+
+function Resolve-Release([string]$requested) {
+    if ($requested) {
+        if (-not (Test-Path -LiteralPath $requested)) { throw "release folder not found: $requested" }
+        return (Resolve-Path -LiteralPath $requested).Path
+    }
+    $repo = Split-Path -Parent $PSScriptRoot
+    $candidates = @(Get-ChildItem -LiteralPath (Join-Path $repo 'dist') -Directory -Filter 'release-*' -ErrorAction SilentlyContinue |
+        Sort-Object Name -Descending)
+    if ($candidates.Count -eq 0) {
+        throw "no dist\release-* folder under $repo; build one first (see the R6 packaging step)"
+    }
+    return $candidates[0].FullName
+}
+
+function Get-ReleaseFiles([string]$dir) {
+    $rows = @()
+    foreach ($binary in $Binaries) {
+        $path = Join-Path $dir $binary.Source
+        $exists = Test-Path -LiteralPath $path
+        $length = 0
+        $hash = ''
+        if ($exists) {
+            $item = Get-Item -LiteralPath $path
+            $length = $item.Length
+            $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.Substring(0, 16).ToLowerInvariant()
+        }
+        $rows += [pscustomobject]@{
+            Source = $binary.Source
+            Target = $binary.Target
+            Role = $binary.Role
+            Exists = $exists
+            Bytes = $length
+            Size = (Get-SizeText $length)
+            Sha = $hash
+        }
+    }
+    return $rows
+}
+
+function Show-Current([string]$appDir) {
+    $installedVersion = Join-Path $InstallRoot 'VERSION'
+    if (Test-Path -LiteralPath $installedVersion) {
+        Write-Note ("installed VERSION : " + (Get-Content -LiteralPath $installedVersion -TotalCount 1))
+    } else {
+        Write-Note 'installed VERSION : (absent)'
+    }
+    $image = Get-ServiceImagePath
+    if ($image) { Write-Note "service ImagePath : $image" } else { Write-Note "service ImagePath : (service $ServiceName not registered)" }
+    $service = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    if ($service) {
+        Write-Note ("service state     : " + $service.Status + " / " + $service.StartType)
+    } else {
+        Write-Note 'service state     : (not installed)'
+    }
+    if (Test-Path -LiteralPath $appDir) {
+        $files = @(Get-ChildItem -LiteralPath $appDir -File | Sort-Object Name)
+        Write-Note ("current app dir   : " + $appDir + " (" + $files.Count + " files)")
+        foreach ($file in $files) {
+            Write-Note ("  {0,-28} {1,10}  {2}" -f $file.Name, (Get-SizeText $file.Length), $file.LastWriteTime.ToString('yyyy-MM-dd HH:mm'))
+        }
+    } else {
+        Write-Note ("current app dir   : " + $appDir + " (absent)")
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Preview (also the body of -Apply, which prints it before doing anything)
+# ---------------------------------------------------------------------------
+function Show-Plan([string]$releaseDir, [string]$appDir, [string]$backupDir, [bool]$writable) {
+    Write-Head 'release'
+    Write-Note "folder : $releaseDir"
+    $versionFile = Join-Path $releaseDir 'VERSION'
+    if (Test-Path -LiteralPath $versionFile) {
+        Write-Note ("VERSION: " + (Get-Content -LiteralPath $versionFile -TotalCount 1))
+    } else {
+        Write-Note 'VERSION: (absent)'
+    }
+    $rows = Get-ReleaseFiles $releaseDir
+    Write-Note ''
+    Write-Note ("{0,-24} {1,-24} {2,10}  {3,-16} {4}" -f 'source', 'target', 'size', 'sha256[:16]', 'role')
+    foreach ($row in $rows) {
+        $flag = ''
+        if (-not $row.Exists) { $flag = '  <- MISSING' }
+        Write-Note ("{0,-24} {1,-24} {2,10}  {3,-16} {4}{5}" -f $row.Source, $row.Target, $row.Size, $row.Sha, $row.Role, $flag)
+    }
+    $missing = @($rows | Where-Object { -not $_.Exists })
+    if ($missing.Count -gt 0) {
+        Write-Note ''
+        Write-Note ("REFUSED: " + $missing.Count + " binary/binaries missing from the release folder.")
+    }
+
+    Write-Head 'what changes'
+    foreach ($row in $rows) {
+        $target = Join-Path $appDir $row.Target
+        $action = 'create'
+        if (Test-Path -LiteralPath $target) { $action = 'replace' }
+        Write-Note ("{0,-10} {1}" -f $action, $row.Target)
+    }
+    foreach ($name in $Retired) {
+        $path = Join-Path $appDir $name
+        if (Test-Path -LiteralPath $path) {
+            Write-Note ("{0,-10} {1}  (C#-only file, moved into the backup)" -f 'retire', $name)
+        }
+    }
+    Write-Note ("{0,-10} {1}  (config, data, logs, install layout all untouched)" -f 'keep', "$InstallRoot\config, $InstallRoot\data")
+    $installedVersion = Join-Path $InstallRoot 'VERSION'
+    $currentVersion = '(absent)'
+    if (Test-Path -LiteralPath $installedVersion) { $currentVersion = (Get-Content -LiteralPath $installedVersion -TotalCount 1).Trim() }
+    if ($KeepVersion) {
+        Write-Note ("{0,-10} {1}  (stays {2}, -KeepVersion)" -f 'keep', 'VERSION', $currentVersion)
+    } else {
+        Write-Note ("{0,-10} {1}  ({2} -> {3})" -f 'set', 'VERSION', $currentVersion, $Version)
+    }
+
+    Write-Head 'backup'
+    Write-Note "destination : $backupDir"
+    if (Test-Path -LiteralPath $appDir) {
+        $files = @(Get-ChildItem -LiteralPath $appDir -File)
+        $total = 0
+        foreach ($file in $files) { $total += $file.Length }
+        Write-Note ("contents    : " + $files.Count + " files, " + (Get-SizeText $total) + " (every file in the app dir)")
+    } else {
+        Write-Note 'contents    : (app dir absent - nothing to back up)'
+    }
+    Write-Note ("manifest    : " + (Join-Path $backupDir 'cutover-manifest.json'))
+    Write-Note ("rollback    : " + 'powershell -ExecutionPolicy Bypass -File ' + $PSCommandPath + ' -Rollback' + " -Backup `"$backupDir`"")
+
+    Write-Head 'after switching, verify'
+    $verify = Join-Path $InstallRoot 'scripts\verify.ps1'
+    if (Test-Path -LiteralPath $verify) {
+        Write-Note ("powershell -ExecutionPolicy Bypass -File `"" + $verify + "`"")
+        Write-Note 'expected: 10/10 PASS in normal mode, 11/11 with the hotspot up (hotspotCompat in status.json decides).'
+    } else {
+        Write-Note "verify.ps1 not found under $InstallRoot\scripts (the C# install ships it there)."
+    }
+    Write-Note ("status file : " + (Join-Path $InstallRoot 'data\status.json') + "  (leaseId/leasePhase/counters written by the Rust service)")
+    if (-not $writable) {
+        Write-Note ''
+        Write-Note 'This was a preview. Nothing was created, copied or stopped.'
+    }
+}
+
+function Invoke-Apply([string]$releaseDir, [string]$appDir, [string]$backupDir) {
+    if (-not (Test-Admin)) {
+        throw 'Apply needs an elevated shell (Run as administrator). Nothing was changed.'
+    }
+    $rows = Get-ReleaseFiles $releaseDir
+    $missing = @($rows | Where-Object { -not $_.Exists })
+    if ($missing.Count -gt 0) {
+        throw ('release folder is incomplete (' + ($missing | ForEach-Object { $_.Source }) -join ', ' + '); nothing was changed.')
+    }
+    if (-not (Test-Path -LiteralPath $appDir)) {
+        throw "app dir not found: $appDir - this script switches an existing install, it does not create one."
+    }
+    if (Test-Path -LiteralPath $backupDir) {
+        throw "backup folder already exists: $backupDir (choose another -Backup)"
+    }
+
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
+
+    # 1. Back up every file first. A backup that only covers what we think we replace is not a backup.
+    Write-Head 'backup'
+    $backedUp = @()
+    foreach ($file in @(Get-ChildItem -LiteralPath $appDir -File)) {
+        Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $backupDir $file.Name) -Force
+        $backedUp += $file.Name
+        Write-Note ("saved " + $file.Name)
+    }
+    $installedVersion = Join-Path $InstallRoot 'VERSION'
+    if (Test-Path -LiteralPath $installedVersion) {
+        Copy-Item -LiteralPath $installedVersion -Destination (Join-Path $backupDir 'VERSION') -Force
+        $backedUp += 'VERSION'
+    }
+
+    $added = @()
+    $replaced = @()
+    foreach ($row in $rows) {
+        $target = Join-Path $appDir $row.Target
+        if (Test-Path -LiteralPath $target) { $replaced += $row.Target } else { $added += $row.Target }
+    }
+    $retired = @($Retired | Where-Object { Test-Path -LiteralPath (Join-Path $appDir $_) })
+    $manifest = [pscustomobject]@{
+        stamp = $stamp
+        release = $releaseDir
+        installRoot = $InstallRoot
+        serviceName = $ServiceName
+        added = $added
+        replaced = $replaced
+        retired = $retired
+        backedUp = $backedUp
+    }
+    $manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $backupDir 'cutover-manifest.json') -Encoding UTF8
+    Write-Note ("manifest written, " + $backedUp.Count + " files backed up")
+
+    # 2. Stop the service, but only if it is there: a stopped or absent service is not a reason to abort.
+    $service = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    $wasRunning = $false
+    if ($service -and $service.Status -eq 'Running') {
+        Write-Head 'stop service'
+        Stop-Service -Name $ServiceName -Force
+        (Get-Service -Name $ServiceName).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(20))
+        $wasRunning = $true
+        Write-Note 'stopped'
+    }
+
+    # 3. Copy the three binaries and retire the C#-only files.
+    Write-Head 'install'
+    foreach ($row in $rows) {
+        $target = Join-Path $appDir $row.Target
+        Copy-Item -LiteralPath (Join-Path $releaseDir $row.Source) -Destination $target -Force
+        Write-Note ("installed " + $row.Target)
+    }
+    foreach ($name in $retired) {
+        Write-Note ("retired " + $name + " (still in the backup)")
+        Remove-Item -LiteralPath (Join-Path $appDir $name) -Force
+    }
+
+    if (-not $KeepVersion) {
+        $newVersion = $Version
+        if (-not $newVersion) { throw '-Version needs a value (or pass -KeepVersion to leave VERSION alone)' }
+        Set-Content -LiteralPath (Join-Path $InstallRoot 'VERSION') -Value $newVersion -Encoding ASCII
+        Write-Note ("VERSION set to " + $newVersion)
+    } else {
+        Write-Note 'VERSION left alone (-KeepVersion)'
+    }
+
+    # 4. Start it again only if it was running: the switch must not change what is running.
+    if ($wasRunning) {
+        Write-Head 'start service'
+        Start-Service -Name $ServiceName
+        (Get-Service -Name $ServiceName).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+        Write-Note 'started'
+    }
+
+    Write-Head 'done'
+    Write-Note ("backup   : " + $backupDir)
+    Write-Note ("rollback : powershell -ExecutionPolicy Bypass -File `"" + $PSCommandPath + "`" -Rollback -Backup `"" + $backupDir + "`"")
+    Write-Note ("status   : " + (Join-Path $InstallRoot 'data\status.json'))
+}
+
+function Invoke-Rollback([string]$backupDir, [string]$appDir) {
+    if (-not (Test-Admin)) {
+        throw 'Rollback needs an elevated shell (Run as administrator). Nothing was changed.'
+    }
+    if (-not $backupDir) {
+        $root = Join-Path $InstallRoot 'backup'
+        $candidates = @(Get-ChildItem -LiteralPath $root -Directory -Filter 'cutover-*' -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending)
+        if ($candidates.Count -eq 0) { throw "no cutover backup under $root; nothing to roll back" }
+        $backupDir = $candidates[0].FullName
+    }
+    if (-not (Test-Path -LiteralPath $backupDir)) { throw "backup folder not found: $backupDir" }
+    $manifestPath = Join-Path $backupDir 'cutover-manifest.json'
+    if (-not (Test-Path -LiteralPath $manifestPath)) { throw "no cutover-manifest.json in $backupDir; refusing to guess what to restore" }
+    $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+
+    Write-Head 'rollback'
+    Write-Note ("from    : " + $backupDir)
+    Write-Note ("switch  : " + $manifest.stamp + " -> " + $manifest.release)
+
+    $service = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    $wasRunning = $false
+    if ($service -and $service.Status -eq 'Running') {
+        Stop-Service -Name $ServiceName -Force
+        (Get-Service -Name $ServiceName).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(20))
+        $wasRunning = $true
+        Write-Note 'service stopped'
+    }
+
+    foreach ($name in $manifest.backedUp) {
+        if ($name -eq 'VERSION') { continue }
+        Copy-Item -LiteralPath (Join-Path $backupDir $name) -Destination (Join-Path $appDir $name) -Force
+        Write-Note ("restored " + $name)
+    }
+    foreach ($name in $manifest.added) {
+        $path = Join-Path $appDir $name
+        if (Test-Path -LiteralPath $path) {
+            Remove-Item -LiteralPath $path -Force
+            Write-Note ("removed " + $name + " (did not exist before the switch)")
+        }
+    }
+    if (Test-Path -LiteralPath (Join-Path $backupDir 'VERSION')) {
+        Copy-Item -LiteralPath (Join-Path $backupDir 'VERSION') -Destination (Join-Path $InstallRoot 'VERSION') -Force
+        Write-Note 'restored VERSION'
+    }
+
+    if ($wasRunning) {
+        Start-Service -Name $ServiceName
+        (Get-Service -Name $ServiceName).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+        Write-Note 'service started'
+    }
+    Write-Head 'done'
+    Write-Note 'the C# build is in place again; the backup folder is kept for the record.'
+}
+
+# ---------------------------------------------------------------------------
+# Entry
+# ---------------------------------------------------------------------------
+$appDir = Join-Path $InstallRoot ('bin\' + $AppDirName)
+
+if ($Apply -and $Rollback) { throw '-Apply and -Rollback are mutually exclusive' }
+
+if ($Rollback) {
+    Invoke-Rollback -backupDir $Backup -appDir $appDir
+    return
+}
+
+$releaseDir = Resolve-Release $Release
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$backupDir = $Backup
+if (-not $backupDir) { $backupDir = Join-Path $InstallRoot ('backup\cutover-' + $stamp) }
+
+$mode = 'DryRun (read-only preview)'
+if ($Apply) { $mode = 'Apply' }
+Write-Host ''
+Write-Host "LocalEgress cutover - $mode" -ForegroundColor Yellow
+Write-Note ("shell      : PowerShell " + $PSVersionTable.PSVersion.ToString())
+Write-Note ("elevated   : " + (Test-Admin))
+Write-Note ("install    : $InstallRoot")
+Write-Note ("app dir    : $appDir")
+Show-Current $appDir
+Show-Plan -releaseDir $releaseDir -appDir $appDir -backupDir $backupDir -writable:$Apply
+
+if ($Apply) {
+    Invoke-Apply -releaseDir $releaseDir -appDir $appDir -backupDir $backupDir
+}

@@ -1,0 +1,16 @@
+target/
+**/*.pdb
+**/*.zip
+**/*.zip.sha256
+.vs/
+.vscode/
+dist/
+# The renderer's build products: `ui/dist` is what the binary embeds, `node_modules` is fetched.
+ui/node_modules/
+ui/dist/
+ui/node_modules/.tmp/
+# Tauri's generated ACL schema and icons.
+crates/le-gui/gen/
+# Runtime artifacts that may be produced by --console runs or lab scripts.
+*.log
+*.tmp

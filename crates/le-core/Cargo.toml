@@ -1,0 +1,15 @@
+[package]
+name = "le-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "LocalEgress core: config, status, lease journal, controller record, diagnostic redaction"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+regex = { workspace = true }
+windows-sys = { workspace = true }
+windows = { workspace = true }
+ureq = { workspace = true }
+

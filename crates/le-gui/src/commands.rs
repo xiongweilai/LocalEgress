@@ -1,0 +1,544 @@
+//! The `invoke` surface.
+//!
+//! Read-only views (`read_*`, `list_*`) are safe by construction: they parse files under the root and
+//! enumerate native tables. The five write paths (`save_upstream`, `save_settings`, `set_preset`,
+//! `set_paused`, `reload_configs`) all go through [`crate::apply`], which validates, writes atomically and
+//! demands a `GET /configs` read-back before it reports anything as applied.
+//!
+//! Rules that hold for every command below:
+//!
+//! - nothing here reads `data\controller.json` into a view — the secret never crosses the IPC boundary;
+//! - nothing here starts a process, so there is no shell string to inject into;
+//! - a failure comes back as `Err(String)` describing what could not be read, never as a panic.
+
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use le_core::fsx::{self, atomic_write};
+use le_core::win::{adapter, listeners, process, route, service};
+use le_core::{version, AppPaths, ControllerClient, LocalEgressConfig, StatusSnapshot};
+use tauri::{AppHandle, Manager, State};
+
+use crate::apply::{self, ReloadReport, SettingsEdit, UpstreamEdit, WriteReport};
+use crate::diag_export;
+use crate::dto::{
+    AdapterDto, AdaptersDto, CheckDto, ConfigDto, ConnectionsDto, DiagDto, ListenerDto, LogTailDto,
+    RecoveryDto, RouteDto, SnapshotDto, VersionDto,
+};
+use crate::probe_cmd::{self, EndpointTestDto, LocalProxyDto, ProbeDto, ProbeStore};
+
+/// The service name the SCM knows, and the log files the tail view may read.
+pub const SERVICE_NAME: &str = "LocalEgress";
+pub const LOG_NAMES: [&str; 3] = ["watcher.log", "guard.log", "upstream-switch.log"];
+pub const LOG_LINES_DEFAULT: u32 = 20;
+pub const LOG_LINES_MAX: u32 = 500;
+/// `diag --logs` bounds from contract §8.
+pub const DIAG_LOGS_DEFAULT: u32 = 200;
+pub const DIAG_LOGS_MIN: u32 = 20;
+pub const DIAG_LOGS_MAX: u32 = 5000;
+
+/// What the commands need: where the root is, plus the probe cache. Resolved once at startup.
+pub struct AppState {
+    pub paths: AppPaths,
+    pub probe: ProbeStore,
+    /// The 15 s sampler behind the Quality view. Owned here so the thread lives exactly as long as the
+    /// window does; when the window closes, sampling stops — which the view says out loud.
+    pub quality: std::sync::Arc<crate::metrics_cmd::MetricsStore>,
+}
+
+impl AppState {
+    pub fn discover() -> Self {
+        let paths = AppPaths::discover();
+        let quality = crate::metrics_cmd::spawn(paths.clone());
+        Self { paths, probe: ProbeStore::new(), quality }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// read-only views
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn read_snapshot(state: State<'_, AppState>) -> SnapshotDto {
+    let paths = &state.paths;
+    let (status, present, error) = match std::fs::read_to_string(paths.status_file()) {
+        Ok(text) => match StatusSnapshot::from_json(&text) {
+            Ok(status) => (status, true, String::new()),
+            Err(err) => (
+                StatusSnapshot::default(),
+                false,
+                format!("status.json could not be parsed: {err}"),
+            ),
+        },
+        Err(err) => (
+            StatusSnapshot::default(),
+            false,
+            format!("status.json could not be read: {err}"),
+        ),
+    };
+    SnapshotDto {
+        root: paths.root().display().to_string(),
+        version: version::read(paths.root()),
+        status,
+        status_present: present,
+        status_error: error,
+    }
+}
+
+#[tauri::command]
+pub fn read_version(state: State<'_, AppState>) -> VersionDto {
+    VersionDto {
+        root: state.paths.root().display().to_string(),
+        version: version::read(state.paths.root()),
+    }
+}
+
+#[tauri::command]
+pub fn list_listeners() -> Result<Vec<ListenerDto>, String> {
+    let mut table = listeners::list_tcp_listeners().map_err(|err| err.to_string())?;
+    listeners::sort_listeners(&mut table);
+    Ok(table.iter().map(ListenerDto::from_core).collect())
+}
+
+#[tauri::command]
+pub fn list_adapters(state: State<'_, AppState>) -> Result<AdaptersDto, String> {
+    let table = adapter::list().map_err(|err| err.to_string())?;
+    let found = route::default_route().map_err(|err| err.to_string())?;
+    let default_index = found.as_ref().map(|route| route.interface_index);
+    // The TUN adapter's name comes from the config, so the view can label it `TUN` instead of guessing.
+    let tun_name = std::fs::read_to_string(state.paths.config_file())
+        .ok()
+        .and_then(|text| LocalEgressConfig::from_json(&text).ok())
+        .map(|cfg| cfg.tun.adapter_name)
+        .unwrap_or_else(|| LocalEgressConfig::default().tun.adapter_name);
+
+    let adapters: Vec<AdapterDto> = table
+        .iter()
+        .map(|info| AdapterDto::from_core(info, default_index, &tun_name))
+        .collect();
+
+    let default_route = found.map(|route| RouteDto {
+        interface_index: route.interface_index,
+        gateway: route.gateway.to_string(),
+        prefix_len: route.prefix_len,
+        adapter: table
+            .iter()
+            .find(|info| info.if_index == route.interface_index)
+            .map(|info| info.name.clone())
+            .unwrap_or_default(),
+    });
+
+    let hotspot = adapters
+        .iter()
+        .find(|info| info.is_hotspot)
+        .map(|info| info.name.clone())
+        .unwrap_or_default();
+
+    Ok(AdaptersDto { adapters, default_route, hotspot })
+}
+
+#[tauri::command]
+pub fn read_config(state: State<'_, AppState>) -> ConfigDto {
+    match std::fs::read_to_string(state.paths.config_file()) {
+        Ok(text) => match LocalEgressConfig::from_json(&text) {
+            Ok(cfg) => ConfigDto::from_core(&cfg),
+            Err(err) => ConfigDto::missing(format!("localegress.json could not be parsed: {err}")),
+        },
+        Err(err) => ConfigDto::missing(format!("localegress.json could not be read: {err}")),
+    }
+}
+
+#[tauri::command]
+pub fn read_checks(state: State<'_, AppState>) -> Vec<CheckDto> {
+    let paths = &state.paths;
+    let status = std::fs::read_to_string(paths.status_file())
+        .ok()
+        .and_then(|text| StatusSnapshot::from_json(&text).ok())
+        .unwrap_or_default();
+
+    let mut checks = Vec::new();
+
+    match service::query(SERVICE_NAME) {
+        Ok(state) => {
+            let (mark, detail) = match state {
+                service::ServiceState::Running => ("ok", "Running".to_string()),
+                service::ServiceState::NotInstalled => ("unknown", "not installed".to_string()),
+                other if other.is_transitional() => ("warn", other.as_str().to_string()),
+                other => ("bad", other.as_str().to_string()),
+            };
+            checks.push(CheckDto::new("service", "Service", mark, detail));
+        }
+        Err(err) => checks.push(CheckDto::new("service", "Service", "unknown", err.to_string())),
+    }
+
+    checks.push(CheckDto::new(
+        "controller",
+        "Controller",
+        if status.controller { "ok" } else { "bad" },
+        if status.controller {
+            "GET /configs answered".to_string()
+        } else {
+            "loopback controller did not answer".to_string()
+        },
+    ));
+
+    let core_detail = match status.mihomo_pid {
+        0 => ("bad", "no core process".to_string()),
+        pid => match process::process_name(pid) {
+            Some(name) => ("ok", format!("{name} · pid {pid}")),
+            None => ("bad", format!("pid {pid} is gone")),
+        },
+    };
+    checks.push(CheckDto::new("core", "Core process", core_detail.0, core_detail.1));
+
+    let tun = if status.adapter {
+        ("ok", "TUN adapter present".to_string())
+    } else if status.hotspot_compat {
+        ("warn", "hotspot compatibility mode, TUN off by design".to_string())
+    } else {
+        ("bad", "TUN adapter missing".to_string())
+    };
+    checks.push(CheckDto::new("tun", "TUN adapter", tun.0, tun.1));
+
+    checks.push(CheckDto::new(
+        "upstream",
+        "Upstream",
+        if status.upstream { "ok" } else { "bad" },
+        if status.active_upstream.is_empty() {
+            "no active upstream recorded".to_string()
+        } else {
+            status.active_upstream.clone()
+        },
+    ));
+
+    checks.push(CheckDto::new(
+        "lease",
+        "Lease",
+        if status.lease_active() { "ok" } else { "warn" },
+        if status.lease_phase.is_empty() {
+            "no lease recorded".to_string()
+        } else {
+            status.lease_phase.clone()
+        },
+    ));
+
+    checks.push(CheckDto::new(
+        "recovery",
+        "Recovery gate",
+        if status.recovery_is_blocked() { "bad" } else { "ok" },
+        if status.recovery_is_blocked() {
+            status.recovery_blocked_reason.clone()
+        } else {
+            "not blocked".to_string()
+        },
+    ));
+
+    checks.push(CheckDto::new(
+        "hotspot",
+        "Hotspot compatibility",
+        if status.hotspot_compat { "warn" } else { "ok" },
+        if status.hotspot_compat {
+            if status.hotspot_proxy.is_empty() {
+                "enabled, listener not open".to_string()
+            } else {
+                status.hotspot_proxy.clone()
+            }
+        } else {
+            "off".to_string()
+        },
+    ));
+
+    checks
+}
+
+#[tauri::command]
+pub fn read_log_tail(
+    state: State<'_, AppState>,
+    name: String,
+    lines: Option<u32>,
+) -> LogTailDto {
+    // Whitelist, not a path: the view can never walk out of `data\logs`.
+    let Some(file) = LOG_NAMES.iter().find(|known| **known == name).copied() else {
+        return LogTailDto {
+            name,
+            lines: Vec::new(),
+            total_lines: 0,
+            error: "unknown log file".to_string(),
+        };
+    };
+    let take = lines.unwrap_or(LOG_LINES_DEFAULT).clamp(1, LOG_LINES_MAX) as usize;
+    let path = state.paths.logs_dir().join(file);
+
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            let (lines, total) = tail_lines(&text, take);
+            LogTailDto { name: file.to_string(), lines, total_lines: total, error: String::new() }
+        }
+        Err(err) => LogTailDto {
+            name: file.to_string(),
+            lines: Vec::new(),
+            total_lines: 0,
+            error: format!("{}: {err}", path.display()),
+        },
+    }
+}
+
+/// Last `take` lines plus the total count, keeping the newest: logs grow from the bottom.
+fn tail_lines(text: &str, take: usize) -> (Vec<String>, usize) {
+    let all: Vec<&str> = text.lines().collect();
+    let total = all.len();
+    let start = total.saturating_sub(take);
+    (all[start..].iter().map(|line| (*line).to_string()).collect(), total)
+}
+
+// ---------------------------------------------------------------------------
+// live traffic and probes
+// ---------------------------------------------------------------------------
+
+/// `GET /connections`, folded into per-process totals. `Err` when there is no usable controller record —
+/// the view then says "controller unavailable" instead of showing a table of zeroes.
+pub fn collect_connections(paths: &AppPaths) -> Result<ConnectionsDto, String> {
+    let client = ControllerClient::load(&paths.controller_file())
+        .map_err(|err| format!("controller unavailable: {err}"))?;
+    let payload = client.get_connections().map_err(|err| err.to_string())?;
+    Ok(ConnectionsDto {
+        checked_at: fsx::local_stamp(),
+        summary: le_core::summarize_connections(&payload),
+    })
+}
+
+#[tauri::command]
+pub fn read_connections(state: State<'_, AppState>) -> Result<ConnectionsDto, String> {
+    collect_connections(&state.paths)
+}
+
+/// The upstream the probe should tunnel through, straight from the config file.
+fn upstream_endpoint(paths: &AppPaths) -> (String, u16) {
+    match std::fs::read_to_string(paths.config_file())
+        .ok()
+        .and_then(|text| LocalEgressConfig::from_json(&text).ok())
+    {
+        Some(cfg) => (
+            cfg.upstream.kind.as_str().to_string(),
+            if cfg.upstream.port == 0 { le_core::probe::DEFAULT_PROXY_PORT } else { cfg.upstream.port },
+        ),
+        None => ("socks5".to_string(), le_core::probe::DEFAULT_PROXY_PORT),
+    }
+}
+
+#[tauri::command]
+pub fn probe_exit_ips(state: State<'_, AppState>, force: Option<bool>) -> ProbeDto {
+    let (kind, port) = upstream_endpoint(&state.paths);
+    state.probe.probe(&kind, port, force.unwrap_or(false))
+}
+
+/// The last probe without touching the network — a freshly opened window shows the previous answer.
+#[tauri::command]
+pub fn cached_exit_ips(state: State<'_, AppState>) -> Option<ProbeDto> {
+    state.probe.snapshot()
+}
+
+#[tauri::command]
+pub fn detect_local_proxies() -> Result<Vec<LocalProxyDto>, String> {
+    let table = listeners::list_tcp_listeners().map_err(|err| err.to_string())?;
+    Ok(probe_cmd::classify_local_proxies(&table))
+}
+
+#[tauri::command]
+pub fn test_upstream(proto: String, host: String, port: i64) -> Result<EndpointTestDto, String> {
+    if !(1..=65535).contains(&port) {
+        return Err(format!("port must be between 1 and 65535, got {port}"));
+    }
+    probe_cmd::test_endpoint(&proto, &host, port as u16)
+}
+
+// ---------------------------------------------------------------------------
+// rules and quality
+// ---------------------------------------------------------------------------
+
+/// Stored custom rules plus the YAML fragment they will render to.
+#[tauri::command]
+pub fn read_rules(state: State<'_, AppState>) -> apply::RulesDto {
+    apply::read_rules(&state.paths)
+}
+
+/// Preview only: no file is touched, so the editor can call it on every keystroke.
+#[tauri::command]
+pub fn preview_rules(rules: Vec<apply::RuleDto>, preset: String) -> String {
+    apply::preview_rules(&rules, &preset)
+}
+
+#[tauri::command]
+pub fn save_rules(state: State<'_, AppState>, rules: Vec<apply::RuleDto>) -> Result<WriteReport, String> {
+    apply::save_rules(&state.paths, &rules)
+}
+
+/// The rolling 24 h window, computed from the sampler's ring buffer. Read-only: the sampler is the only
+/// writer, and it writes to `data\metrics\` under the resolved root.
+#[tauri::command]
+pub fn read_quality(state: State<'_, AppState>) -> crate::metrics_cmd::QualityDto {
+    state.quality.quality()
+}
+
+// ---------------------------------------------------------------------------
+// the five write paths (all through `apply`, all read back)
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn save_upstream(state: State<'_, AppState>, edit: UpstreamEdit) -> Result<WriteReport, String> {
+    apply::save_upstream(&state.paths, &edit)
+}
+
+#[tauri::command]
+pub fn save_settings(state: State<'_, AppState>, edit: SettingsEdit) -> Result<WriteReport, String> {
+    apply::save_settings(&state.paths, &edit)
+}
+
+#[tauri::command]
+pub fn set_preset(state: State<'_, AppState>, preset: String) -> Result<WriteReport, String> {
+    apply::set_preset(&state.paths, &preset)
+}
+
+#[tauri::command]
+pub fn set_paused(state: State<'_, AppState>, paused: bool) -> Result<WriteReport, String> {
+    apply::set_paused(&state.paths, paused)
+}
+
+#[tauri::command]
+pub fn reload_configs(state: State<'_, AppState>) -> Result<ReloadReport, String> {
+    apply::reload_rendered(&state.paths, &[])
+}
+
+// ---------------------------------------------------------------------------
+// the two actions
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn export_diag(
+    state: State<'_, AppState>,
+    out: Option<String>,
+    logs: Option<u32>,
+    dry_run: Option<bool>,
+) -> Result<DiagDto, String> {
+    let dry_run = dry_run.unwrap_or(false);
+    let log_lines = logs.unwrap_or(DIAG_LOGS_DEFAULT).clamp(DIAG_LOGS_MIN, DIAG_LOGS_MAX);
+    let out_dir = match out.as_deref().map(str::trim).filter(|text| !text.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => diag_export::default_out_dir(),
+    };
+
+    let bundle = diag_export::plan(&state.paths, &out_dir, log_lines, SystemTime::now(), dry_run);
+    diag_export::write_zip(&bundle)?;
+    Ok(bundle.report())
+}
+
+#[tauri::command]
+pub fn request_recovery(state: State<'_, AppState>) -> Result<RecoveryDto, String> {
+    let path = state.paths.data_dir().join("recovery-request.json");
+    let requested_at = fsx::local_stamp();
+    // Same shape the C# build wrote: two camelCase fields, nothing naming a resource.
+    let body = serde_json::json!({
+        "requestedAt": requested_at,
+        "requestedBy": "LocalEgress window",
+    });
+    let text = serde_json::to_string_pretty(&body).map_err(|err| err.to_string())?;
+    atomic_write(&path, text.as_bytes()).map_err(|err| err.to_string())?;
+    Ok(RecoveryDto { requested_at, path: path.display().to_string() })
+}
+
+#[tauri::command]
+pub fn open_root(state: State<'_, AppState>) -> Result<(), String> {
+    open_in_explorer(state.paths.root())
+}
+
+#[tauri::command]
+pub fn copy_text(text: String) -> Result<(), String> {
+    crate::clipboard::set_text(&text)
+}
+
+#[tauri::command]
+pub fn hide_window(app: AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.hide();
+    }
+}
+
+#[tauri::command]
+pub fn quit_app(app: AppHandle) {
+    app.exit(0);
+}
+
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+
+/// Hand the folder to Explorer. `ShellExecuteW` is a window-manager call, not a command line: the path
+/// is passed as one argument and no shell parses it.
+#[cfg(windows)]
+fn open_in_explorer(dir: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let verb: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: both strings are NUL-terminated and outlive the call; the remaining arguments are null,
+    // which `ShellExecuteW` documents as "no parameters / no directory / no show command override".
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            wide.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // ShellExecuteW returns a value > 32 on success, an error code <= 32 otherwise.
+    if result as isize > 32 {
+        Ok(())
+    } else {
+        Err(format!("could not open {}: ShellExecuteW returned {}", dir.display(), result as isize))
+    }
+}
+
+#[cfg(not(windows))]
+fn open_in_explorer(dir: &Path) -> Result<(), String> {
+    Err(format!("opening a directory is only implemented on Windows: {}", dir.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_log_whitelist_covers_exactly_the_three_contract_logs() {
+        assert_eq!(LOG_NAMES, ["watcher.log", "guard.log", "upstream-switch.log"]);
+        // A traversal attempt is simply not in the list, so it can never be resolved.
+        assert!(!LOG_NAMES.contains(&"..\\..\\config\\localegress.json"));
+        assert!(!LOG_NAMES.contains(&"C:\\Windows\\win.ini"));
+    }
+
+    #[test]
+    fn the_diag_log_bounds_match_the_contract() {
+        assert_eq!(DIAG_LOGS_DEFAULT, 200);
+        assert_eq!(DIAG_LOGS_MIN, 20);
+        assert_eq!(DIAG_LOGS_MAX, 5000);
+        assert_eq!(200u32.clamp(DIAG_LOGS_MIN, DIAG_LOGS_MAX), 200);
+        assert_eq!(5u32.clamp(DIAG_LOGS_MIN, DIAG_LOGS_MAX), 20);
+    }
+
+    #[test]
+    fn a_tail_keeps_the_newest_lines_and_reports_the_total() {
+        let text: String = (1..=50).map(|n| format!("line {n}\n")).collect();
+        let (lines, total) = tail_lines(&text, 3);
+        assert_eq!(total, 50);
+        assert_eq!(lines, vec!["line 48", "line 49", "line 50"]);
+        // Asking for more than the file holds returns the whole file, not a panic.
+        let (lines, total) = tail_lines("only\n", 20);
+        assert_eq!((lines.len(), total), (1, 1));
+        let (lines, total) = tail_lines("", 5);
+        assert!(lines.is_empty());
+        assert_eq!(total, 0);
+    }
+}

@@ -1,0 +1,51 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/le-core",
+    "crates/le-cli",
+    "crates/le-service",
+    "crates/le-gui",
+]
+
+[workspace.package]
+version = "2.0.3"
+edition = "2021"
+rust-version = "1.80"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+# Win32 surface, all through windows-sys: file replace, adapter/route/listener enumeration, process
+# identity, job objects and the service control manager. No shell of any kind is spawned on the hot path.
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_Networking_WinSock",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Services",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+# Firewall rules only: `INetFwPolicy2` is a COM interface, and the typed `windows` projection is far
+# smaller in risk than hand-rolling vtables with windows-sys.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_WindowsFirewall",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+] }
+# Loopback HTTP client for the mihomo controller. Chosen over WinHTTP: pure Rust, no unsafe FFI,
+# and the agent is built with proxy(None) so no system or environment proxy is ever consulted.
+ureq = { version = "3", default-features = false, features = ["json"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+le-core = { path = "crates/le-core" }
