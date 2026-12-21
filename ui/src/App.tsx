@@ -298,7 +298,12 @@ export default function App() {
               />
             ) : null}
             {view === "connections" ? (
-              <Connections data={connections} error={connectionsError} />
+              <Connections
+                data={connections}
+                error={connectionsError}
+                onFeedback={setFeedback}
+                onRefresh={() => setEpoch((value) => value + 1)}
+              />
             ) : null}
             {view === "rules" ? (
               <Rules report={feedback} onSave={onSaveRules} busy={busyAction === "rules"} />

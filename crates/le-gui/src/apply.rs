@@ -1,6 +1,6 @@
 //! Every write the window is allowed to make, and the proof it actually happened.
 //!
-//! The pipeline is fixed and the same for all five operations:
+//! The pipeline is fixed and the same for every operation:
 //!
 //! 1. read the file as a JSON **value** (an object built by a newer build keeps its unknown keys —
 //!    re-serialising a typed struct would silently drop them);
@@ -490,6 +490,211 @@ pub fn set_preset(paths: &AppPaths, preset: &str) -> Result<WriteReport, String>
     Ok(WriteReport {
         config_path: path,
         changed,
+        verified,
+        live_state: LIVE_VERIFIED.to_string(),
+        live_detail: detail,
+        pending: Vec::new(),
+        checked_at: local_stamp(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// one process, one action
+// ---------------------------------------------------------------------------
+
+/// The actions the Connections menu may put on a single process. `RESET` removes the custom rule instead of
+/// writing one, so the preset decides again.
+pub const PROCESS_RULE_ACTIONS: [&str; 4] = ["PROXY", "DIRECT", "REJECT", "RESET"];
+
+/// The images that carry the tunnel itself. Proxying or rejecting them is a loop, so the guard is written
+/// here once rather than trusted to every caller.
+pub const LOOPBACK_PROTECTED: [&str; 3] = ["xray.exe", "mihomo.exe", "speedlink.exe"];
+
+/// The image name, never the path: mihomo reports `C:\…\chrome.exe`, a rule carries the name only.
+fn image_name(raw: &str) -> String {
+    raw.trim().rsplit(['\\', '/']).next().unwrap_or_default().trim().to_string()
+}
+
+/// True when `process` is one of the images that carry the tunnel (case-insensitive basename).
+pub fn is_loopback_protected(process: &str) -> bool {
+    let name = image_name(process);
+    LOOPBACK_PROTECTED.iter().any(|guarded| guarded.eq_ignore_ascii_case(&name))
+}
+
+/// Force one process through `PROXY` / `DIRECT` / `REJECT`, or `RESET` it back to the preset.
+///
+/// The rule is a normal entry in `rules.custom`, placed by the renderer between L2 and the preset's geo
+/// ordering (see `render::render`), so it wins over `GEOSITE,cn` without ever out-ranking the protection
+/// layers. An existing rule for the same process is replaced **in place** — the editor's order is the
+/// user's order, and appending would leave two rules fighting over one image.
+///
+/// The write path is the preset's, step for step: `validate()` → atomic write → render + commit → `PUT
+/// /configs?force=true` → `GET /configs` read-back → drop that process's stale connections. A rule only
+/// decides new dials, so without the last step a browser tab opened before the switch keeps the old path
+/// and the menu looks broken.
+pub fn set_process_rule(
+    paths: &AppPaths,
+    process_name: &str,
+    action: &str,
+) -> Result<WriteReport, String> {
+    let action = action.trim().to_ascii_uppercase();
+    if !PROCESS_RULE_ACTIONS.contains(&action.as_str()) {
+        return Err(format!(
+            "{action} is not a process action; expected one of {}",
+            PROCESS_RULE_ACTIONS.join(", ")
+        ));
+    }
+    let process = image_name(process_name);
+    if process.is_empty() {
+        return Err("a process name is required".to_string());
+    }
+    if is_loopback_protected(&process) {
+        return Err(format!(
+            "{process} carries the tunnel itself, so its rule cannot be changed here (loopback protection)"
+        ));
+    }
+
+    let mut value = read_value(paths)?;
+    let before: Vec<Value> = value
+        .pointer("/rules/custom")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut after: Vec<Value> = before.clone();
+
+    let existing = before.iter().position(|raw| {
+        let rule = le_core::CustomRule::from_json(raw);
+        rule.kind.eq_ignore_ascii_case("process") && rule.value.eq_ignore_ascii_case(&process)
+    });
+
+    match action.as_str() {
+        "RESET" => match existing {
+            Some(index) => {
+                after.remove(index);
+            }
+            // Nothing to undo is not an error: the menu item is disabled in that case, and a stale window
+            // may still ask. Say so instead of writing a file that would not change.
+            None => {
+                return Ok(WriteReport {
+                    config_path: paths.config_file().display().to_string(),
+                    changed: Vec::new(),
+                    live_state: LIVE_UNCHANGED.to_string(),
+                    live_detail: format!("{process} has no custom rule; nothing was written"),
+                    checked_at: local_stamp(),
+                    ..WriteReport::default()
+                })
+            }
+        },
+        _ => {
+            let rule = le_core::CustomRule {
+                kind: "process".to_string(),
+                value: process.clone(),
+                action: action.clone(),
+                note: String::new(),
+            };
+            rule.validate().map_err(|err| format!("{process}: {err}"))?;
+            match existing {
+                Some(index) => after[index] = rule.to_json(),
+                None => {
+                    if after.len() >= le_core::rules::MAX_RULES {
+                        return Err(format!("at most {} rules", le_core::rules::MAX_RULES));
+                    }
+                    after.push(rule.to_json());
+                }
+            }
+        }
+    }
+
+    if before == after {
+        return Ok(WriteReport {
+            config_path: paths.config_file().display().to_string(),
+            changed: Vec::new(),
+            live_state: LIVE_UNCHANGED.to_string(),
+            live_detail: format!("{process} already reads {action}; nothing was written"),
+            checked_at: local_stamp(),
+            ..WriteReport::default()
+        });
+    }
+
+    set_value(&mut value, "rules.custom", Value::Array(after));
+    let path = commit(paths, value)?;
+
+    let cfg = read_config(paths)?;
+    let setup = render::render_for(paths, &cfg).map_err(|err| {
+        format!("Wrote {path}, but rendering config.generated.yaml for {process} failed: {err}. The old rules are still running; the service was not restarted.")
+    })?;
+    let generated = setup.target.clone();
+    setup.commit().map_err(|err| {
+        format!(
+            "Wrote {path}, but the rendered result could not be written to {}: {err}.The old rules are still running; the service was not restarted.\
+             If you see access denied, run this program as administrator (the file only allows SYSTEM and Administrators to write).",
+            generated.display()
+        )
+    })?;
+
+    let yaml = std::fs::read_to_string(&generated).map_err(|err| {
+        format!("rendered {}, but the read-back could not be done: {err}", generated.display())
+    })?;
+    let mut expect = vec![expectation("mode", json!(LIVE_MODE))];
+    let mut verified = vec![format!("mode={LIVE_MODE}")];
+    match rendered::interface_name(&yaml) {
+        Some(name) => {
+            expect.push(expectation("interface-name", json!(name)));
+            verified.push(format!("interface-name={name}"));
+        }
+        None => verified.push("interface-name is not declared in the rendered config".to_string()),
+    }
+    verified.push(format!("rule=PROCESS-NAME,{process},{action}"));
+
+    let client = match live_client(paths) {
+        Ok(Some(client)) => client,
+        Ok(None) => {
+            return Err(format!(
+                "Wrote {path} and rendered {}, but the controller record is unavailable: the rule cannot be verified, so it counts as not applied (the service was not restarted).",
+                generated.display()
+            ))
+        }
+        Err(detail) => {
+            return Err(format!(
+                "Wrote {path} and rendered {}, but the controller record could not be used: {detail} (the service was not restarted).",
+                generated.display()
+            ))
+        }
+    };
+
+    let snapshot = client.reload_configs(&generated, &expect).map_err(|err| {
+        format!(
+            "Wrote {path} and rendered {}, but the hot-reload read-back failed: {err}. The old rules are still running; the service was not restarted.",
+            generated.display()
+        )
+    })?;
+
+    // This process only. A failure is a warning, not a failed switch: the rule is already in force for every
+    // new dial, and the bulk delete is the fallback that still makes the change visible.
+    let cleared = match client.close_connections_for(&process) {
+        Ok(0) => format!("{process} had no live connection"),
+        Ok(count) => format!("{count} live connection(s) from {process} closed"),
+        Err(err) => match client.close_all_connections() {
+            Ok(()) => format!(
+                "closing {process}'s connections failed ({err}); every connection was dropped instead"
+            ),
+            Err(bulk) => format!(
+                "connections from {process} keep the old path ({err}); closing all of them failed too: {bulk}"
+            ),
+        },
+    };
+
+    let mut detail = format!(
+        "{process} -> {action} · rendered and hot-reloaded in rule mode · {cleared} · controller verified {}",
+        describe_live(&snapshot)
+    );
+    if !setup.rendered.warnings.is_empty() {
+        detail.push_str(&format!(" · render warnings: {}", setup.rendered.warnings.join("; ")));
+    }
+
+    Ok(WriteReport {
+        config_path: path,
+        changed: vec!["rules.custom".to_string()],
         verified,
         live_state: LIVE_VERIFIED.to_string(),
         live_detail: detail,

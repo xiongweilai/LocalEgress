@@ -4,7 +4,7 @@
 //! reads `VERSION`, `data\status.json`, `config\localegress.json` and the native tables through the
 //! commands in [`commands`], polls, and renders.
 //!
-//! Writes are limited to what the window can prove: `export_diag`, `request_recovery`, and the five
+//! Writes are limited to what the window can prove: `export_diag`, `request_recovery`, and the
 //! configuration paths in [`apply`], each of which validates, writes atomically and demands a
 //! `GET /configs` read-back for the fields mihomo owns. Nothing here stops, starts or restarts the
 //! service — a failed apply stays a visible error instead of an invisible restart.
@@ -20,6 +20,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod apply;
+mod autostart;
 mod clipboard;
 mod commands;
 mod diag_export;
@@ -199,6 +200,9 @@ fn main() {
             commands::save_settings,
             commands::set_preset,
             commands::set_paused,
+            commands::set_process_rule,
+            commands::get_admin_autostart,
+            commands::set_admin_autostart,
             commands::reload_configs,
             commands::export_diag,
             commands::request_recovery,

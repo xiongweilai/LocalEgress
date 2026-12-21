@@ -355,6 +355,23 @@ export const readRules = () => invoke<RulesDto>("read_rules");
 export const previewRules = (rules: RuleDto[], preset: string) =>
   invoke<string>("preview_rules", { rules, preset });
 export const saveRules = (rules: RuleDto[]) => invoke<WriteReportDto>("save_rules", { rules });
+
+/**
+ * One process, one action. `RESET` deletes the custom rule instead of writing one.
+ *
+ * The argument is an image name (`chrome.exe`), never a path; the backend takes the basename anyway and
+ * refuses the three images that carry the tunnel.
+ */
+export type ProcessRuleAction = "PROXY" | "DIRECT" | "REJECT" | "RESET";
+
+export const setProcessRule = (processName: string, action: ProcessRuleAction) =>
+  invoke<WriteReportDto>("set_process_rule", { processName, action });
+
+/** The admin logon task as the scheduler reports it — there is no cached copy on this side either. */
+export const getAdminAutostart = () => invoke<boolean>("get_admin_autostart");
+export const setAdminAutostart = (enabled: boolean) =>
+  invoke<boolean>("set_admin_autostart", { enabled });
+
 export const readQuality = () => invoke<QualityDto>("read_quality");
 
 /** A Tauri command failure arrives as a plain string. Keep it printable, never swallow it. */

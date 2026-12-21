@@ -513,6 +513,23 @@ impl ControllerClient {
         self.expect_success(code, &text, "DELETE /connections")
     }
 
+    /// `DELETE /connections/{id}` for every live connection owned by one image name.
+    ///
+    /// A per-process rule only decides *new* dials, and the process already holds sockets that keep the old
+    /// path — so switching one process from `DIRECT` to `PROXY` looks like a no-op until its connections are
+    /// dropped. This closes those rows one by one and reports how many were closed; the caller falls back to
+    /// [`Self::close_all_connections`] when a targeted delete fails.
+    pub fn close_connections_for(&self, process: &str) -> Result<usize, ControllerError> {
+        let payload = self.get_connections()?;
+        let mut closed = 0usize;
+        for id in connection_ids_for(&payload, process) {
+            let (code, text) = self.send(Method::Delete, &format!("/connections/{id}"), None)?;
+            self.expect_success(code, &text, "DELETE /connections/{id}")?;
+            closed += 1;
+        }
+        Ok(closed)
+    }
+
     fn endpoint(&self, suffix: &str) -> String {
         format!("{}{}", self.cfg.url.trim_end_matches('/'), suffix)
     }
@@ -636,6 +653,48 @@ impl ControllerClient {
     }
 }
 
+/// The image name of a reported process, never the full path: mihomo reports `C:\…\chrome.exe`, and a
+/// rule carries the name only.
+fn image_name(raw: &str) -> String {
+    raw.trim().rsplit(['\\', '/']).next().unwrap_or_default().trim().to_string()
+}
+
+/// Ids of the live connections owned by `process`, matched on the image name and case-insensitively.
+///
+/// The id becomes a URL path segment, so anything that is not a plain token is skipped rather than escaped:
+/// the core only ever issues `[0-9A-Za-z-]` ids, and anything else did not come from the core.
+pub fn connection_ids_for(payload: &Value, process: &str) -> Vec<String> {
+    let wanted = image_name(process);
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let Some(rows) = payload.get("connections").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    for row in rows {
+        let metadata = row.get("metadata");
+        let reported = metadata
+            .and_then(|meta| meta.get("process"))
+            .and_then(Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .or_else(|| metadata.and_then(|meta| meta.get("processPath")).and_then(Value::as_str))
+            .map(image_name)
+            .unwrap_or_default();
+        if !reported.eq_ignore_ascii_case(&wanted) {
+            continue;
+        }
+        let Some(id) = row.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            continue;
+        }
+        ids.push(id.to_string());
+    }
+    ids
+}
+
 #[cfg(test)]
 mod client_tests {
     //! Loopback mock controller. Deliberately not port 9090: the live core owns that port on the
@@ -648,6 +707,27 @@ mod client_tests {
     use std::thread::{self, JoinHandle};
 
     const SECRET: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+
+    /// Targeting one process must match the image name (never the path), ignore case, and drop an id that
+    /// would not be a safe URL path segment.
+    #[test]
+    fn connection_ids_match_on_the_image_name_and_skip_unsafe_ids() {
+        let payload = serde_json::json!({
+            "connections": [
+                {"id": "a1", "metadata": {"process": "C:\\Apps\\Chrome.EXE"}},
+                {"id": "b2", "metadata": {"processPath": "C:\\Other\\chrome.exe"}},
+                {"id": "c3", "metadata": {"process": "curl.exe"}},
+                {"id": "../etc", "metadata": {"process": "chrome.exe"}},
+                {"id": "d4", "metadata": {}}
+            ]
+        });
+        assert_eq!(
+            connection_ids_for(&payload, "chrome.exe"),
+            vec!["a1".to_string(), "b2".to_string()]
+        );
+        assert!(connection_ids_for(&payload, "").is_empty());
+        assert!(connection_ids_for(&serde_json::json!({}), "chrome.exe").is_empty());
+    }
 
     struct Reply {
         status: u16,

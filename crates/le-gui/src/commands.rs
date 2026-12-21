@@ -1,14 +1,15 @@
 //! The `invoke` surface.
 //!
 //! Read-only views (`read_*`, `list_*`) are safe by construction: they parse files under the root and
-//! enumerate native tables. The five write paths (`save_upstream`, `save_settings`, `set_preset`,
-//! `set_paused`, `reload_configs`) all go through [`crate::apply`], which validates, writes atomically and
-//! demands a `GET /configs` read-back before it reports anything as applied.
+//! enumerate native tables. The write paths (`save_upstream`, `save_settings`, `save_rules`,
+//! `set_process_rule`, `set_preset`, `set_paused`, `reload_configs`) all go through [`crate::apply`], which
+//! validates, writes atomically and demands a `GET /configs` read-back before it reports anything as applied.
 //!
 //! Rules that hold for every command below:
 //!
 //! - nothing here reads `data\controller.json` into a view — the secret never crosses the IPC boundary;
-//! - nothing here starts a process, so there is no shell string to inject into;
+//! - no shell is involved anywhere: the one child process is `schtasks.exe` in [`crate::autostart`], started
+//!   with an argument vector (never a command string), and only from the Settings switch;
 //! - a failure comes back as `Err(String)` describing what could not be read, never as a panic.
 
 use std::path::{Path, PathBuf};
@@ -381,7 +382,7 @@ pub fn read_quality(state: State<'_, AppState>) -> crate::metrics_cmd::QualityDt
 }
 
 // ---------------------------------------------------------------------------
-// the five write paths (all through `apply`, all read back)
+// the write paths (all through `apply`, all read back)
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
@@ -402,6 +403,36 @@ pub fn set_preset(state: State<'_, AppState>, preset: String) -> Result<WriteRep
 #[tauri::command]
 pub fn set_paused(state: State<'_, AppState>, paused: bool) -> Result<WriteReport, String> {
     apply::set_paused(&state.paths, paused)
+}
+
+/// Point one process at `PROXY` / `DIRECT` / `REJECT`, or `RESET` it back to the preset.
+///
+/// The Connections menu's write path. `process_name` is an image name (`chrome.exe`), never a path, and the
+/// loopback guard rejects the images that carry the tunnel. Everything below the argument check happens in
+/// [`apply::set_process_rule`]: replace-in-place, atomic write, render, hot-reload, read-back, then close that
+/// process's stale connections.
+#[tauri::command]
+pub fn set_process_rule(
+    state: State<'_, AppState>,
+    process_name: String,
+    action: String,
+) -> Result<WriteReport, String> {
+    apply::set_process_rule(&state.paths, &process_name, &action)
+}
+
+/// Whether `LocalEgress-Gui-Autostart` is registered right now.
+///
+/// Queried from the scheduler on every call — the config file deliberately holds no copy of this bit, so the
+/// switch can never disagree with Task Scheduler.
+#[tauri::command]
+pub fn get_admin_autostart() -> bool {
+    crate::autostart::query()
+}
+
+/// Create or delete the logon task, then read it back and report the state the machine actually kept.
+#[tauri::command]
+pub fn set_admin_autostart(enabled: bool) -> Result<bool, String> {
+    crate::autostart::set(enabled)
 }
 
 #[tauri::command]

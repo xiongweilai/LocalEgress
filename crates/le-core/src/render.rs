@@ -332,6 +332,11 @@ pub fn render(input: &RenderInput<'_>) -> Rendered {
     }
     // ---- Layer 2 ---------------------------------------------------------
     out.push_str(&format!("  - {QUIC_REJECT}\n"));
+    // ---- User rules ------------------------------------------------------
+    // 2.1.0 ordering: L1 -> L2 -> custom -> L3. After the protection layers, so a user rule can never
+    // pull the tunnel's own traffic out of `DIRECT`; before the preset's geo ordering, so a per-process
+    // `PROXY` beats `GEOSITE,cn` / `GEOIP,CN` — which is the whole point of the Connections menu.
+    append_custom_rules(&mut out, cfg, &mut warnings);
     // ---- Layer 3 ---------------------------------------------------------
     if cfg.rules.preset == RulesPreset::Direct {
         out.push_str("  - MATCH,DIRECT\n");
@@ -359,32 +364,36 @@ pub fn render(input: &RenderInput<'_>) -> Rendered {
             }
             _ => {}
         }
-        for rule in parse_list(&cfg.rules.custom) {
-            match rule.yaml_line() {
-                // `yaml_line` carries no trailing newline; the preview renderer adds one per line, and so
-                // does this one — otherwise the next rule lands on the same line (`PROXY  - MATCH,PROXY`).
-                Some(line) => {
-                    out.push_str(&line);
-                    out.push('\n');
-                }
-                None => {
-                    // The shipped renderer drops these silently; a comment says so without pretending the
-                    // rule is in force. Comments are YAML-legal inside a sequence.
-                    out.push_str(&format!(
-                        "  # not rendered (the 1.1.7 renderer does not support {}): {}\n",
-                        rule.kind, rule.value
-                    ));
-                    warnings.push(format!(
-                        "custom rule {} {} cannot be rendered by the 1.1.7 renderer",
-                        rule.kind, rule.value
-                    ));
-                }
-            }
-        }
         out.push_str(&format!("  - MATCH,{}\n", preset_tail(cfg.rules.preset)));
     }
 
     Rendered { yaml: out, pinned, dropped, warnings }
+}
+
+/// The user's own rules, spliced in between L2 and L3.
+///
+/// A rendered line carries no trailing newline, so one is added here; without it the next rule lands on the
+/// same line (`PROXY  - MATCH,PROXY`). A rule the renderer cannot express becomes a YAML comment plus a
+/// warning instead of a silent drop — the file never claims a rule that is not in force.
+fn append_custom_rules(out: &mut String, cfg: &LocalEgressConfig, warnings: &mut Vec<String>) {
+    for rule in parse_list(&cfg.rules.custom) {
+        match rule.yaml_line() {
+            Some(line) => {
+                out.push_str(&line);
+                out.push('\n');
+            }
+            None => {
+                out.push_str(&format!(
+                    "  # not rendered (the 1.1.7 renderer does not support {}): {}\n",
+                    rule.kind, rule.value
+                ));
+                warnings.push(format!(
+                    "custom rule {} {} cannot be rendered by the 1.1.7 renderer",
+                    rule.kind, rule.value
+                ));
+            }
+        }
+    }
 }
 
 /// The `MATCH` action for a preset, exactly as `Core.cs` decides it.
@@ -1109,6 +1118,33 @@ mod tests {
         assert!(check(yaml).is_empty(), "{:?}", check(yaml));
     }
 
+    /// 2.1.0 ordering: a user rule sits after the L2 protection and before the preset's own geo ordering,
+    /// so a per-process `PROXY` set from the Connections menu actually wins over `GEOSITE,cn` / `GEOIP,CN`.
+    #[test]
+    fn a_custom_process_rule_precedes_the_cn_geo_rules() {
+        let mut cfg = sample_cfg();
+        cfg.rules.preset = RulesPreset::CnDirect;
+        cfg.rules.custom =
+            vec![json!({"type": "process", "value": "example.exe", "action": "PROXY"})];
+        let rendered = render_with(&cfg, None);
+        let rules = rule_lines(&rendered);
+
+        let custom = rules
+            .iter()
+            .position(|rule| rule == "PROCESS-NAME,example.exe,PROXY")
+            .expect("custom rule");
+        let quic = rules.iter().position(|rule| rule == QUIC_REJECT).expect("quic reject");
+        let geosite = rules.iter().position(|rule| rule == "GEOSITE,cn,DIRECT").expect("geosite");
+        let geoip =
+            rules.iter().position(|rule| rule == "GEOIP,CN,DIRECT,no-resolve").expect("geoip");
+
+        assert!(quic < custom, "a custom rule must come after the QUIC reject: {rules:?}");
+        assert!(custom < geosite, "a custom PROXY must precede GEOSITE,cn: {rules:?}");
+        assert!(custom < geoip, "a custom PROXY must precede GEOIP,CN: {rules:?}");
+        assert_eq!(rules.last().map(String::as_str), Some("MATCH,PROXY"));
+        assert!(check(&rendered.yaml).is_empty(), "{:?}", check(&rendered.yaml));
+    }
+
     #[test]
     fn the_three_rule_layers_keep_their_order_and_match_is_last() {
         let cfg = sample_cfg();
@@ -1413,15 +1449,18 @@ mod tests {
     fn a_custom_rule_never_runs_into_the_next_line() {
         // `CustomRule::yaml_line` carries no newline. Appending it verbatim produced
         // `...PROXY  - MATCH,PROXY` — one rule, silently swallowed, and `mihomo -t` would not notice.
+        // 2.1.0 moved custom rules above L3, so the neighbour is the pinned suffix, not `MATCH`.
         let mut cfg = sample_cfg();
         cfg.rules.custom = vec![json!({"type": "domain-suffix", "value": "a.example.com", "action": "PROXY"})];
         let yaml = render_with(&cfg, None).yaml;
-        assert!(yaml.contains("  - DOMAIN-SUFFIX,a.example.com,PROXY\n  - MATCH,PROXY\n"), "{yaml}");
+        assert!(yaml.contains("  - DOMAIN-SUFFIX,a.example.com,PROXY\n  - DOMAIN-SUFFIX,"), "{yaml}");
         assert!(!yaml.contains("PROXY  - "), "two rules on one line");
 
         cfg.rules.custom = vec![json!({"type": "ip-cidr", "value": "198.51.100.0/24", "action": "DIRECT"})];
         let yaml = render_with(&cfg, None).yaml;
-        assert!(yaml.contains("  - IP-CIDR,198.51.100.0/24,DIRECT,no-resolve\n  - MATCH,PROXY\n"), "{yaml}");
+        assert!(yaml.contains("  - IP-CIDR,198.51.100.0/24,DIRECT,no-resolve\n"), "{yaml}");
+        assert!(yaml.ends_with("  - MATCH,PROXY\n"), "{yaml}");
+        assert!(!yaml.contains("no-resolve  - "), "two rules on one line");
     }
 
     #[test]

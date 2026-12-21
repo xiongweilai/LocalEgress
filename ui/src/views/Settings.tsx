@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { ConfigDto } from "../lib/ipc";
+import * as ipc from "../lib/ipc";
 import { presetLabel, presets } from "../lib/derive";
 import {
   Field,
@@ -62,6 +63,48 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
 
   const touch = () => setDirty(true);
 
+  // The admin logon switch, whose state lives in Task Scheduler and never in the config file: opening this
+  // view is the one moment `schtasks.exe` is asked, and a change is re-read before it is shown.
+  const [autostart, setAutostart] = useState<boolean | null>(null);
+  const [autostartBusy, setAutostartBusy] = useState(false);
+  const [autostartNote, setAutostartNote] = useState("");
+
+  useEffect(() => {
+    let alive = true;
+    void ipc
+      .getAdminAutostart()
+      .then((enabled) => {
+        if (alive) setAutostart(enabled);
+      })
+      .catch((err) => {
+        if (alive) {
+          setAutostart(false);
+          setAutostartNote(ipc.errorText(err));
+        }
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const onToggleAutostart = async (next: boolean) => {
+    setAutostartBusy(true);
+    setAutostartNote("");
+    try {
+      const actual = await ipc.setAdminAutostart(next);
+      setAutostart(actual);
+      setAutostartNote(
+        actual
+          ? "Task “LocalEgress-Gui-Autostart” is registered (ONLOGON, HIGHEST) and was read back"
+          : "Task “LocalEgress-Gui-Autostart” is gone: the window will not start at logon",
+      );
+    } catch (err) {
+      setAutostartNote(ipc.errorText(err));
+    } finally {
+      setAutostartBusy(false);
+    }
+  };
+
   return (
     <div className="max-w-[600px]">
       <div className="mb-2 text-[11px] leading-5 text-faint">
@@ -95,6 +138,30 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
           />
           <span className="text-[11.5px] text-faint">Written to the config; the service applies WinINET, the window does not</span>
         </div>
+      </div>
+
+      <div className="mt-3">
+        <SectionLabel>Startup</SectionLabel>
+        <div className="flex items-start justify-between gap-6 py-[3px]">
+          <div className="min-w-0">
+            <div className="text-[12.5px] text-ink">下次登录时以管理员身份自动运行</div>
+            <div className="text-[11px] text-faint">
+              a Task Scheduler task (ONLOGON, run level HIGHEST) whose action is this LocalEgress.Gui.exe
+            </div>
+          </div>
+          <div className="flex shrink-0 items-center gap-2 pt-1">
+            {autostart === null ? <span className="text-[11px] text-faint">reading…</span> : null}
+            <Toggle
+              checked={autostart ?? false}
+              onChange={(next) => void onToggleAutostart(next)}
+              disabled={autostart === null || autostartBusy}
+              label="下次登录时以管理员身份自动运行"
+            />
+          </div>
+        </div>
+        {autostartNote ? (
+          <div className="mt-1 text-[11px] leading-5 text-faint">{autostartNote}</div>
+        ) : null}
       </div>
 
       <div className="mt-3">
