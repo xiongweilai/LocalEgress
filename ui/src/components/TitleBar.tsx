@@ -1,6 +1,7 @@
 import type { MouseEvent } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { hideWindow } from "../lib/ipc";
+import { useI18n } from "../lib/i18n";
 import { IconButton } from "./Primitives";
 
 /**
@@ -24,6 +25,7 @@ function dragWindow(event: MouseEvent<HTMLElement>) {
 }
 
 export function TitleBar({ subtitle }: { subtitle: string }) {
+  const { t } = useI18n();
   return (
     <header
       data-tauri-drag-region
@@ -35,12 +37,12 @@ export function TitleBar({ subtitle }: { subtitle: string }) {
         <span className="truncate text-[11.5px] tabular-nums text-faint">{subtitle}</span>
       </div>
       <div className="pointer-events-auto flex items-center gap-0.5">
-        <IconButton title="Minimize to tray" onClick={() => void hideWindow()}>
+        <IconButton title={t("titlebar.minimize")} onClick={() => void hideWindow()}>
           <svg width="13" height="13" viewBox="0 0 13 13" fill="none" aria-hidden>
             <path d="M2.5 6.5h8" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
           </svg>
         </IconButton>
-        <IconButton title="Close to tray (the service keeps running)" onClick={() => void hideWindow()}>
+        <IconButton title={t("titlebar.close")} onClick={() => void hideWindow()}>
           <svg width="13" height="13" viewBox="0 0 13 13" fill="none" aria-hidden>
             <path
               d="M3.4 3.4l6.2 6.2m0-6.2L3.4 9.6"

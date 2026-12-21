@@ -8,6 +8,8 @@ import type {
 } from "../lib/ipc";
 import { detectLocalProxies, errorText, testUpstream } from "../lib/ipc";
 import { formatMillis } from "../lib/derive";
+import { useI18n } from "../lib/i18n";
+import type { Translate } from "../lib/i18n";
 import {
   Field,
   GhostButton,
@@ -32,11 +34,13 @@ interface Actions {
   }) => void;
 }
 
-const pinLabels: Record<number, string> = {
-  11808: "upstream entry",
-  9090: "controller",
-  8899: "hotspot proxy",
-};
+/** The three ports the contract pins, labelled in the current language. */
+function pinLabel(port: number, t: Translate): string {
+  if (port === 11808) return t("up.pinUpstream");
+  if (port === 9090) return t("up.pinController");
+  if (port === 8899) return t("up.pinHotspot");
+  return "";
+}
 
 export function Upstream({
   config,
@@ -51,6 +55,7 @@ export function Upstream({
   listenerError: string;
   actions: Actions;
 }) {
+  const { t } = useI18n();
   const status = snapshot?.status;
   const [kind, setKind] = useState("socks5");
   const [host, setHost] = useState("127.0.0.1");
@@ -120,14 +125,18 @@ export function Upstream({
   return (
     <div className="max-w-[760px]">
       <div className="flex items-baseline justify-between">
-        <SectionLabel>Upstream</SectionLabel>
+        <SectionLabel>{t("up.section")}</SectionLabel>
         <span className="text-[11px] tabular-nums text-faint">
-          {status?.activeUpstream ? `active ${status.activeUpstream}` : status?.upstream ? "upstream online" : "not carrying traffic"}
+          {status?.activeUpstream
+            ? t("up.active", { name: status.activeUpstream })
+            : status?.upstream
+              ? t("up.online")
+              : t("up.notCarrying")}
         </span>
       </div>
 
       <div className="mt-1 grid grid-cols-[132px_1fr_96px] gap-5">
-        <Field label="Protocol">
+        <Field label={t("up.protocol")}>
           <Segmented
             value={kind === "http" ? "http" : "socks5"}
             options={[
@@ -140,7 +149,7 @@ export function Upstream({
             }}
           />
         </Field>
-        <Field label="Address">
+        <Field label={t("up.address")}>
           <input
             value={host}
             onChange={(event) => {
@@ -152,7 +161,7 @@ export function Upstream({
             placeholder="127.0.0.1"
           />
         </Field>
-        <Field label="Port">
+        <Field label={t("up.port")}>
           <input
             value={port}
             onChange={(event) => {
@@ -167,7 +176,10 @@ export function Upstream({
       </div>
 
       <div className="mt-5 grid grid-cols-[1fr_180px] gap-5">
-        <Field label="Fallback upstreams" hint={`${fallbacks.length} entries`}>
+        <Field
+          label={t("up.fallbacks")}
+          hint={t("common.entries", { n: fallbacks.length })}
+        >
           <textarea
             value={fallbackText}
             onChange={(event) => {
@@ -179,30 +191,32 @@ export function Upstream({
             placeholder={"socks5 1.2.3.4:1080"}
             className="w-full resize-none border-0 border-b border-[#E5E7EB] bg-transparent px-0 py-1.5 font-mono text-[12.5px] leading-5 text-ink outline-none transition-colors duration-150 ease-out placeholder:text-faint focus:border-ink"
           />
-          <div className="mt-1 text-[10.5px] text-faint">One per line: socks5 1.2.3.4:1080 or 1.2.3.4:1080</div>
+          <div className="mt-1 text-[10.5px] text-faint">{t("up.fallbackHint")}</div>
         </Field>
         <div>
-          <div className="mb-1 text-[11px] tracking-[0.04em] text-faint">Automatic switch</div>
+          <div className="mb-1 text-[11px] tracking-[0.04em] text-faint">{t("up.autoSwitch")}</div>
           <div className="flex h-8 items-center gap-2.5">
             <Toggle
               checked={autoDetect}
-              label="Switch upstream automatically"
+              label={t("up.autoSwitchLabel")}
               onChange={(next) => {
                 setAutoDetect(next);
                 touch();
               }}
             />
-            <span className="text-[12px] text-muted">{autoDetect ? "fail over to a fallback" : "off"}</span>
+            <span className="text-[12px] text-muted">
+              {autoDetect ? t("up.failover") : t("up.off")}
+            </span>
           </div>
         </div>
       </div>
 
       <div className="mt-5 flex flex-wrap items-center gap-1">
-        <GhostButton onClick={() => void detect()} title="Scan this machine for common HTTP / SOCKS5 proxy ports">
-          Detect local proxy
+        <GhostButton onClick={() => void detect()} title={t("up.detectTitle")}>
+          {t("up.detect")}
         </GhostButton>
-        <GhostButton onClick={() => void runTest()} disabled={testing} title="Real TCP / protocol handshake latency">
-          {testing ? "testing…" : "Test upstream"}
+        <GhostButton onClick={() => void runTest()} disabled={testing} title={t("up.testTitle")}>
+          {testing ? t("up.testing") : t("up.test")}
         </GhostButton>
         <span className="mx-1 text-[11px] text-faint">|</span>
         <PrimaryButton
@@ -216,11 +230,11 @@ export function Upstream({
             })
           }
           disabled={actions.busy !== ""}
-          title="Validate → atomic write → controller verification"
+          title={t("up.saveTitle")}
         >
-          {actions.busy === "upstream" ? "saving…" : "Save and apply"}
+          {actions.busy === "upstream" ? t("common.saving") : t("common.save")}
         </PrimaryButton>
-        {dirty ? <span className="ml-1 text-[11px] text-warn">unsaved</span> : null}
+        {dirty ? <span className="ml-1 text-[11px] text-warn">{t("common.unsaved")}</span> : null}
       </div>
 
       {test || testError ? (
@@ -228,7 +242,7 @@ export function Upstream({
           {testError
             ? testError
             : test
-              ? `${test.ok ? "answered" : "no reply"} · ${formatMillis(test.millis)} · ${test.detail}`
+              ? `${test.ok ? t("up.answered") : t("up.noReply")} · ${formatMillis(test.millis)} · ${test.detail}`
               : ""}
         </div>
       ) : null}
@@ -237,7 +251,11 @@ export function Upstream({
         <div className="mt-3 flex items-start gap-2">
           <span className="mt-[5px]">
             <Tag tone={actions.feedback.tone === "ok" ? "ok" : actions.feedback.tone}>
-              {actions.feedback.tone === "ok" ? "written" : actions.feedback.tone === "bad" ? "failed" : "pending"}
+              {actions.feedback.tone === "ok"
+                ? t("up.tagWritten")
+                : actions.feedback.tone === "bad"
+                  ? t("up.tagFailed")
+                  : t("up.tagPending")}
             </Tag>
           </span>
           <span className="text-[11.5px] leading-5 text-muted" title={actions.feedback.detail ?? actions.feedback.text}>
@@ -251,16 +269,18 @@ export function Upstream({
           <div className="text-[11.5px] text-bad">{proxyError}</div>
         ) : proxies ? (
           proxies.length === 0 ? (
-            <div className="text-[11.5px] text-faint">no local-proxy-looking port in the listener table</div>
+            <div className="text-[11.5px] text-faint">{t("up.noLocalProxy")}</div>
           ) : (
             <div className="flex flex-wrap items-center gap-x-1 gap-y-1">
-              <span className="mr-1 text-[11px] text-faint">Local proxy</span>
+              <span className="mr-1 text-[11px] text-faint">{t("up.localProxy")}</span>
               {proxies.map((item) => (
                 <button
                   key={`${item.address}:${item.port}`}
                   type="button"
                   onClick={() => apply(item)}
-                  title={`${item.process || "unknown process"} · pid ${item.pid} · ${item.kind === "proxy" ? "process looks like a proxy" : "port matches a common proxy port"}`}
+                  title={`${item.process || t("up.unknownProcess")} · pid ${item.pid} · ${
+                    item.kind === "proxy" ? t("up.proxyHint") : t("up.portHint")
+                  }`}
                   className="reveal inline-flex h-7 items-center gap-1.5 px-2 text-[11.5px] tabular-nums text-muted hover:text-ink"
                 >
                   <span>{item.port}</span>
@@ -273,17 +293,19 @@ export function Upstream({
       </div>
 
       <div className="mt-9 flex items-baseline justify-between">
-        <SectionLabel>Listeners (native enumeration · 11808 / 9090 / 8899 pinned)</SectionLabel>
-        <span className="text-[11px] tabular-nums text-faint">{listeners.length} entries</span>
+        <SectionLabel>{t("up.listeners")}</SectionLabel>
+        <span className="text-[11px] tabular-nums text-faint">
+          {t("common.entries", { n: listeners.length })}
+        </span>
       </div>
 
       <div className="mt-2">
         <div className="grid grid-cols-[64px_1fr_64px_170px_84px] gap-3 px-2 pb-1.5 text-[11px] tracking-[0.04em] text-faint">
-          <span>Port</span>
-          <span>Address</span>
+          <span>{t("up.colPort")}</span>
+          <span>{t("up.colAddress")}</span>
           <span className="text-right">PID</span>
-          <span>Process</span>
-          <span>Tag</span>
+          <span>{t("up.colProcess")}</span>
+          <span>{t("up.colTag")}</span>
         </div>
         {listeners.map((item, index) => (
           <div
@@ -302,18 +324,18 @@ export function Upstream({
             </span>
             <span className="flex items-center gap-1.5">
               {item.wildcard ? (
-                <Tag tone="bad" title="Bound to 0.0.0.0: the contract requires the hotspot proxy to bind one adapter">
+                <Tag tone="bad" title={t("up.wildcardTitle")}>
                   0.0.0.0
                 </Tag>
               ) : item.pinned ? (
-                <Tag tone="neutral">{pinLabels[item.port]}</Tag>
+                <Tag tone="neutral">{pinLabel(item.port, t)}</Tag>
               ) : null}
             </span>
           </div>
         ))}
         {listeners.length === 0 ? (
           <div className="px-2 py-3 text-[12px] text-faint">
-            {listenerError || "no listeners read (native enumeration returned nothing)"}
+            {listenerError || t("up.noListeners")}
           </div>
         ) : null}
       </div>

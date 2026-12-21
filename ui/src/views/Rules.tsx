@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import * as ipc from "../lib/ipc";
 import type { RuleDto, RulesDto } from "../lib/ipc";
+import { useI18n } from "../lib/i18n";
+import type { MessageKey, Translate } from "../lib/i18n";
 import { GhostButton, PrimaryButton, SectionLabel, Tag, inputClass, monoInputClass } from "../components/Primitives";
 import type { Feedback } from "../App";
 
@@ -12,17 +14,17 @@ import type { Feedback } from "../App";
  * the same function the save path uses, which is why what the user reads is what will be written.
  */
 
-const TYPES: { id: string; label: string }[] = [
-  { id: "domain-suffix", label: "Domain suffix" },
-  { id: "domain", label: "Domain" },
-  { id: "process", label: "Process name" },
-  { id: "ip-cidr", label: "IP range" },
+const TYPES: { id: string; key: MessageKey }[] = [
+  { id: "domain-suffix", key: "rules.type.domainSuffix" },
+  { id: "domain", key: "rules.type.domain" },
+  { id: "process", key: "rules.type.process" },
+  { id: "ip-cidr", key: "rules.type.ip" },
 ];
 
-const ACTIONS: { id: string; label: string }[] = [
-  { id: "PROXY", label: "Proxy" },
-  { id: "DIRECT", label: "Direct" },
-  { id: "REJECT", label: "Reject" },
+const ACTIONS: { id: string; key: MessageKey }[] = [
+  { id: "PROXY", key: "rules.action.proxy" },
+  { id: "DIRECT", key: "rules.action.direct" },
+  { id: "REJECT", key: "rules.action.reject" },
 ];
 
 const blank = (): RuleDto => ({
@@ -43,6 +45,7 @@ export function Rules({
   onSave: (rules: RuleDto[]) => Promise<boolean>;
   busy: boolean;
 }) {
+  const { t } = useI18n();
   const [data, setData] = useState<RulesDto | null>(null);
   const [rules, setRules] = useState<RuleDto[]>([]);
   const [preview, setPreview] = useState("");
@@ -125,21 +128,21 @@ export function Rules({
       <div className="flex items-baseline justify-between gap-6">
         <div className="min-w-0">
           <div className="text-[15px] font-medium text-ink">
-            Custom rules
+            {t("rules.title")}
             <span className="ml-2 text-[11.5px] tabular-nums text-faint">
-              {rules.length} / {data?.maxRules ?? 200} rules
+              {t("rules.count", { n: rules.length, max: data?.maxRules ?? 200 })}
             </span>
           </div>
           <div className="mt-1 truncate text-[11.5px] text-faint" title={data?.configPath}>
-            Evaluated top to bottom, first match wins · {data?.configPath || "config not read"}
+            {t("rules.order", { path: data?.configPath || t("rules.configNotRead") })}
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-2">
           <GhostButton onClick={add} disabled={busy || rules.length >= (data?.maxRules ?? 200)}>
-            + New rule
+            {t("rules.new")}
           </GhostButton>
           <PrimaryButton onClick={() => void save()} disabled={busy || !dirty}>
-            {busy ? "saving…" : dirty ? "Save rules" : "Saved"}
+            {busy ? t("common.saving") : dirty ? t("rules.save") : t("rules.saved")}
           </PrimaryButton>
         </div>
       </div>
@@ -155,13 +158,13 @@ export function Rules({
       ) : null}
 
       <div className="mt-8">
-        <SectionLabel>Rule list</SectionLabel>
+        <SectionLabel>{t("rules.list")}</SectionLabel>
         <div className="mt-1 grid grid-cols-[104px_1fr_84px_1fr_56px] gap-3 border-b border-line px-1 pb-2 text-[11px] tracking-[0.04em] text-faint">
-          <span>Type</span>
-          <span>Value</span>
-          <span>Policy</span>
-          <span>Note</span>
-          <span className="text-right">Order</span>
+          <span>{t("rules.colType")}</span>
+          <span>{t("rules.colValue")}</span>
+          <span>{t("rules.colPolicy")}</span>
+          <span>{t("rules.colNote")}</span>
+          <span className="text-right">{t("rules.colOrder")}</span>
         </div>
 
         {rules.map((rule, index) => (
@@ -177,20 +180,20 @@ export function Rules({
               >
                 {TYPES.map((type) => (
                   <option key={type.id} value={type.id}>
-                    {type.label}
+                    {t(type.key)}
                   </option>
                 ))}
               </select>
             ) : (
-              <span className="truncate text-[11.5px] text-faint" title="The 1.1.7 renderer does not support this type; it is kept as-is on save">
-                {rule.kind} · unsupported
+              <span className="truncate text-[11.5px] text-faint" title={t("rules.unsupportedTitle")}>
+                {rule.kind} · {t("rules.unsupported")}
               </span>
             )}
 
             <input
               value={rule.value}
               onChange={(event) => edit(index, { value: event.target.value })}
-              placeholder={placeholderFor(rule.kind)}
+              placeholder={placeholderFor(rule.kind, t)}
               className={monoInputClass}
             />
 
@@ -201,7 +204,7 @@ export function Rules({
             >
               {ACTIONS.map((action) => (
                 <option key={action.id} value={action.id}>
-                  {action.label}
+                  {t(action.key)}
                 </option>
               ))}
             </select>
@@ -209,15 +212,15 @@ export function Rules({
             <input
               value={rule.note}
               onChange={(event) => edit(index, { note: event.target.value })}
-              placeholder="optional"
+              placeholder={t("rules.notePlaceholder")}
               className={inputClass}
             />
 
             <span className="flex items-center justify-end gap-0.5">
               <button
                 type="button"
-                title="Move up"
-                aria-label="Move up"
+                title={t("rules.moveUp")}
+                aria-label={t("rules.moveUp")}
                 onClick={() => move(index, -1)}
                 disabled={index === 0}
                 className="reveal flex h-6 w-6 items-center justify-center text-[11px] text-muted disabled:opacity-30"
@@ -226,8 +229,8 @@ export function Rules({
               </button>
               <button
                 type="button"
-                title="Move down"
-                aria-label="Move down"
+                title={t("rules.moveDown")}
+                aria-label={t("rules.moveDown")}
                 onClick={() => move(index, 1)}
                 disabled={index === rules.length - 1}
                 className="reveal flex h-6 w-6 items-center justify-center text-[11px] text-muted disabled:opacity-30"
@@ -236,8 +239,8 @@ export function Rules({
               </button>
               <button
                 type="button"
-                title="Delete"
-                aria-label="Delete"
+                title={t("rules.delete")}
+                aria-label={t("rules.delete")}
                 onClick={() => remove(index)}
                 className="reveal flex h-6 w-6 items-center justify-center text-[11px] text-faint hover:text-bad"
               >
@@ -248,24 +251,24 @@ export function Rules({
         ))}
 
         {rules.length === 0 ? (
-          <div className="px-1 py-3 text-[12px] text-faint">No custom rules yet; the built-in rules still apply.</div>
+          <div className="px-1 py-3 text-[12px] text-faint">{t("rules.empty")}</div>
         ) : null}
       </div>
 
       <div className="mt-8">
         <div className="flex items-baseline justify-between">
-          <SectionLabel>Rendered preview (read-only)</SectionLabel>
-          <span className="text-[11px] text-faint">Generated server-side; it applies on save</span>
+          <SectionLabel>{t("rules.preview")}</SectionLabel>
+          <span className="text-[11px] text-faint">{t("rules.previewHint")}</span>
         </div>
         <pre className="mt-2 max-h-[220px] overflow-auto whitespace-pre rounded-xl bg-panel px-4 py-3 font-mono text-[11.5px] leading-5 text-body">
           {preview}
         </pre>
         <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-faint">
-          <Tag tone="neutral">MATCH tail follows the preset</Tag>
+          <Tag tone="neutral">{t("rules.matchTail")}</Tag>
           <span>
             {data?.preset === "direct" || data?.preset === "browser-only"
-              ? "this preset ends with MATCH,DIRECT"
-              : "this preset ends with MATCH,PROXY"}
+              ? t("rules.tailDirect")
+              : t("rules.tailProxy")}
           </span>
         </div>
       </div>
@@ -273,15 +276,15 @@ export function Rules({
   );
 }
 
-function placeholderFor(kind: string): string {
+function placeholderFor(kind: string, t: Translate): string {
   switch (kind) {
     case "process":
-      return "chrome.exe (image name only)";
+      return t("rules.ph.process");
     case "ip-cidr":
-      return "10.20.30.0/24";
+      return t("rules.ph.ip");
     case "domain":
-      return "api.example.com";
+      return t("rules.ph.domain");
     default:
-      return "example.com";
+      return t("rules.ph.suffix");
   }
 }

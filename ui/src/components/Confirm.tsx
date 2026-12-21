@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { useI18n } from "../lib/i18n";
 import { GhostButton, PrimaryButton } from "./Primitives";
 
 /**
@@ -23,6 +24,7 @@ export function ConfirmDialog({
   request: ConfirmRequest;
   onCancel: () => void;
 }) {
+  const { t } = useI18n();
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") onCancel();
@@ -48,7 +50,7 @@ export function ConfirmDialog({
         <div className="text-[14px] font-medium leading-5 text-ink">{request.title}</div>
         <p className="mt-2 text-[11.5px] leading-5 text-muted">{request.detail}</p>
         <div className="mt-5 flex items-center justify-end gap-2">
-          <GhostButton onClick={onCancel}>Cancel</GhostButton>
+          <GhostButton onClick={onCancel}>{t("common.cancel")}</GhostButton>
           <PrimaryButton
             onClick={() => {
               onCancel();

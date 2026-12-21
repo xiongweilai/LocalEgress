@@ -5,6 +5,8 @@ import { Sidebar } from "./components/Sidebar";
 import type { ViewId } from "./components/Sidebar";
 import { TitleBar } from "./components/TitleBar";
 import { formatStamp, presetLabel } from "./lib/derive";
+import { useI18n } from "./lib/i18n";
+import type { Translate } from "./lib/i18n";
 import { usePolled } from "./lib/usePolled";
 import * as ipc from "./lib/ipc";
 import type {
@@ -31,12 +33,13 @@ export interface Feedback {
 }
 
 /** How a write report is announced: the honest state decides the dot, never the mere absence of a throw. */
-export function feedbackOf(report: WriteReportDto): Feedback {
+export function feedbackOf(report: WriteReportDto, t: Translate): Feedback {
   const shown = report.pending.slice(0, 3).join("、");
-  const more = report.pending.length > 3 ? ` and ${report.pending.length} more` : "";
-  const pending = report.pending.length > 0 ? ` · pending service apply: ${shown}${more}` : "";
+  const more = report.pending.length > 3 ? t("common.andMore", { n: report.pending.length }) : "";
+  const pending = report.pending.length > 0 ? t("common.pendingApply", { list: `${shown}${more}` }) : "";
   const detail = report.pending.length > 3 ? report.pending.join("、") : undefined;
-  const verified = report.verified.length > 0 ? ` · verified ${report.verified.join(" ")}` : "";
+  const verified =
+    report.verified.length > 0 ? t("common.verified", { list: report.verified.join(" ") }) : "";
   if (report.liveState === "verified") {
     return { tone: "ok", text: `${report.liveDetail}${verified}${pending}`, detail };
   }
@@ -47,6 +50,7 @@ export function feedbackOf(report: WriteReportDto): Feedback {
 }
 
 export default function App() {
+  const { t } = useI18n();
   const [view, setView] = useState<ViewId>("overview");
   const [diag, setDiag] = useState<DiagDto | null>(null);
   const [diagError, setDiagError] = useState("");
@@ -130,7 +134,7 @@ export default function App() {
     setBusyAction(tag);
     try {
       const report = await action();
-      setFeedback(feedbackOf(report));
+      setFeedback(feedbackOf(report, t));
       setEpoch((value) => value + 1);
       after?.();
     } catch (err) {
@@ -156,11 +160,9 @@ export default function App() {
   // global is the "empty button" illusion the user reported: the number was real, it just belonged to the old mode.
   const onSetPreset = (preset: string) =>
     setConfirm({
-      title: `Switch to "${presetLabel(preset)}"?`,
-      detail:
-        "The new preset re-renders config.generated.yaml and hot-reloads the controller (PUT /configs?force=true), then drops the old connections." +
-        "Live connections drop briefly; downloads and uploads have to reconnect.",
-      confirmLabel: "Switch",
+      title: t("app.switchTitle", { preset: presetLabel(preset, t) }),
+      detail: t("app.switchDetail"),
+      confirmLabel: t("app.switch"),
       run: () => {
         setProbe(null);
         setProbeError("");
@@ -183,7 +185,7 @@ export default function App() {
     setBusyAction("rules");
     try {
       const report = await ipc.saveRules(rules);
-      setFeedback(feedbackOf(report));
+      setFeedback(feedbackOf(report, t));
       setEpoch((value) => value + 1);
       return true;
     } catch (err) {
@@ -197,11 +199,9 @@ export default function App() {
   // Pausing closes the TUN, which is where every proxied connection lives: announced, then applied.
   const onTogglePause = (paused: boolean) =>
     setConfirm({
-      title: paused ? "Pause takeover?" : "Resume takeover?",
-      detail: paused
-        ? "TUN is turned off and the controller hot-reloaded (tun.enable=false): this machine goes direct over the physical adapter, and every proxied connection drops."
-        : "TUN is turned back on and the controller hot-reloaded (tun.enable=true): traffic returns to the tunnel and existing direct connections drop.",
-      confirmLabel: paused ? "Pause" : "Resume",
+      title: paused ? t("app.pauseTitle") : t("app.resumeTitle"),
+      detail: paused ? t("app.pauseDetail") : t("app.resumeDetail"),
+      confirmLabel: paused ? t("app.pause") : t("app.resume"),
       run: () => void runWrite("pause", () => ipc.setPaused(paused)),
     });
 
@@ -211,7 +211,7 @@ export default function App() {
       const report = await ipc.reloadConfigs();
       setFeedback({
         tone: "ok",
-        text: `${report.summary} · verified ${report.verified.join(" ")}`,
+        text: `${report.summary}${t("common.verified", { list: report.verified.join(" ") })}`,
       });
       setEpoch((value) => value + 1);
     } catch (err) {
@@ -237,7 +237,7 @@ export default function App() {
   const onRecovery = async () => {
     try {
       const request = await ipc.requestRecovery();
-      setRecoveryNote(`${formatStamp(request.requestedAt)} - submitted`);
+      setRecoveryNote(t("app.submitted", { at: formatStamp(request.requestedAt) }));
     } catch (err) {
       setRecoveryNote(ipc.errorText(err));
     }
@@ -251,7 +251,7 @@ export default function App() {
   const subtitle = snapshot?.status.time
     ? formatStamp(snapshot.status.time)
     : snapshotError
-      ? "IPC unavailable"
+      ? t("app.ipcUnavailable")
       : "";
 
   const actions = {

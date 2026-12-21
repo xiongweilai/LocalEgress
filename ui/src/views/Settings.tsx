@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import type { ConfigDto } from "../lib/ipc";
 import * as ipc from "../lib/ipc";
-import { presetLabel, presets } from "../lib/derive";
+import { presetLabel, presetOptions } from "../lib/derive";
+import { useI18n } from "../lib/i18n";
 import {
   Field,
   GhostButton,
@@ -29,12 +30,8 @@ interface Actions {
   onReload: () => void;
 }
 
-const proxyPolicies: { id: string; label: string }[] = [
-  { id: "managed", label: "Managed by this app" },
-  { id: "respect-user", label: "Respect user settings" },
-];
-
 export function Settings({ config, actions }: { config: ConfigDto | null; actions: Actions }) {
+  const { t, lang, setLang } = useI18n();
   const [preset, setPreset] = useState("cn-direct");
   const [proxyMode, setProxyMode] = useState("managed");
   const [ipv6, setIpv6] = useState(false);
@@ -44,6 +41,11 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
   const [rotateMb, setRotateMb] = useState("10");
   const [keep, setKeep] = useState("3");
   const [dirty, setDirty] = useState(false);
+
+  const proxyPolicies = [
+    { id: "managed", label: t("set.managed") },
+    { id: "respect-user", label: t("set.respectUser") },
+  ];
 
   useEffect(() => {
     if (!config || dirty) return;
@@ -93,11 +95,7 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
     try {
       const actual = await ipc.setAdminAutostart(next);
       setAutostart(actual);
-      setAutostartNote(
-        actual
-          ? "Task “LocalEgress-Gui-Autostart” is registered (ONLOGON, HIGHEST) and was read back"
-          : "Task “LocalEgress-Gui-Autostart” is gone: the window will not start at logon",
-      );
+      setAutostartNote(actual ? t("set.autostartOn") : t("set.autostartOff"));
     } catch (err) {
       setAutostartNote(ipc.errorText(err));
     } finally {
@@ -108,25 +106,49 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
   return (
     <div className="max-w-[600px]">
       <div className="mb-2 text-[11px] leading-5 text-faint">
-        Config file {config?.present ? "loaded" : "missing"} · controller port {config?.controllerPort ?? "—"} ·
-        TUN {config?.tunAdapter ?? "—"} ({config?.tunStack ?? "—"})
+        {t("set.summary", {
+          state: config?.present ? t("set.configLoaded") : t("set.configMissing"),
+          port: config?.controllerPort ?? "—",
+          adapter: config?.tunAdapter ?? "—",
+          stack: config?.tunStack ?? "—",
+        })}
       </div>
 
-      <SectionLabel>Preset</SectionLabel>
+      {/*
+        The language switch comes first: it is the only control on this page that changes what every other
+        control is called, and it applies the moment it is clicked — no save, no reload.
+      */}
+      <SectionLabel>{t("set.language")}</SectionLabel>
       <div className="mt-1 flex items-center gap-3">
         <Segmented
-          value={preset}
-          options={presets}
-          onChange={(next) => {
-            setPreset(next);
-            touch();
-          }}
+          value={lang}
+          options={[
+            { id: "zh-CN", label: t("set.langZh") },
+            { id: "en", label: t("set.langEn") },
+          ]}
+          onChange={(next) => setLang(next === "en" ? "en" : "zh-CN")}
         />
-        <span className="text-[11.5px] text-faint">current {presetLabel(config?.rulesPreset ?? "")}</span>
       </div>
 
       <div className="mt-3">
-        <SectionLabel>System proxy policy</SectionLabel>
+        <SectionLabel>{t("set.preset")}</SectionLabel>
+        <div className="mt-1 flex items-center gap-3">
+          <Segmented
+            value={preset}
+            options={presetOptions(t)}
+            onChange={(next) => {
+              setPreset(next);
+              touch();
+            }}
+          />
+          <span className="text-[11.5px] text-faint">
+            {t("set.current", { name: presetLabel(config?.rulesPreset ?? "", t) })}
+          </span>
+        </div>
+      </div>
+
+      <div className="mt-3">
+        <SectionLabel>{t("set.systemProxy")}</SectionLabel>
         <div className="mt-1 flex items-center gap-3">
           <Segmented
             value={proxyMode === "respect-user" ? "respect-user" : "managed"}
@@ -136,26 +158,26 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
               touch();
             }}
           />
-          <span className="text-[11.5px] text-faint">Written to the config; the service applies WinINET, the window does not</span>
+          <span className="text-[11.5px] text-faint">{t("set.systemProxyNote")}</span>
         </div>
       </div>
 
       <div className="mt-3">
-        <SectionLabel>Startup</SectionLabel>
+        <SectionLabel>{t("set.startup")}</SectionLabel>
         <div className="flex items-start justify-between gap-6 py-[3px]">
           <div className="min-w-0">
-            <div className="text-[12.5px] text-ink">下次登录时以管理员身份自动运行</div>
-            <div className="text-[11px] text-faint">
-              a Task Scheduler task (ONLOGON, run level HIGHEST) whose action is this LocalEgress.Gui.exe
-            </div>
+            <div className="text-[12.5px] text-ink">{t("set.autostart")}</div>
+            <div className="text-[11px] text-faint">{t("set.autostartNote")}</div>
           </div>
           <div className="flex shrink-0 items-center gap-2 pt-1">
-            {autostart === null ? <span className="text-[11px] text-faint">reading…</span> : null}
+            {autostart === null ? (
+              <span className="text-[11px] text-faint">{t("set.reading")}</span>
+            ) : null}
             <Toggle
               checked={autostart ?? false}
               onChange={(next) => void onToggleAutostart(next)}
               disabled={autostart === null || autostartBusy}
-              label="下次登录时以管理员身份自动运行"
+              label={t("set.autostart")}
             />
           </div>
         </div>
@@ -165,10 +187,10 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
       </div>
 
       <div className="mt-3">
-        <SectionLabel>IPv6</SectionLabel>
+        <SectionLabel>{t("set.ipv6")}</SectionLabel>
         <Row
-          title="Let mihomo handle IPv6"
-          note="when off, the rendered YAML sets ipv6=false"
+          title={t("set.ipv6Mihomo")}
+          note={t("set.ipv6MihomoNote")}
           checked={ipv6}
           onChange={(next) => {
             setIpv6(next);
@@ -176,8 +198,8 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
           }}
         />
         <Row
-          title="Disable IPv6 on the TUN adapter"
-          note="the TUN adapter loads no IPv6 address, so dual-stack cannot fall back to direct"
+          title={t("set.ipv6Tun")}
+          note={t("set.ipv6TunNote")}
           checked={disableIpv6OnTun}
           onChange={(next) => {
             setDisableIpv6OnTun(next);
@@ -187,10 +209,10 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
       </div>
 
       <div className="mt-3">
-        <SectionLabel>Hotspot compatibility</SectionLabel>
+        <SectionLabel>{t("set.hotspot")}</SectionLabel>
         <Row
-          title="Enable hotspot compatibility"
-          note="allow inbound to the hotspot proxy on 192.168.137.0/24"
+          title={t("set.hotspotEnable")}
+          note={t("set.hotspotNote")}
           checked={hotspotCompat}
           onChange={(next) => {
             setHotspotCompat(next);
@@ -198,7 +220,7 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
           }}
         />
         <div className="mt-1 flex items-center gap-3">
-          <span className="w-[168px] shrink-0 text-[12.5px] leading-5 text-ink">Hotspot proxy port</span>
+          <span className="w-[168px] shrink-0 text-[12.5px] leading-5 text-ink">{t("set.hotspotPort")}</span>
           <input
             value={hotspotPort}
             onChange={(event) => {
@@ -208,14 +230,14 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
             className={`${monoInputClass} max-w-[120px]`}
             inputMode="numeric"
           />
-          <span className="shrink-0 whitespace-nowrap text-[11px] text-faint">Bound to 192.168.137.1</span>
+          <span className="shrink-0 whitespace-nowrap text-[11px] text-faint">{t("set.hotspotBound")}</span>
         </div>
       </div>
 
       <div className="mt-3">
-        <SectionLabel>Logs</SectionLabel>
+        <SectionLabel>{t("set.logs")}</SectionLabel>
         <div className="mt-1 grid grid-cols-[160px_160px] gap-8">
-          <Field label="Max size per log" hint="MB · 0 falls back to 10">
+          <Field label={t("set.logSize")} hint={t("set.logSizeHint")}>
             <input
               value={rotateMb}
               onChange={(event) => {
@@ -226,7 +248,7 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
               inputMode="numeric"
             />
           </Field>
-          <Field label="Files kept" hint="1–20">
+          <Field label={t("set.logKeep")} hint={t("set.logKeepHint")}>
             <input
               value={keep}
               onChange={(event) => {
@@ -255,14 +277,18 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
             })
           }
           disabled={actions.busy !== ""}
-          title="Validate → atomic write → verify the fields the controller can verify"
+          title={t("set.saveTitle")}
         >
-          {actions.busy === "settings" ? "saving…" : "Save and apply"}
+          {actions.busy === "settings" ? t("common.saving") : t("common.save")}
         </PrimaryButton>
-        <GhostButton onClick={actions.onReload} disabled={actions.busy !== ""} title="Reload after the service re-renders the YAML, then verify interface-name">
-          {actions.busy === "reload" ? "reloading…" : "Reload rendered config"}
+        <GhostButton
+          onClick={actions.onReload}
+          disabled={actions.busy !== ""}
+          title={t("set.reloadTitle")}
+        >
+          {actions.busy === "reload" ? t("set.reloading") : t("set.reload")}
         </GhostButton>
-        {dirty ? <span className="ml-1 text-[11px] text-warn">unsaved</span> : null}
+        {dirty ? <span className="ml-1 text-[11px] text-warn">{t("common.unsaved")}</span> : null}
       </div>
 
       {actions.feedback ? (

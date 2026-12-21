@@ -1,5 +1,6 @@
 /** Display derivations. Pure functions only, so a wrong sentence is a visible bug, not a hidden state. */
 import type { AdapterDto, AdaptersDto, StatusSnapshot } from "./ipc";
+import type { Translate } from "./i18n";
 
 export type Tone = "ok" | "warn" | "bad" | "idle";
 
@@ -11,20 +12,23 @@ export const toneDot: Record<Tone, string> = {
 };
 
 /** The single headline sentence of the overview. */
-export function headline(input: {
-  present: boolean;
-  status: StatusSnapshot;
-}): { tone: Tone; text: string } {
+export function headline(
+  input: {
+    present: boolean;
+    status: StatusSnapshot;
+  },
+  t: Translate,
+): { tone: Tone; text: string } {
   const { present, status } = input;
-  if (!present) return { tone: "idle", text: "no snapshot yet" };
-  if (status.recoveryBlocked) return { tone: "warn", text: "recovery blocked" };
-  if (status.service === "recovery-required") return { tone: "warn", text: "waiting for recovery" };
-  if (status.service === "stopped") return { tone: "idle", text: "service stopped" };
-  const path = status.upstream ? "upstream relay" : "CN direct";
+  if (!present) return { tone: "idle", text: t("head.noSnapshot") };
+  if (status.recoveryBlocked) return { tone: "warn", text: t("head.recoveryBlocked") };
+  if (status.service === "recovery-required") return { tone: "warn", text: t("head.waitingRecovery") };
+  if (status.service === "stopped") return { tone: "idle", text: t("head.serviceStopped") };
+  const path = status.upstream ? t("head.upstreamRelay") : t("head.cnDirect");
   if (status.leasePhase.toUpperCase() === "ACTIVE") {
-    return { tone: "ok", text: `carrying traffic · ${path}` };
+    return { tone: "ok", text: t("head.carrying", { path }) };
   }
-  if (status.service === "starting") return { tone: "idle", text: `starting · ${path}` };
+  if (status.service === "starting") return { tone: "idle", text: t("head.starting", { path }) };
   return { tone: "idle", text: path };
 }
 
@@ -60,9 +64,9 @@ export function withPrefix(adapter: AdapterDto | null): string {
   return `${adapter.ipv4}/${adapter.prefixLen}`;
 }
 
-export function upstreamLabel(status: StatusSnapshot): string {
+export function upstreamLabel(status: StatusSnapshot, t: Translate): string {
   if (status.activeUpstream.length > 0) return status.activeUpstream;
-  return status.upstream ? "online" : "not recorded";
+  return status.upstream ? t("derive.online") : t("derive.notRecorded");
 }
 
 /** `192.168.137.1:8899` from the snapshot, or the configured port when the listener is closed. */
@@ -84,58 +88,72 @@ export function formatStamp(raw: string): string {
   );
 }
 
-export function relativeAge(stamp: string): string {
+export function relativeAge(stamp: string, t: Translate): string {
   if (!stamp) return "—";
   const parsed = Date.parse(stamp.replace(" ", "T"));
   if (Number.isNaN(parsed)) return stamp;
   const seconds = Math.max(0, Math.round((Date.now() - parsed) / 1000));
-  if (seconds < 5) return "just now";
-  if (seconds < 60) return `${seconds}s ago`;
-  if (seconds < 3600) return `${Math.round(seconds / 60)}m ago`;
-  return `${Math.round(seconds / 3600)}h ago`;
+  if (seconds < 5) return t("derive.justNow");
+  if (seconds < 60) return t("derive.secondsAgo", { n: seconds });
+  if (seconds < 3600) return t("derive.minutesAgo", { n: Math.round(seconds / 60) });
+  return t("derive.hoursAgo", { n: Math.round(seconds / 3600) });
 }
 
 /** `watcher.log` → service; the three names the contract defines. */
-export const logLabels: Record<string, string> = {
-  "watcher.log": "service",
-  "guard.log": "proxy guard",
-  "upstream-switch.log": "upstream switch",
-};
+export function logLabel(name: string, t: Translate): string {
+  switch (name) {
+    case "watcher.log":
+      return t("log.service");
+    case "guard.log":
+      return t("log.guard");
+    case "upstream-switch.log":
+      return t("log.upstream");
+    default:
+      return name;
+  }
+}
 
 /**
  * What an adapter *is*. The R3 build printed "wired" for everything that was up, which called the TUN
  * device and the loopback interface wired — both of them are virtual, so the label comes from the kind
  * the Rust side derived, never from `isUp` alone.
  */
-export function adapterKindLabel(kind: string, isUp: boolean, isWireless: boolean): string {
+export function adapterKindLabel(
+  kind: string,
+  isUp: boolean,
+  isWireless: boolean,
+  t: Translate,
+): string {
   switch (kind) {
     case "down":
-      return "down";
+      return t("derive.kind.down");
     case "tun":
-      return "TUN";
+      return t("derive.kind.tun");
     case "loopback":
-      return "loopback";
+      return t("derive.kind.loopback");
     case "hotspot":
-      return "hotspot";
+      return t("derive.kind.hotspot");
     case "wireless":
-      return "wireless";
+      return t("derive.kind.wireless");
     case "ethernet":
-      return "wired";
+      return t("derive.kind.ethernet");
     default:
-      if (!isUp) return "down";
-      return isWireless ? "wireless" : "wired";
+      if (!isUp) return t("derive.kind.down");
+      return isWireless ? t("derive.kind.wireless") : t("derive.kind.ethernet");
   }
 }
 
 /** The three presets the contract defines, in the order the segmented control shows them. */
-export const presets: { id: string; label: string }[] = [
-  { id: "global", label: "Global" },
-  { id: "cn-direct", label: "CN direct" },
-  { id: "direct", label: "Full direct" },
-];
+export function presetOptions(t: Translate): { id: string; label: string }[] {
+  return [
+    { id: "global", label: t("preset.global") },
+    { id: "cn-direct", label: t("preset.cnDirect") },
+    { id: "direct", label: t("preset.direct") },
+  ];
+}
 
-export function presetLabel(preset: string): string {
-  const found = presets.find((item) => item.id === preset);
+export function presetLabel(preset: string, t: Translate): string {
+  const found = presetOptions(t).find((item) => item.id === preset);
   return found ? found.label : preset || "—";
 }
 

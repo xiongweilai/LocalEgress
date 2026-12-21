@@ -4,12 +4,13 @@ Local egress governance layer for Windows. It turns any local SOCKS5/HTTP proxy 
 
 LocalEgress is **not** a proxy client: it does not provide nodes, subscriptions, or protocols. It sits between your existing local proxy app and Windows.
 
-Version **2.1.0** — Rust + Tauri v2 rewrite of the legacy C# 1.1.7 client (archived on the `legacy-csharp` branch).
+Version **2.1.1** — Rust + Tauri v2 rewrite of the legacy C# 1.1.7 client (archived on the `legacy-csharp` branch).
 
 ## Highlights
 
 - **Native Rust core & Windows service**: takes over, splits, and recovers machine traffic according to the selected preset.
 - **Frameless desktop app (Tauri v2 + TypeScript)**: pure-white minimal UI that keeps its chrome out of sight until hovered, with tray integration.
+- **Simplified Chinese / English UI**: the whole window ships in both languages through a built-in dictionary (`ui/src/lib/i18n.tsx`, no extra dependency). The switch lives in Settings and applies instantly; the choice is stored under `localegress.lang` and defaults to `zh-CN`. Machine data (adapter names, process images, log lines) is never translated.
 - **Per-process rule switching**: right-click a process in Connections to force it through the proxy, keep it direct, reject it, or drop back to the preset. The rule is written in place, rendered between the protection layers and the geo rules, hot-reloaded, read back, and that process's stale connections are closed.
 - **Safety-first governance**: per-session proxy lease journal, recovery-required state instead of silent cleanup, 30-second safe rollback for config changes, and redacted diagnostic bundles.
 - **Observability & control**: live speed meter, exit/direct IP cards, upstream listener inventory, rule conflict detection, and optional loopback REST controller.
@@ -34,7 +35,7 @@ powershell -ExecutionPolicy Bypass -File scripts\package.ps1
 
 `npm run build` runs `tsc --noEmit` and then `vite build`. The GUI embeds `ui\dist` at compile time, so changing the front end means rebuilding the GUI crate as well.
 
-`scripts\package.ps1` takes `-Version` (default `2.1.0`, the workspace version), renames the three binaries to `LocalEgress.exe`, `LocalEgress.Service.exe` and `LocalEgress.Gui.exe` — Cargo does not allow dots in binary names — and writes them, together with `VERSION` and `SHA256SUMS.txt`, into `dist\release-<version>`.
+`scripts\package.ps1` takes `-Version` (default `2.1.1`, the workspace version), renames the three binaries to `LocalEgress.exe`, `LocalEgress.Service.exe` and `LocalEgress.Gui.exe` — Cargo does not allow dots in binary names — and writes them, together with `VERSION` and `SHA256SUMS.txt`, into `dist\release-<version>`.
 
 ### Switch to the New Build
 

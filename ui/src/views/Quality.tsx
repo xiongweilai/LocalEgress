@@ -1,5 +1,7 @@
 import type { QualityDto } from "../lib/ipc";
 import { SeriesChart } from "../components/Primitives";
+import { useI18n } from "../lib/i18n";
+import type { Translate } from "../lib/i18n";
 
 /**
  * The 24 h quality page. Every number here comes from the window's own sampler, so the honest edges
@@ -7,6 +9,7 @@ import { SeriesChart } from "../components/Primitives";
  * "no data", never "healthy".
  */
 export function Quality({ data, error }: { data: QualityDto | null; error: string }) {
+  const { t } = useI18n();
   const points = data?.points ?? [];
   const series = points.map((point) => ({
     value: point.latencyMs,
@@ -16,56 +19,56 @@ export function Quality({ data, error }: { data: QualityDto | null; error: strin
   return (
     <div className="max-w-[860px]">
       <div className="grid grid-cols-4 gap-6">
-        <Key label="Uptime" value={data ? `${data.onlinePct.toFixed(1)}%` : "—"} note="controller reachable and the lease is ACTIVE" />
+        <Key label={t("q.uptime")} value={data ? `${data.onlinePct.toFixed(1)}%` : "—"} note={t("q.uptimeNote")} />
         <Key
-          label="Average latency"
+          label={t("q.avgLatency")}
           value={data && data.samples > 0 ? `${data.avgLatencyMs} ms` : "—"}
-          note={`round-trip time · over ${data?.degradedMs ?? 300}ms counts as degraded`}
+          note={t("q.avgLatencyNote", { n: data?.degradedMs ?? 300 })}
         />
         <Key
-          label="Outages"
+          label={t("q.outages")}
           value={data ? String(data.interruptions) : "—"}
-          note="consecutive failures count once"
+          note={t("q.outagesNote")}
           tone={data && data.interruptions > 0 ? "warn" : "plain"}
         />
         <Key
-          label="Proxy share"
+          label={t("q.proxyShare")}
           value={data ? `${data.proxyPct}%` : "—"}
-          note="share of active connections going through the proxy"
+          note={t("q.proxyShareNote")}
         />
       </div>
 
       <div className="mt-8">
         <div className="flex items-baseline justify-between">
-          <div className="text-[11px] tracking-[0.04em] text-muted">24-hour status · one cell per 15 minutes</div>
+          <div className="text-[11px] tracking-[0.04em] text-muted">{t("q.bar")}</div>
           <div className="text-[11px] tabular-nums text-faint">
-            {data ? `${data.samples} samples · every ${data.sampleSeconds}s` : ""}
+            {data ? t("q.samples", { n: data.samples, s: data.sampleSeconds }) : ""}
           </div>
         </div>
         <Bar slots={data?.bar ?? []} />
         <div className="mt-2 flex items-center gap-4 text-[10.5px] text-faint">
-          <Legend color="#10B981" label="Healthy" />
-          <Legend color="#F59E0B" label="Degraded" />
-          <Legend color="#F43F5E" label="Down" />
-          <Legend color="#E5E7EB" label="No data" />
+          <Legend color="#10B981" label={t("q.legendHealthy")} />
+          <Legend color="#F59E0B" label={t("q.legendDegraded")} />
+          <Legend color="#F43F5E" label={t("q.legendDown")} />
+          <Legend color="#E5E7EB" label={t("q.legendNone")} />
           <span className="ml-auto tabular-nums">
-            {data?.since ? `since ${data.since}` : "no samples yet"}
+            {data?.since ? t("q.since", { at: data.since }) : t("q.noSamples")}
           </span>
         </div>
       </div>
 
       <div className="mt-8">
         <div className="flex items-baseline justify-between">
-          <div className="text-[11px] tracking-[0.04em] text-muted">Latency</div>
+          <div className="text-[11px] tracking-[0.04em] text-muted">{t("q.latency")}</div>
           <div className="text-[11px] tabular-nums text-faint">
-            {data && data.avgLatencyMs > 0 ? `avg ${data.avgLatencyMs} ms` : ""}
+            {data && data.avgLatencyMs > 0 ? t("q.avg", { n: data.avgLatencyMs }) : ""}
           </div>
         </div>
         <div className="mt-2">
           {series.length >= 2 ? (
             <SeriesChart series={series} height={92} />
           ) : (
-            <div className="py-6 text-[12px] text-faint">Fewer than two samples, so no line yet.</div>
+            <div className="py-6 text-[12px] text-faint">{t("q.fewSamples")}</div>
           )}
         </div>
         <div className="mt-1 text-[11px] leading-5 text-faint">{data?.note ?? ""}</div>
@@ -73,13 +76,15 @@ export function Quality({ data, error }: { data: QualityDto | null; error: strin
 
       <div className="mt-8">
         <div className="flex items-baseline justify-between">
-          <div className="text-[11px] tracking-[0.04em] text-muted">Incidents</div>
-          <div className="text-[11px] tabular-nums text-faint">{data?.events.length ?? 0} events</div>
+          <div className="text-[11px] tracking-[0.04em] text-muted">{t("q.incidents")}</div>
+          <div className="text-[11px] tabular-nums text-faint">
+            {t("q.events", { n: data?.events.length ?? 0 })}
+          </div>
         </div>
         <div className="mt-1 grid grid-cols-[1fr_88px_1fr] gap-3 border-b border-line px-2 pb-2 text-[11px] tracking-[0.04em] text-faint">
-          <span>Start</span>
-          <span className="text-right">Duration</span>
-          <span>Reason</span>
+          <span>{t("q.colStart")}</span>
+          <span className="text-right">{t("q.colDuration")}</span>
+          <span>{t("q.colReason")}</span>
         </div>
         <div className="max-h-[30vh] overflow-y-auto">
           {(data?.events ?? []).map((event, index) => (
@@ -90,13 +95,13 @@ export function Quality({ data, error }: { data: QualityDto | null; error: strin
               <span className="truncate tabular-nums text-ink">{event.start}</span>
               <span className="text-right tabular-nums text-body">{formatSeconds(event.seconds)}</span>
               <span className="truncate text-[11.5px] text-muted" title={event.reason}>
-                {event.reason || "no reply"}
+                {event.reason || t("q.noReply")}
               </span>
             </div>
           ))}
           {(data?.events.length ?? 0) === 0 ? (
             <div className="px-2 py-3 text-[12px] text-faint">
-              {error ? error : "no outages recorded in this window."}
+              {error ? error : t("q.noOutages")}
             </div>
           ) : null}
         </div>
@@ -104,7 +109,7 @@ export function Quality({ data, error }: { data: QualityDto | null; error: strin
 
       <div className="mt-8 border-t border-line pt-3 text-[11px] tabular-nums text-faint">
         {data
-          ? `Sample files ${data.files} / ${data.maxFiles} · ${data.metricsDir}`
+          ? t("q.files", { files: data.files, max: data.maxFiles, dir: data.metricsDir })
           : error
             ? error
             : ""}
@@ -142,6 +147,7 @@ function Key({
 }
 
 function Bar({ slots }: { slots: string[] }) {
+  const { t } = useI18n();
   const list = slots.length > 0 ? slots : Array.from({ length: 24 }, () => "none");
   return (
     <div className="mt-2 flex h-2.5 w-full items-stretch overflow-hidden rounded-[2px]">
@@ -150,7 +156,7 @@ function Bar({ slots }: { slots: string[] }) {
           key={index}
           className="flex-1"
           style={{ background: colorOf(slot) }}
-          title={`${slotLabel(slot)} · segment ${index + 1} / ${list.length}`}
+          title={t("q.segment", { label: slotLabel(slot, t), n: index + 1, total: list.length })}
         />
       ))}
     </div>
@@ -170,16 +176,16 @@ function colorOf(slot: string): string {
   }
 }
 
-function slotLabel(slot: string): string {
+function slotLabel(slot: string, t: Translate): string {
   switch (slot) {
     case "ok":
-      return "healthy";
+      return t("q.legendHealthy");
     case "degraded":
-      return "degraded";
+      return t("q.legendDegraded");
     case "down":
-      return "down";
+      return t("q.legendDown");
     default:
-      return "no data";
+      return t("q.legendNone");
   }
 }
 

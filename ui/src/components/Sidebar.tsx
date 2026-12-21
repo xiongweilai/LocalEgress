@@ -1,3 +1,6 @@
+import { useI18n } from "../lib/i18n";
+import type { MessageKey } from "../lib/i18n";
+
 export type ViewId =
   | "overview"
   | "upstream"
@@ -8,15 +11,15 @@ export type ViewId =
   | "checks"
   | "settings";
 
-const items: { id: ViewId; label: string }[] = [
-  { id: "overview", label: "Overview" },
-  { id: "upstream", label: "Upstream & ports" },
-  { id: "connections", label: "Connections" },
-  { id: "rules", label: "Split routing" },
-  { id: "quality", label: "Quality" },
-  { id: "adapters", label: "Adapters & hotspot" },
-  { id: "checks", label: "Checks & diagnostics" },
-  { id: "settings", label: "Settings" },
+const items: { id: ViewId; label: MessageKey }[] = [
+  { id: "overview", label: "nav.overview" },
+  { id: "upstream", label: "nav.upstream" },
+  { id: "connections", label: "nav.connections" },
+  { id: "rules", label: "nav.rules" },
+  { id: "quality", label: "nav.quality" },
+  { id: "adapters", label: "nav.adapters" },
+  { id: "checks", label: "nav.checks" },
+  { id: "settings", label: "nav.settings" },
 ];
 
 export function Sidebar({
@@ -30,6 +33,8 @@ export function Sidebar({
   root: string;
   version: string | null;
 }) {
+  const { t } = useI18n();
+
   return (
     <nav className="flex w-[180px] shrink-0 flex-col bg-rail px-2 py-2.5">
       <div className="flex flex-col gap-0.5">
@@ -45,7 +50,7 @@ export function Sidebar({
                 isActive ? "bg-white font-medium text-ink" : "reveal text-muted hover:text-ink",
               ].join(" ")}
             >
-              {item.label}
+              {t(item.label)}
             </button>
           );
         })}
@@ -56,7 +61,7 @@ export function Sidebar({
           {root}
         </div>
         <div className="mt-1 text-[10.5px] tabular-nums text-faint">
-          {version ? `v${version}` : "VERSION missing"}
+          {version ? `v${version}` : t("nav.versionMissing")}
         </div>
       </div>
     </nav>

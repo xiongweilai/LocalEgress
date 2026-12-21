@@ -37,6 +37,22 @@
   ::-webkit-scrollbar-thumb:hover {
     background: #d1d5db;
   }
+
+  /*
+    Keyboard focus, in this window's own language.
+
+    The browser default is a 2 px black ring, which on a borderless white canvas reads as a rendering
+    bug — it fights the hover tint it lands on top of. A soft #E5E7EB ring does the same job (it still
+    only appears for keyboard users) without becoming the darkest thing on the page.
+  */
+  button:focus-visible,
+  a:focus-visible,
+  [role="menuitem"]:focus-visible,
+  [role="switch"]:focus-visible,
+  [role="button"]:focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 2px #e5e7eb;
+  }
 }
 
 @layer components {
@@ -50,7 +66,6 @@
   .reveal:focus-visible {
     @apply bg-hover outline-none;
   }
-
   .metric-value {
     @apply text-[26px] font-medium leading-none tracking-tight tabular-nums text-ink;
   }

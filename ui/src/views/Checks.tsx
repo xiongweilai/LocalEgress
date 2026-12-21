@@ -9,7 +9,9 @@ import type {
   ProbeDto,
   SnapshotDto,
 } from "../lib/ipc";
-import { formatMillis, formatStamp, logLabels, probeTone } from "../lib/derive";
+import { formatMillis, formatStamp, logLabel, probeTone } from "../lib/derive";
+import { useI18n } from "../lib/i18n";
+import type { Translate } from "../lib/i18n";
 import { Dot, GhostButton, SectionLabel } from "../components/Primitives";
 
 const logNames = ["watcher.log", "guard.log", "upstream-switch.log"];
@@ -49,6 +51,7 @@ export function Checks({
   diagError: string;
   onOpenRoot: () => void;
 }) {
+  const { t } = useI18n();
   const [active, setActive] = useState<ActiveResult | null>(null);
   const [running, setRunning] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -78,7 +81,7 @@ export function Checks({
   };
 
   const copy = async () => {
-    const lines = activeLines(active);
+    const lines = activeLines(active, t);
     if (lines.length === 0) return;
     try {
       await copyText(lines.join("\n"));
@@ -92,9 +95,12 @@ export function Checks({
   return (
     <div className="max-w-[760px]">
       <div className="flex items-baseline justify-between">
-        <SectionLabel>Checks</SectionLabel>
+        <SectionLabel>{t("ck.section")}</SectionLabel>
         <span className="text-[11px] tabular-nums text-faint">
-          {checks.filter((item) => item.state === "ok").length} / {checks.length} healthy
+          {t("ck.healthy", {
+            ok: checks.filter((item) => item.state === "ok").length,
+            total: checks.length,
+          })}
         </span>
       </div>
       <div className="mt-1">
@@ -108,23 +114,27 @@ export function Checks({
           </div>
         ))}
         {checks.length === 0 ? (
-          <div className="px-2 py-3 text-[12px] text-faint">{checksError || "no check results yet"}</div>
+          <div className="px-2 py-3 text-[12px] text-faint">{checksError || t("ck.none")}</div>
         ) : null}
       </div>
 
       <div className="mt-9 flex items-center gap-1">
-        <GhostButton onClick={onExport} disabled={exporting} title="Write a redacted diagnostic bundle to the desktop">
-          {exporting ? "exporting…" : "Export redacted bundle"}
+        <GhostButton onClick={onExport} disabled={exporting} title={t("ck.exportTitle")}>
+          {exporting ? t("ck.exporting") : t("ck.export")}
         </GhostButton>
-        <GhostButton onClick={onOpenRoot} title="Open the root folder in Explorer">
-          Open root folder
+        <GhostButton onClick={onOpenRoot} title={t("ck.openRootTitle")}>
+          {t("ck.openRoot")}
         </GhostButton>
         <span className="mx-1 text-[11px] text-faint">|</span>
-        <GhostButton onClick={() => void runActive()} disabled={running} title="Probe the proxy exit IP, direct IP and upstream latency in parallel">
-          {running ? "checking…" : "Run active checks"}
+        <GhostButton onClick={() => void runActive()} disabled={running} title={t("ck.runTitle")}>
+          {running ? t("ck.running") : t("ck.runActive")}
         </GhostButton>
-        <GhostButton onClick={() => void copy()} disabled={activeLines(active).length === 0} title="Copy the results as text">
-          {copied ? "copied" : "Copy results"}
+        <GhostButton
+          onClick={() => void copy()}
+          disabled={activeLines(active, t).length === 0}
+          title={t("ck.copyTitle")}
+        >
+          {copied ? t("common.copied") : t("ck.copy")}
         </GhostButton>
         <span className="ml-1 truncate text-[11px] text-faint" title={snapshot?.root ?? ""}>
           {snapshot?.root ?? ""}
@@ -135,20 +145,20 @@ export function Checks({
         <div className="mt-3">
           <div className="mb-1 flex items-center gap-2 px-2 text-[11px] tabular-nums text-faint">
             <span>{active.at}</span>
-            <span>Active checks</span>
+            <span>{t("ck.active")}</span>
           </div>
           {([
             {
-              label: "Exit IP",
+              label: t("ck.exitIp"),
               tone: active.probe ? probeTone(active.probe.state) : "bad",
               text: active.probeError
                 ? active.probeError
                 : active.probe
-                  ? `${active.probe.proxyIp || "—"} ${active.probe.proxyCountry}${active.probe.cached ? " · cached" : ""}`
+                  ? `${active.probe.proxyIp || "—"} ${active.probe.proxyCountry}${active.probe.cached ? t("ck.cached") : ""}`
                   : "—",
             },
             {
-              label: "Direct IP",
+              label: t("ck.directIp"),
               tone: active.probe ? probeTone(active.probe.state) : "bad",
               text: active.probeError
                 ? active.probeError
@@ -157,7 +167,7 @@ export function Checks({
                   : "—",
             },
             {
-              label: "Upstream latency",
+              label: t("ck.upstreamLatency"),
               tone: active.endpoint ? (active.endpoint.ok ? "ok" : "bad") : "bad",
               text: active.endpointError
                 ? active.endpointError
@@ -180,11 +190,16 @@ export function Checks({
       {diag ? (
         <div className="mt-4 px-2">
           <div className="break-all font-mono text-[11.5px] leading-5 text-muted">
-            {diag.dryRun ? "dry run: nothing written" : diag.path || "—"}
+            {diag.dryRun ? t("ck.dryRun") : diag.path || "—"}
           </div>
           <div className="mt-1 text-[11.5px] tabular-nums text-faint">
-            Files {diag.files} · missing {diag.absent} · redacted secrets {diag.secrets} / IPs {diag.ips} / paths{" "}
-            {diag.maskedPaths}
+            {t("ck.diagFiles", {
+              files: diag.files,
+              absent: diag.absent,
+              secrets: diag.secrets,
+              ips: diag.ips,
+              paths: diag.maskedPaths,
+            })}
           </div>
         </div>
       ) : null}
@@ -196,26 +211,37 @@ export function Checks({
 }
 
 /** The clipboard text of an active check: one fact per line, no decoration. */
-function activeLines(result: ActiveResult | null): string[] {
+function activeLines(result: ActiveResult | null, t: Translate): string[] {
   if (!result) return [];
-  const lines: string[] = [`LocalEgress active checks ${result.at}`];
+  const lines: string[] = [t("ck.clipHeader", { at: result.at })];
   if (result.probeError) {
-    lines.push(`Exit IP: ${result.probeError}`);
+    lines.push(t("ck.clipLine", { label: t("ck.exitIp"), text: result.probeError }));
   } else if (result.probe) {
     lines.push(
-      `Exit IP (proxy): ${result.probe.proxyIp || "—"} ${result.probe.proxyCountry || ""} ${result.probe.cached ? "cached" : ""}`.trim(),
+      t("ck.clipLine", {
+        label: t("ov.exitIp"),
+        text: `${result.probe.proxyIp || "—"} ${result.probe.proxyCountry || ""} ${
+          result.probe.cached ? t("ov.cached") : ""
+        }`.trim(),
+      }),
     );
-    lines.push(`Direct IP (local): ${result.probe.directIp || "—"}`);
+    lines.push(t("ck.clipLine", { label: t("ov.directIp"), text: result.probe.directIp || "—" }));
   }
   if (result.endpointError) {
-    lines.push(`Upstream latency: ${result.endpointError}`);
+    lines.push(t("ck.clipLine", { label: t("ck.upstreamLatency"), text: result.endpointError }));
   } else if (result.endpoint) {
-    lines.push(`Upstream latency: ${formatMillis(result.endpoint.millis)} · ${result.endpoint.detail}`);
+    lines.push(
+      t("ck.clipLine", {
+        label: t("ck.upstreamLatency"),
+        text: `${formatMillis(result.endpoint.millis)} · ${result.endpoint.detail}`,
+      }),
+    );
   }
   return lines;
 }
 
 function LogTail() {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [name, setName] = useState(logNames[0]);
   const [tail, setTail] = useState<LogTailDto | null>(null);
@@ -251,7 +277,7 @@ function LogTail() {
               strokeLinejoin="round"
             />
           </svg>
-          Log tail
+          {t("ck.logTail")}
         </button>
         {open
           ? logNames.map((item) => (
@@ -264,13 +290,13 @@ function LogTail() {
                   item === name ? "bg-hover text-ink" : "text-faint hover:text-muted",
                 ].join(" ")}
               >
-                {logLabels[item] ?? item}
+                {logLabel(item, t)}
               </button>
             ))
           : null}
         {open && tail ? (
           <span className="ml-1 text-[11px] tabular-nums text-faint">
-            Last {tail.lines.length} / {tail.totalLines} lines
+            {t("ck.logLines", { n: tail.lines.length, total: tail.totalLines })}
           </span>
         ) : null}
       </div>
@@ -282,7 +308,7 @@ function LogTail() {
               {tail.lines.join("\n")}
             </pre>
           ) : (
-            <div className="py-2 text-[11.5px] text-faint">{tail?.error || error || "empty"}</div>
+            <div className="py-2 text-[11.5px] text-faint">{tail?.error || error || t("ck.empty")}</div>
           )}
         </div>
       ) : null}

@@ -16,11 +16,13 @@ import {
   headline,
   hotspotEndpoint,
   presetLabel,
-  presets,
+  presetOptions,
   probeTone,
   shortLease,
   upstreamLabel,
 } from "../lib/derive";
+import { useI18n } from "../lib/i18n";
+import type { Translate } from "../lib/i18n";
 import { useRate } from "../lib/useRate";
 import { Dot, CodeTag, GhostButton, Metric, Segmented, Sparkline, Tag } from "../components/Primitives";
 import type { Feedback } from "../App";
@@ -60,10 +62,11 @@ export function Overview({
   recoveryNote: string;
   actions: Actions;
 }) {
+  const { t } = useI18n();
   const [copied, setCopied] = useState(false);
   const status = snapshot?.status;
   const present = snapshot?.statusPresent ?? false;
-  const head = headline({ present, status: status ?? emptyStatus() });
+  const head = headline({ present, status: status ?? emptyStatus() }, t);
   const egress = status ? egressAdapter(adapters, status) : null;
   const endpoint = status ? hotspotEndpoint(status, config?.hotspotProxyPort ?? 8899) : "";
   const rate = useRate(connections);
@@ -97,9 +100,9 @@ export function Overview({
       <div className="mt-8 rounded-xl bg-panel px-6 py-5">
         <div className="grid grid-cols-3 gap-6">
           <Metric
-            label="Exit IP (proxy)"
-            value={probeValue(probe, probing, probeError, "proxy")}
-            note={probeNote(probe, probing, probeError, "proxy")}
+            label={t("ov.exitIp")}
+            value={probeValue(probe, probing, probeError, "proxy", t)}
+            note={probeNote(probe, probing, probeError, "proxy", t)}
             title={probe?.detail || probeError || undefined}
             labelTrailing={
               probe?.proxyCountry ? (
@@ -108,16 +111,16 @@ export function Overview({
             }
           />
           <Metric
-            label="Direct IP (local)"
-            value={probeValue(probe, probing, probeError, "direct")}
-            note={probeNote(probe, probing, probeError, "direct")}
+            label={t("ov.directIp")}
+            value={probeValue(probe, probing, probeError, "direct", t)}
+            note={probeNote(probe, probing, probeError, "direct", t)}
             title={probe?.detail || probeError || undefined}
           />
           <Metric
-            label="This machine IP"
+            label={t("ov.machineIp")}
             level="secondary"
             value={egress?.ipv4 || "—"}
-            note={egress ? `${egress.name} · /${egress.prefixLen}` : "no outbound adapter identified"}
+            note={egress ? `${egress.name} · /${egress.prefixLen}` : t("ov.noEgress")}
             title={egress ? `${egress.description} · ifIndex ${egress.ifIndex}` : undefined}
           />
         </div>
@@ -125,24 +128,24 @@ export function Overview({
 
       <div className="mt-8 grid grid-cols-3 gap-6">
         <Metric
-          label="Outbound adapter"
+          label={t("ov.egressAdapter")}
           level="secondary"
           value={egress?.name || "—"}
-          note={status?.outboundInterface ? "pinned" : "auto-detected"}
+          note={status?.outboundInterface ? t("ov.pinned") : t("ov.autoDetected")}
         />
         <Metric
-          label="Lease"
+          label={t("ov.lease")}
           level="secondary"
           value={status ? shortLease(status.leaseId) : "—"}
-          note={status?.leasePhase ? status.leasePhase : "no lease"}
-          title={status?.leaseId ? `full lease ${status.leaseId}` : undefined}
+          note={status?.leasePhase ? status.leasePhase : t("ov.noLease")}
+          title={status?.leaseId ? t("ov.fullLease", { id: status.leaseId }) : undefined}
         />
         <Metric
-          label="Path"
+          label={t("ov.path")}
           level="secondary"
-          value={status?.upstream ? "upstream" : "direct"}
-          note={status ? `${presetLabel(preset)} · ${upstreamLabel(status)}` : "—"}
-          title={status?.preset ? `preset ${status.preset}` : undefined}
+          value={status?.upstream ? t("ov.upstream") : t("ov.direct")}
+          note={status ? `${presetLabel(preset, t)} · ${upstreamLabel(status, t)}` : "—"}
+          title={status?.preset ? t("ov.preset", { name: status.preset }) : undefined}
         />
       </div>
 
@@ -160,10 +163,13 @@ export function Overview({
           </div>
           <div className="mt-2 text-[11px] text-faint">
             {connectionsError
-              ? `controller unavailable · ${connectionsError}`
+              ? t("ov.controllerUnavailable", { error: connectionsError })
               : connections
-                ? `active connections ${connections.active} · ${formatStamp(connections.checkedAt)}`
-                : "sampling"}
+                ? t("ov.activeConnections", {
+                    n: connections.active,
+                    at: formatStamp(connections.checkedAt),
+                  })
+                : t("ov.sampling")}
           </div>
         </div>
         <div className="min-w-0 flex-1">
@@ -175,7 +181,7 @@ export function Overview({
       <div className="mt-8 flex flex-wrap items-center gap-3 border-t border-line pt-4">
         <Segmented
           value={preset}
-          options={presets}
+          options={presetOptions(t)}
           onChange={(next) => actions.onSetPreset(next)}
           disabled={actions.busy !== ""}
         />
@@ -183,18 +189,22 @@ export function Overview({
         <GhostButton
           onClick={() => actions.onTogglePause(!paused)}
           disabled={actions.busy !== ""}
-          title={paused ? "Resume TUN takeover (PATCH tun.enable and verify)" : "Pause TUN takeover (PATCH tun.enable and verify)"}
+          title={paused ? t("ov.resumeTitle") : t("ov.pauseTitle")}
         >
-          {actions.busy === "pause" ? "switching…" : paused ? "Resume takeover" : "Pause takeover"}
+          {actions.busy === "pause"
+            ? t("ov.switching")
+            : paused
+              ? t("ov.resume")
+              : t("ov.pause")}
         </GhostButton>
         <GhostButton
           onClick={onRefreshProbe}
           disabled={probing}
-          title="Drop the failure cache and re-probe the exit / direct IP"
+          title={t("ov.refreshIpTitle")}
         >
-          {probing ? "probing…" : "Refresh IP"}
+          {probing ? t("ov.probing") : t("ov.refreshIp")}
         </GhostButton>
-        {paused ? <Tag tone="warn">Paused</Tag> : null}
+        {paused ? <Tag tone="warn">{t("ov.paused")}</Tag> : null}
       </div>
 
       {actions.feedback ? (
@@ -211,11 +221,13 @@ export function Overview({
           type="button"
           onClick={() => void copy()}
           className="reveal mt-6 inline-flex h-8 items-center gap-2 px-2.5 text-[12.5px] tabular-nums text-muted hover:text-ink"
-          title="Click to copy the hotspot proxy address"
+          title={t("ov.hotspotCopyTitle")}
         >
           <Dot tone="warn" size={6} />
           <span>{endpoint}</span>
-          <span className="text-[11px] text-faint">{copied ? "copied" : "hotspot compatible · phone can connect"}</span>
+          <span className="text-[11px] text-faint">
+            {copied ? t("common.copied") : t("ov.hotspotHint")}
+          </span>
         </button>
       ) : null}
 
@@ -226,11 +238,11 @@ export function Overview({
           </span>
           <div className="min-w-0">
             <div className="text-[12.5px] leading-5 text-muted">
-              {status.recoveryBlockedReason || "recovery was refused"}
+              {status.recoveryBlockedReason || t("ov.recoveryRefused")}
             </div>
             <div className="mt-1 flex items-center gap-2">
-              <GhostButton onClick={onRecovery} title="Write a recovery request for the service to consume">
-                Retry recovery
+              <GhostButton onClick={onRecovery} title={t("ov.retryRecoveryTitle")}>
+                {t("ov.retryRecovery")}
               </GhostButton>
               {recoveryNote ? (
                 <span className="text-[11.5px] tabular-nums text-faint">{recoveryNote}</span>
@@ -259,11 +271,12 @@ function probeValue(
   probing: boolean,
   probeError: string,
   side: "proxy" | "direct",
+  t: Translate,
 ): string {
-  if (probing && !probe) return "probing…";
-  if (!probe) return probeError ? "unreachable" : "—";
+  if (probing && !probe) return t("ov.probing");
+  if (!probe) return probeError ? t("ov.unreachable") : "—";
   const ip = side === "proxy" ? probe.proxyIp : probe.directIp;
-  return ip || "unreachable";
+  return ip || t("ov.unreachable");
 }
 
 /** The note under a probed address: only the side that actually answered gets a clean sentence. */
@@ -272,25 +285,27 @@ function probeNote(
   probing: boolean,
   probeError: string,
   side: "proxy" | "direct",
+  t: Translate,
 ): string {
-  if (probing && !probe) return "probing…";
+  if (probing && !probe) return t("ov.probing");
   if (!probe) {
-    return probeError ? `probe failed · ${probeError}` : "not probed";
+    return probeError ? t("ov.probeFailed", { reason: probeError }) : t("ov.notProbed");
   }
   const ip = side === "proxy" ? probe.proxyIp : probe.directIp;
   if (!ip) {
     // Prefer the side's own reason (a timeout on one route, a dead controller on the other) and fall back to
     // the aggregate detail so a failure is never mute.
     const reason = (side === "proxy" ? probe.proxyError : probe.directError) || probe.detail;
-    return reason ? `probe failed · ${reason}` : "probe failed · no reply";
+    return reason ? t("ov.probeFailed", { reason }) : t("ov.probeFailedNoReply");
   }
   // The OS default route is the TUN here, so the "direct" path is captured by it and exits through the
   // proxy. Saying so is better than showing two identical addresses with no explanation.
   if (side === "direct" && probe.proxyIp.length > 0 && probe.proxyIp === probe.directIp) {
-    return "same as the exit · direct traffic captured by the TUN";
+    return t("ov.sameAsExit");
   }
-  const when = probe.cached ? "cached" : formatStamp(probe.checkedAt);
-  return `${when} · ${probeTone(probe.state) === "ok" ? "answered" : "partially answered"}`;
+  const when = probe.cached ? t("ov.cached") : formatStamp(probe.checkedAt);
+  const verdict = probeTone(probe.state) === "ok" ? t("ov.answered") : t("ov.partiallyAnswered");
+  return `${when} · ${verdict}`;
 }
 
 

@@ -3,6 +3,8 @@ import type { MouseEvent as ReactMouseEvent } from "react";
 import type { ConnectionsDto, ProcessRuleAction, WriteReportDto } from "../lib/ipc";
 import * as ipc from "../lib/ipc";
 import { formatBytes, formatStamp } from "../lib/derive";
+import { useI18n } from "../lib/i18n";
+import type { MessageKey } from "../lib/i18n";
 import { SearchBox, SectionLabel, Tag } from "../components/Primitives";
 import type { Feedback } from "../App";
 
@@ -26,10 +28,10 @@ const MENU_WIDTH = 184;
 const MENU_HEIGHT = 212;
 const TOAST_MS = 4000;
 
-const ACTION_LABELS: { action: ProcessRuleAction; label: string }[] = [
-  { action: "PROXY", label: "强制走代理" },
-  { action: "DIRECT", label: "强制直连" },
-  { action: "REJECT", label: "拦截连接" },
+const ACTIONS: { action: ProcessRuleAction; key: MessageKey }[] = [
+  { action: "PROXY", key: "conn.forceProxy" },
+  { action: "DIRECT", key: "conn.forceDirect" },
+  { action: "REJECT", key: "conn.reject" },
 ];
 
 interface Menu {
@@ -56,6 +58,7 @@ export function Connections({
   /** Bumped after a write: the list re-reads now instead of up to two seconds later. */
   onRefresh: () => void;
 }) {
+  const { t } = useI18n();
   const [query, setQuery] = useState("");
   const [menu, setMenu] = useState<Menu | null>(null);
   const [pending, setPending] = useState("");
@@ -150,12 +153,16 @@ export function Connections({
         tone: report.liveState === "verified" ? "ok" : "warn",
         text: report.liveDetail,
       });
+      const chosen = ACTIONS.find((item) => item.action === action);
       showToast({
         tone: report.liveState === "verified" ? "ok" : "warn",
         text:
           action === "RESET"
-            ? `${process}：已恢复默认规则`
-            : `${process}：${ACTION_LABELS.find((item) => item.action === action)?.label ?? action} 已应用`,
+            ? t("conn.toastReset", { process })
+            : t("conn.toastApplied", {
+                process,
+                action: chosen ? t(chosen.key) : action,
+              }),
       });
       await loadCustom();
       onRefresh();
@@ -172,7 +179,7 @@ export function Connections({
     setMenu(null);
     try {
       await ipc.copyText(process);
-      showToast({ tone: "ok", text: `已复制进程名：${process}` });
+      showToast({ tone: "ok", text: t("conn.toastCopied", { process }) });
     } catch (err) {
       showToast({ tone: "bad", text: ipc.errorText(err) });
     }
@@ -187,7 +194,7 @@ export function Connections({
           <span className="text-[23px] font-semibold leading-none tracking-[-0.01em] tabular-nums text-ink">
             {data?.active ?? 0}
           </span>
-          <span className="text-[11.5px] text-faint">active connections</span>
+          <span className="text-[11.5px] text-faint">{t("conn.active")}</span>
         </div>
         <div className="flex items-baseline gap-3 text-[11.5px] tabular-nums text-faint">
           <span>↓ {formatBytes(data?.downloadTotal ?? 0)}</span>
@@ -195,7 +202,7 @@ export function Connections({
           <span>{data ? formatStamp(data.checkedAt) : ""}</span>
         </div>
         <div className="ml-auto w-[220px]">
-          <SearchBox value={query} onChange={setQuery} placeholder="Search process / target / rule" />
+          <SearchBox value={query} onChange={setQuery} placeholder={t("conn.search")} />
         </div>
       </div>
 
@@ -205,15 +212,17 @@ export function Connections({
 
       <div className="mt-8">
         <div className="flex items-baseline justify-between">
-          <SectionLabel>By process</SectionLabel>
-          <span className="text-[11px] tabular-nums text-faint">{processes.length} processes</span>
+          <SectionLabel>{t("conn.byProcess")}</SectionLabel>
+          <span className="text-[11px] tabular-nums text-faint">
+            {t("conn.processes", { n: processes.length })}
+          </span>
         </div>
         <div className="mt-1 grid grid-cols-[1fr_88px_88px_64px_76px] gap-3 border-b border-line px-2 pb-2 text-[11px] tracking-[0.04em] text-faint">
-          <span>Process</span>
+          <span>{t("conn.colProcess")}</span>
           <span className="text-right">↓</span>
           <span className="text-right">↑</span>
-          <span className="text-right">Connections</span>
-          <span className="text-right">Proxied</span>
+          <span className="text-right">{t("conn.colConnections")}</span>
+          <span className="text-right">{t("conn.colProxied")}</span>
         </div>
         {processes.map((item) => (
           <div
@@ -228,7 +237,9 @@ export function Connections({
               <span className="truncate text-ink" title={item.process}>
                 {item.process}
               </span>
-              {hasCustom(item.process) ? <Tag title="该进程有自定义规则，右键可修改">自定义</Tag> : null}
+              {hasCustom(item.process) ? (
+                <Tag title={t("conn.pillTitle")}>{t("conn.pill")}</Tag>
+              ) : null}
             </span>
             <span className="text-right tabular-nums text-muted">{formatBytes(item.download)}</span>
             <span className="text-right tabular-nums text-muted">{formatBytes(item.upload)}</span>
@@ -237,7 +248,7 @@ export function Connections({
               {item.proxiedPct >= 100 ? (
                 <Tag tone="info">100%</Tag>
               ) : item.proxiedPct <= 0 ? (
-                <span className="text-[11.5px] text-faint">Direct</span>
+                <span className="text-[11.5px] text-faint">{t("conn.direct")}</span>
               ) : (
                 <span className="text-[11.5px] tabular-nums text-body">{item.proxiedPct}%</span>
               )}
@@ -246,23 +257,27 @@ export function Connections({
         ))}
         {processes.length === 0 ? (
           <div className="px-2 py-3 text-[12px] text-faint">
-            {error ? "controller unavailable" : query ? "no matching process" : "no active connections"}
+            {error
+              ? t("conn.controllerUnavailable")
+              : query
+                ? t("conn.noMatchingProcess")
+                : t("conn.noActive")}
           </div>
         ) : null}
       </div>
 
       <div className="mt-8">
         <div className="flex items-baseline justify-between">
-          <SectionLabel>Connection detail</SectionLabel>
+          <SectionLabel>{t("conn.detail")}</SectionLabel>
           <span className="text-[11px] tabular-nums text-faint">
-            {rows.length} / {data?.rows.length ?? 0}  rows
+            {t("conn.rows", { shown: rows.length, total: data?.rows.length ?? 0 })}
           </span>
         </div>
         <div className="mt-1 grid grid-cols-[128px_1fr_104px_92px_80px_72px] gap-3 border-b border-line px-2 pb-2 text-[11px] tracking-[0.04em] text-faint">
-          <span>Process</span>
-          <span>Target</span>
-          <span>Rule</span>
-          <span>Outbound</span>
+          <span>{t("conn.colProcess")}</span>
+          <span>{t("conn.colTarget")}</span>
+          <span>{t("conn.colRule")}</span>
+          <span>{t("conn.colOutbound")}</span>
           <span className="text-right">↓</span>
           <span className="text-right">↑</span>
         </div>
@@ -276,17 +291,19 @@ export function Connections({
             >
               <span className="flex min-w-0 items-center gap-1">
                 <span className="truncate text-muted">{item.process}</span>
-                {hasCustom(item.process) ? <Tag title="该进程有自定义规则，右键可修改">自定义</Tag> : null}
+                {hasCustom(item.process) ? (
+                  <Tag title={t("conn.pillTitle")}>{t("conn.pill")}</Tag>
+                ) : null}
               </span>
               <span className="truncate tabular-nums text-ink">{item.destination}</span>
               <span className="truncate text-[11.5px] text-faint">{item.rule || "—"}</span>
               <span className="truncate text-[11.5px]">
                 {item.outbound === "DIRECT" ? (
-                  <span className="text-faint">Direct</span>
+                  <span className="text-faint">{t("conn.direct")}</span>
                 ) : item.outbound === "REJECT" ? (
                   <span className="text-bad">REJECT</span>
                 ) : (
-                  <Tag tone="info" title={`proxied · ${item.outbound}`}>
+                  <Tag tone="info" title={t("conn.proxiedTitle", { outbound: item.outbound })}>
                     {item.outbound}
                   </Tag>
                 )}
@@ -296,7 +313,9 @@ export function Connections({
             </div>
           ))}
           {rows.length === 0 ? (
-            <div className="px-2 py-3 text-[12px] text-faint">{query ? "no matching connection" : "no connection detail"}</div>
+            <div className="px-2 py-3 text-[12px] text-faint">
+              {query ? t("conn.noMatchingConnection") : t("conn.noDetail")}
+            </div>
           ) : null}
         </div>
       </div>
@@ -323,24 +342,24 @@ export function Connections({
             <div className="truncate px-3 pb-1 pt-0.5 text-[11px] text-faint" title={menu.process}>
               {menu.process}
             </div>
-            {ACTION_LABELS.map((item) => (
+            {ACTIONS.map((item) => (
               <MenuItem
                 key={item.action}
-                label={item.label}
+                label={t(item.key)}
                 disabled={menuGuarded}
                 onSelect={() => void apply(menu.process, item.action)}
               />
             ))}
             {menuGuarded ? (
-              <div className="px-3 pb-1 pt-0.5 text-[10.5px] text-faint">回环保护</div>
+              <div className="px-3 pb-1 pt-0.5 text-[10.5px] text-faint">{t("conn.loopback")}</div>
             ) : null}
             <div className="my-1 h-px bg-[#F3F4F6]" />
             <MenuItem
-              label="恢复默认规则"
+              label={t("conn.reset")}
               disabled={menuGuarded || !hasCustom(menu.process)}
               onSelect={() => void apply(menu.process, "RESET")}
             />
-            <MenuItem label="复制进程名" onSelect={() => void copyName(menu.process)} />
+            <MenuItem label={t("conn.copyName")} onSelect={() => void copyName(menu.process)} />
           </div>
         </>
       ) : null}
