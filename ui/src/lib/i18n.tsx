@@ -159,7 +159,10 @@ const en = {
   "up.unknownProcess": "unknown process",
   "up.proxyHint": "process looks like a proxy",
   "up.portHint": "port matches a common proxy port",
-  "up.listeners": "Listeners (native enumeration · 11808 / 9090 / 8899 pinned)",
+  "up.handshake": "{proto} handshake · {ms} ms",
+  "up.noHandshake": "open port, no proxy handshake",
+  "up.clickToSwitch": "click to switch the upstream to this endpoint",
+  "up.listeners": "Listeners (native enumeration · pinned {list})",
   "up.colPort": "Port",
   "up.colAddress": "Address",
   "up.colProcess": "Process",
@@ -351,6 +354,28 @@ const en = {
   "set.reload": "Reload rendered config",
   "set.reloading": "reloading…",
   "set.reloadTitle": "Reload after the service re-renders the YAML, then verify interface-name",
+
+  // -- feedback bar ----------------------------------------------------------
+  "fb.dismiss": "Dismiss this notice",
+  "fb.verified": "Applied and read back",
+  "fb.pending": "Written; the service applies it on its next render",
+  "fb.unchanged": "Nothing to change",
+
+  // -- upstream history ------------------------------------------------------
+  "hist.title": "History",
+  "hist.hint": "newest first · up to 10",
+  "hist.empty": "No upstream has been switched yet.",
+  "hist.error": "history could not be read · {error}",
+  "hist.current": "current",
+  "hist.switch": "Switch to this upstream",
+  "hist.remove": "Forget this upstream",
+  "hist.lastUsed": "last used {at}",
+  "hist.confirmTitle": "Switch the upstream to {endpoint}?",
+  "hist.confirmDetail":
+    "config.generated.yaml is re-rendered, mihomo hot-reloads it with PUT /configs?force=true, the result is read back from GET /configs, and the connections opened through the old upstream are dropped. Active connections drop briefly.",
+  "hist.confirm": "Switch",
+  "hist.switching": "switching…",
+  "hist.unanswered": "no handshake",
 };
 
 export type MessageKey = keyof typeof en;
@@ -490,7 +515,10 @@ const zhCN: Record<MessageKey, string> = {
   "up.unknownProcess": "未知进程",
   "up.proxyHint": "进程名疑似代理",
   "up.portHint": "端口匹配常见代理端口",
-  "up.listeners": "监听（原生枚举 · 固定 11808 / 9090 / 8899）",
+  "up.handshake": "{proto} 握手 · {ms} ms",
+  "up.noHandshake": "端口开放，但没有代理握手响应",
+  "up.clickToSwitch": "点击把上游切换到该端点",
+  "up.listeners": "监听（原生枚举 · 固定 {list}）",
   "up.colPort": "端口",
   "up.colAddress": "地址",
   "up.colProcess": "进程",
@@ -676,6 +704,26 @@ const zhCN: Record<MessageKey, string> = {
   "set.reload": "重新加载渲染配置",
   "set.reloading": "重载中…",
   "set.reloadTitle": "服务重新渲染 YAML 后重载，并回读校验 interface-name",
+
+  "fb.dismiss": "关闭这条提示",
+  "fb.verified": "已应用并回读确认",
+  "fb.pending": "已写入，等待服务下次渲染时应用",
+  "fb.unchanged": "没有需要改动的内容",
+
+  "hist.title": "历史记录",
+  "hist.hint": "最新在前 · 最多 10 条",
+  "hist.empty": "还没有切换过上游。",
+  "hist.error": "历史记录读取失败 · {error}",
+  "hist.current": "当前",
+  "hist.switch": "切换到此上游",
+  "hist.remove": "删除这条记录",
+  "hist.lastUsed": "最近 {at}",
+  "hist.confirmTitle": "把上游切换到 {endpoint}？",
+  "hist.confirmDetail":
+    "会重新渲染 config.generated.yaml，用 PUT /configs?force=true 热重载 mihomo，并通过 GET /configs 回读校验，随后断开经由旧上游建立的连接。活动连接会短暂中断。",
+  "hist.confirm": "切换",
+  "hist.switching": "切换中…",
+  "hist.unanswered": "未握手",
 };
 
 const messages: Record<Lang, Record<MessageKey, string>> = { en, "zh-CN": zhCN };

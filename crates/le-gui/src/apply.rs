@@ -101,9 +101,19 @@ pub struct SettingsEdit {
 // upstream
 // ---------------------------------------------------------------------------
 
-/// Write the upstream definition. Upstream is not a `/configs` field — mihomo learns it from the
-/// rendered YAML — so this reports `pending` instead of pretending a reload would apply it. A reload of
-/// the *unchanged* file would tear down every connection for nothing.
+/// Write the upstream definition and **apply it**: upstream is not a `/configs` field, mihomo learns it from
+/// the rendered YAML, so a write that stops at "pending" leaves the user looking at a new endpoint in the form
+/// while traffic still leaves through the old one.
+///
+/// The pipeline is the preset's, step for step, and every step is why the next can be trusted:
+/// 1. `validate()` → `fsx::atomic_write` `config\localegress.json`
+/// 2. `render_for` + `commit()` → `bin\mihomo\config.generated.yaml` with the strict ACL
+/// 3. `PUT /configs?force=true`
+/// 4. `GET /configs` read-back of `interface-name` and `mode: "rule"` — a `204` is never success
+/// 5. `DELETE /connections`, so sockets opened against the old upstream do not keep it alive
+///
+/// Any failure returns what was written and which step refused, and never restarts the service: a silent
+/// restart is what makes a broken upstream look like a working one.
 pub fn save_upstream(paths: &AppPaths, edit: &UpstreamEdit) -> Result<WriteReport, String> {
     let kind = parse_kind(if edit.kind.trim().is_empty() { "socks5" } else { &edit.kind })?;
     let host = parse_host(&edit.host)?;
@@ -149,26 +159,219 @@ pub fn save_upstream(paths: &AppPaths, edit: &UpstreamEdit) -> Result<WriteRepor
 
     let path = commit(paths, value)?;
 
-    let mut report = WriteReport {
+    let (mut verified, mut detail) = render_reload_verify(paths, &path, "upstream")?;
+    verified.push(format!("upstream={} {}:{}", kind.as_str(), host, port));
+    if let Err(err) = record_upstream_history(paths, kind.as_str(), &host, port, "") {
+        detail.push_str(&format!(" · history not saved: {err}"));
+    }
+
+    Ok(WriteReport {
         config_path: path,
         changed,
-        live_state: LIVE_PENDING.to_string(),
-        pending: vec![
-            "upstream".to_string(),
-            "config.generated.yaml".to_string(),
-        ],
+        verified,
+        live_state: LIVE_VERIFIED.to_string(),
+        live_detail: detail,
+        pending: Vec::new(),
         checked_at: local_stamp(),
-        ..WriteReport::default()
-    };
-    report.live_detail = match live_snapshot(paths) {
-        Ok(Some(snapshot)) => format!(
-            "Settings written. The controller is reachable ({}); upstream changes take effect after the service regenerates config.generated.yaml. No reload was triggered, so live connections stay up.",
-            describe_live(&snapshot)
-        ),
-        Ok(None) => "Settings written. The controller did not answer; the change applies the next time the service generates the config.".to_string(),
-        Err(detail) => format!("Settings written. The controller read-back was unavailable: {detail}"),
-    };
-    Ok(report)
+    })
+}
+
+/// Switch the live upstream to one endpoint — the history list's one-click action.
+///
+/// Only the three fields that name the endpoint change: the fallback list and the auto-switch flag stay as the
+/// user left them, because switching upstream is not a request to forget the failover plan. Everything after
+/// the write is [`render_reload_verify`], so "switched" means the read-back echoed the new YAML.
+pub fn switch_upstream(
+    paths: &AppPaths,
+    kind: &str,
+    host: &str,
+    port: i64,
+    label: &str,
+) -> Result<WriteReport, String> {
+    let kind = parse_kind(if kind.trim().is_empty() { "socks5" } else { kind })?;
+    let host = parse_host(host)?;
+    let port = parse_port(port, "upstream port")?;
+
+    let mut value = read_value(paths)?;
+    let before = describe_upstream(&value);
+    let mut changed: Vec<String> = Vec::new();
+    if before.kind != kind.as_str() {
+        changed.push("upstream.type".to_string());
+    }
+    if before.host != host {
+        changed.push("upstream.host".to_string());
+    }
+    if before.port != port {
+        changed.push("upstream.port".to_string());
+    }
+
+    set_str(&mut value, "upstream.type", kind.as_str());
+    set_str(&mut value, "upstream.host", &host);
+    set_number(&mut value, "upstream.port", port as i64);
+    let path = commit(paths, value)?;
+
+    let (mut verified, mut detail) = render_reload_verify(paths, &path, "upstream")?;
+    verified.push(format!("upstream={} {}:{}", kind.as_str(), host, port));
+    if let Err(err) = record_upstream_history(paths, kind.as_str(), &host, port, label) {
+        detail.push_str(&format!(" · history not saved: {err}"));
+    }
+
+    Ok(WriteReport {
+        config_path: path,
+        changed,
+        verified,
+        live_state: LIVE_VERIFIED.to_string(),
+        live_detail: detail,
+        pending: Vec::new(),
+        checked_at: local_stamp(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// upstream history
+// ---------------------------------------------------------------------------
+
+/// How many upstreams the list remembers. Ten is a workbench, not a library.
+pub const HISTORY_MAX: usize = 10;
+
+/// One remembered upstream.
+///
+/// No credential field exists here on purpose: this file is plain text under `data\`, and the upstream
+/// password stays DPAPI-encrypted inside `localegress.json`. `label` is a display name (`xray.exe`), not a
+/// secret.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct UpstreamHistoryEntry {
+    /// `socks5` | `http`.
+    pub kind: String,
+    pub host: String,
+    pub port: u16,
+    /// Empty when nothing named it.
+    pub label: String,
+    pub last_used_at: String,
+}
+
+/// The History section of the Upstream view: the remembered endpoints plus why the file could not be read.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpstreamHistoryDto {
+    pub path: String,
+    pub entries: Vec<UpstreamHistoryEntry>,
+    /// Non-empty when the file exists but could not be parsed — the view says so instead of showing "empty".
+    pub error: String,
+}
+
+/// On-disk shape. Versioned so a later build can migrate instead of guessing.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct HistoryFile {
+    version: u32,
+    entries: Vec<UpstreamHistoryEntry>,
+}
+
+const HISTORY_VERSION: u32 = 1;
+
+fn history_path(paths: &AppPaths) -> std::path::PathBuf {
+    paths.data_dir().join("upstream-history.json")
+}
+
+/// `proto + host + port` is the identity of an endpoint: the same socket reached twice is one row.
+fn history_key(entry: &UpstreamHistoryEntry) -> (String, String, u16) {
+    (entry.kind.to_ascii_lowercase(), entry.host.to_ascii_lowercase(), entry.port)
+}
+
+/// Put `entry` at the front, replacing any earlier row for the same endpoint, and cap the list.
+///
+/// Newest first is not cosmetic: the row the user just switched to has to be the one the view marks current
+/// without a second lookup.
+pub fn push_history(entries: &mut Vec<UpstreamHistoryEntry>, entry: UpstreamHistoryEntry) {
+    let key = history_key(&entry);
+    let mut merged = entry;
+    if let Some(index) = entries.iter().position(|item| history_key(item) == key) {
+        let old = entries.remove(index);
+        // A switch from the history list carries no label; the name recorded the first time is still true.
+        if merged.label.is_empty() {
+            merged.label = old.label;
+        }
+    }
+    entries.insert(0, merged);
+    entries.truncate(HISTORY_MAX);
+}
+
+fn read_history(paths: &AppPaths) -> Result<Vec<UpstreamHistoryEntry>, String> {
+    let path = history_path(paths);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => match serde_json::from_str::<HistoryFile>(&text) {
+            Ok(mut file) => {
+                file.entries.truncate(HISTORY_MAX);
+                Ok(file.entries)
+            }
+            Err(err) => Err(format!("{} could not be parsed: {err}", path.display())),
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(format!("{} could not be read: {err}", path.display())),
+    }
+}
+
+fn write_history(paths: &AppPaths, entries: &[UpstreamHistoryEntry]) -> Result<String, String> {
+    let path = history_path(paths);
+    let body = HistoryFile { version: HISTORY_VERSION, entries: entries.to_vec() };
+    let text = serde_json::to_string_pretty(&body)
+        .map_err(|err| format!("upstream history could not be serialized: {err}"))?;
+    atomic_write(&path, text.as_bytes())
+        .map_err(|err| format!("could not write {}: {err}", path.display()))?;
+    Ok(path.display().to_string())
+}
+
+/// The remembered upstreams, newest first. A broken file is reported in `error`, never thrown: the form above
+/// it still works.
+pub fn read_upstream_history(paths: &AppPaths) -> UpstreamHistoryDto {
+    let path = history_path(paths).display().to_string();
+    match read_history(paths) {
+        Ok(entries) => UpstreamHistoryDto { path, entries, error: String::new() },
+        Err(error) => UpstreamHistoryDto { path, entries: Vec::new(), error },
+    }
+}
+
+/// Record an endpoint that is now in force. Called **after** the switch was verified, so a failed switch never
+/// rewrites the history to look like it happened.
+pub fn record_upstream_history(
+    paths: &AppPaths,
+    kind: &str,
+    host: &str,
+    port: u16,
+    label: &str,
+) -> Result<(), String> {
+    let mut entries = read_history(paths).unwrap_or_default();
+    push_history(
+        &mut entries,
+        UpstreamHistoryEntry {
+            kind: kind.to_string(),
+            host: host.to_string(),
+            port,
+            label: label.trim().to_string(),
+            last_used_at: local_stamp(),
+        },
+    );
+    write_history(paths, &entries).map(|_| ())
+}
+
+/// Forget one endpoint — the `×` on a history row.
+pub fn remove_upstream_history(
+    paths: &AppPaths,
+    kind: &str,
+    host: &str,
+    port: u16,
+) -> Result<UpstreamHistoryDto, String> {
+    let key = (
+        kind.trim().to_ascii_lowercase(),
+        host.trim().to_ascii_lowercase(),
+        port,
+    );
+    let mut entries = read_history(paths)?;
+    entries.retain(|item| history_key(item) != key);
+    let path = write_history(paths, &entries)?;
+    Ok(UpstreamHistoryDto { path, entries, error: String::new() })
 }
 
 // ---------------------------------------------------------------------------
@@ -1182,6 +1385,8 @@ fn live_client(paths: &AppPaths) -> Result<Option<ControllerClient>, String> {
     }
 }
 
+/// The controller's current `/configs` view, for the reports that stay `pending`: a write the service applies
+/// on its next render still benefits from saying whether the controller can be reached at all.
 fn live_snapshot(paths: &AppPaths) -> Result<Option<Value>, String> {
     match live_client(paths)? {
         Some(client) => match client.get_configs() {
@@ -1190,6 +1395,86 @@ fn live_snapshot(paths: &AppPaths) -> Result<Option<Value>, String> {
         },
         None => Ok(None),
     }
+}
+
+/// Render the live config, hot-reload the core and **prove** it took the new file: steps 2–5 of the pipeline,
+/// shared by the upstream writes.
+///
+/// `written` is the config path this call already wrote and `subject` names what changed (`upstream`), so a
+/// failure can say exactly which step refused and that the previous value is still active. Nothing here
+/// restarts the service: an error stays an error.
+fn render_reload_verify(
+    paths: &AppPaths,
+    written: &str,
+    subject: &str,
+) -> Result<(Vec<String>, String), String> {
+    let cfg = read_config(paths)?;
+    let setup = render::render_for(paths, &cfg).map_err(|err| {
+        format!(
+            "Wrote {written}, but rendering config.generated.yaml for the new {subject} failed: {err}. The previous {subject} is still active; the service was not restarted."
+        )
+    })?;
+    let generated = setup.target.clone();
+    setup.commit().map_err(|err| {
+        format!(
+            "Wrote {written}, but the rendered result could not be written to {}: {err}. The previous {subject} is still active; the service was not restarted. If you see access denied, run this program as administrator (the file only allows SYSTEM and Administrators to write).",
+            generated.display()
+        )
+    })?;
+
+    let yaml = std::fs::read_to_string(&generated).map_err(|err| {
+        format!("rendered {}, but the read-back could not be done: {err}", generated.display())
+    })?;
+    let mut expect = vec![expectation("mode", json!(LIVE_MODE))];
+    let mut verified = vec![format!("mode={LIVE_MODE}")];
+    match rendered::interface_name(&yaml) {
+        Some(name) => {
+            expect.push(expectation("interface-name", json!(name)));
+            verified.push(format!("interface-name={name}"));
+        }
+        None => verified.push("interface-name is not declared in the rendered config".to_string()),
+    }
+
+    let client = match live_client(paths) {
+        Ok(Some(client)) => client,
+        Ok(None) => {
+            return Err(format!(
+                "Wrote {written} and rendered {}, but the controller record is unavailable: the new {subject} cannot be verified, so it counts as not applied (the service was not restarted).",
+                generated.display()
+            ))
+        }
+        Err(detail) => {
+            return Err(format!(
+                "Wrote {written} and rendered {}, but the controller record could not be used: {detail} (the service was not restarted).",
+                generated.display()
+            ))
+        }
+    };
+
+    let snapshot = client.reload_configs(&generated, &expect).map_err(|err| {
+        format!(
+            "Wrote {written} and rendered {}, but the hot-reload read-back failed: {err}. The previous {subject} is still active; the service was not restarted.",
+            generated.display()
+        )
+    })?;
+
+    // New dials follow the new file; the sockets that were opened through the old upstream would otherwise
+    // keep it alive. A failure here is a warning, not a failed switch: the reload already took effect.
+    let cleared = match client.close_all_connections() {
+        Ok(()) => "old connections cleared".to_string(),
+        Err(err) => format!(
+            "old connections could not be cleared ({err}); long-lived ones keep the previous path until they close"
+        ),
+    };
+
+    let mut detail = format!(
+        "rendered and hot-reloaded in rule mode · {cleared} · controller verified {}",
+        describe_live(&snapshot)
+    );
+    if !setup.rendered.warnings.is_empty() {
+        detail.push_str(&format!(" · render warnings: {}", setup.rendered.warnings.join("; ")));
+    }
+    Ok((verified, detail))
 }
 
 fn read_value(paths: &AppPaths) -> Result<Value, String> {
@@ -1461,7 +1746,7 @@ mod tests {
     }
 
     #[test]
-    fn save_upstream_parses_fallbacks_and_stays_pending() {
+    fn save_upstream_renders_reloads_and_verifies_instead_of_stopping_at_pending() {
         let root = TempRoot::new("upstream");
         let core = MockCore::start(live_state());
         core.write_record(root.path());
@@ -1473,14 +1758,27 @@ mod tests {
             fallbacks: vec!["socks5 127.0.0.1:1080".to_string(), "127.0.0.1:1081".to_string()],
             auto_detect: true,
         };
-        let report = save_upstream(&paths, &edit).expect("written");
-        assert_eq!(report.live_state, LIVE_PENDING, "upstream is not a /configs field");
+        let report = save_upstream(&paths, &edit).expect("written, rendered, reloaded and verified");
+        assert_eq!(report.live_state, LIVE_VERIFIED, "the upstream write is a live change now: {}", report.live_detail);
+        assert!(report.pending.is_empty(), "nothing is left waiting for the service: {report:?}");
+        assert!(report.changed.contains(&"upstream.port".to_string()), "{report:?}");
+        assert!(report.verified.contains(&"upstream=socks5 127.0.0.1:11808".to_string()), "{report:?}");
         assert!(
-            report.live_detail.contains(&format!("interface-name={}", pinned_adapter())),
-            "{}",
-            report.live_detail
+            report.verified.contains(&format!("interface-name={}", pinned_adapter())),
+            "the read-back is what makes this a switch: {report:?}"
         );
-        assert!(report.pending.iter().any(|item| item.contains("config.generated.yaml")));
+
+        // The pipeline really ran: the rendered file carries the new endpoint, `PUT /configs?force=true` was
+        // hit with it, and the sockets opened through the previous upstream were dropped.
+        let generated = std::fs::read_to_string(paths.generated_config()).expect("generated");
+        assert!(generated.contains("port: 11808"), "{generated}");
+        assert!(core.reloads() >= 1, "PUT /configs?force=true was called");
+        assert!(
+            core.last_reload()["path"].as_str().unwrap_or_default().ends_with("config.generated.yaml"),
+            "{}",
+            core.last_reload()
+        );
+        assert_eq!(core.closes(), 1, "DELETE /connections dropped the old upstream's sockets");
 
         let value: Value =
             serde_json::from_str(&std::fs::read_to_string(paths.config_file()).expect("config"))
@@ -1490,11 +1788,133 @@ mod tests {
         assert_eq!(value["upstream"]["fallbacks"][1]["port"], json!(1081));
         assert_eq!(value["upstream"]["auto_detect"], json!(true));
 
+        // The endpoint that just took effect is remembered, newest first, without any credential.
+        let history = read_upstream_history(&paths);
+        assert!(history.error.is_empty(), "{}", history.error);
+        assert_eq!(history.entries.len(), 1, "{history:?}");
+        assert_eq!((history.entries[0].port, history.entries[0].kind.as_str()), (11808, "socks5"));
+        let stored = std::fs::read_to_string(root.path().join("data").join("upstream-history.json"))
+            .expect("history file");
+        assert!(!stored.contains(MOCK_LAB_SECRET), "{stored}");
+        assert!(!stored.contains("password"), "no credential belongs in the history: {stored}");
+
         let broken = UpstreamEdit {
             fallbacks: vec!["socks5 127.0.0.1".to_string()],
             ..edit
         };
         assert!(save_upstream(&paths, &broken).expect_err("no port").contains("no port"));
+    }
+
+    #[test]
+    fn a_switch_without_a_controller_record_says_what_it_wrote_and_claims_nothing() {
+        // No `data\controller.json`: the reload cannot be verified, so the switch must fail loudly instead of
+        // reporting a `pending` success the user would read as "done".
+        let root = TempRoot::new("switch-nocore");
+        let paths = AppPaths::from_root(root.path());
+        let error = switch_upstream(&paths, "socks5", "127.0.0.1", 57777, "xray.exe")
+            .expect_err("unverifiable");
+        assert!(error.contains("controller record is unavailable"), "{error}");
+        assert!(error.contains("service was not restarted"), "{error}");
+        // It says what it wrote, so the operator can finish the job by hand.
+        assert!(error.contains("localegress.json"), "{error}");
+        assert!(error.contains("config.generated.yaml"), "{error}");
+        // The file keeps the new endpoint (a failed apply is visible, not rolled back) and the history stays
+        // empty: an unverified switch must never look like it happened.
+        let text = std::fs::read_to_string(paths.config_file()).expect("config");
+        assert!(text.contains("57777"), "{text}");
+        assert!(read_upstream_history(&paths).entries.is_empty());
+    }
+
+    #[test]
+    fn switch_upstream_moves_the_live_endpoint_and_keeps_the_failover_plan() {
+        let root = TempRoot::with_config(
+            "switch",
+            r#"{"version":1,"upstream":{"type":"socks5","host":"127.0.0.1","port":11808,
+                "auto_detect":true,"fallbacks":[{"type":"socks5","host":"127.0.0.1","port":1080}]}}"#,
+        );
+        let core = MockCore::start(live_state());
+        core.write_record(root.path());
+        let paths = AppPaths::from_root(root.path());
+
+        let report = switch_upstream(&paths, "socks5", "127.0.0.1", 57777, "xray.exe")
+            .expect("switched and verified");
+        assert_eq!(report.live_state, LIVE_VERIFIED);
+        assert_eq!(report.changed, vec!["upstream.port".to_string()], "{report:?}");
+        assert!(core.reloads() >= 1);
+        assert_eq!(core.closes(), 1);
+
+        let value: Value =
+            serde_json::from_str(&std::fs::read_to_string(paths.config_file()).expect("config"))
+                .expect("json");
+        assert_eq!(value["upstream"]["port"], json!(57777));
+        assert_eq!(
+            value["upstream"]["fallbacks"].as_array().map(Vec::len),
+            Some(1),
+            "switching upstream must not forget the failover list"
+        );
+        assert_eq!(value["upstream"]["auto_detect"], json!(true));
+
+        let history = read_upstream_history(&paths);
+        assert_eq!(history.entries.len(), 1, "{history:?}");
+        assert_eq!(history.entries[0].port, 57777);
+        assert_eq!(history.entries[0].label, "xray.exe");
+
+        // The `x` on the row forgets exactly that endpoint.
+        let after = remove_upstream_history(&paths, "socks5", "127.0.0.1", 57777).expect("removed");
+        assert!(after.entries.is_empty(), "{after:?}");
+        assert!(read_upstream_history(&paths).entries.is_empty());
+    }
+
+    #[test]
+    fn history_keeps_the_newest_ten_endpoints_once_each() {
+        let mut entries = Vec::new();
+        for port in 1..=12u16 {
+            push_history(
+                &mut entries,
+                UpstreamHistoryEntry {
+                    kind: "socks5".to_string(),
+                    host: "127.0.0.1".to_string(),
+                    port,
+                    label: format!("p{port}"),
+                    last_used_at: format!("2026-12-22 00:00:{port:02}"),
+                },
+            );
+        }
+        assert_eq!(entries.len(), HISTORY_MAX, "the cap holds");
+        assert_eq!(entries[0].port, 12, "newest first");
+        assert_eq!(entries[0].last_used_at, "2026-12-22 00:00:12");
+        assert!(entries.iter().all(|item| item.port > 2), "the oldest rows fell off: {entries:?}");
+
+        // Re-using one endpoint moves its row to the front instead of adding a duplicate, and keeps the label
+        // recorded the first time (a switch from the list carries none).
+        push_history(
+            &mut entries,
+            UpstreamHistoryEntry {
+                kind: "socks5".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: 5,
+                label: String::new(),
+                last_used_at: "2026-12-22 01:00:00".to_string(),
+            },
+        );
+        assert_eq!(entries.len(), HISTORY_MAX, "no duplicate row: {entries:?}");
+        assert_eq!(entries[0].port, 5);
+        assert_eq!(entries[0].label, "p5", "the name survives a label-less re-use");
+        assert_eq!(entries.iter().filter(|item| item.port == 5).count(), 1);
+
+        // The kind is part of the identity: the same socket spoken to differently is a different endpoint.
+        push_history(
+            &mut entries,
+            UpstreamHistoryEntry {
+                kind: "http".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: 5,
+                label: String::new(),
+                last_used_at: "2026-12-22 02:00:00".to_string(),
+            },
+        );
+        assert_eq!(entries.len(), HISTORY_MAX);
+        assert_eq!(entries.iter().filter(|item| item.port == 5).count(), 2, "{entries:?}");
     }
 
     #[test]

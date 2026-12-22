@@ -43,8 +43,8 @@ impl TcpListenerInfo {
         self.address == "0.0.0.0" || self.address == "::"
     }
 
-    fn sort_key(&self) -> (u8, u16, &str) {
-        let rank = PINNED_PORTS
+    fn sort_key_with(&self, pinned: &[u16]) -> (u8, u16, &str) {
+        let rank = pinned
             .iter()
             .position(|port| *port == self.port)
             .map_or(u8::MAX, |index| index as u8);
@@ -52,9 +52,18 @@ impl TcpListenerInfo {
     }
 }
 
-/// Order in place: pinned ports first (`11808`, `9090`, `8899`), then by port, then by address.
+/// Order in place against a caller-supplied pin list: pinned ports first (in the order given), then by port,
+/// then by address.
+///
+/// The pin list is a parameter because the upstream port is configuration, not a constant: a user who moves
+/// the local proxy to another port must see *that* port pinned at the top, not `11808`.
+pub fn sort_listeners_with(items: &mut [TcpListenerInfo], pinned: &[u16]) {
+    items.sort_by(|a, b| a.sort_key_with(pinned).cmp(&b.sort_key_with(pinned)));
+}
+
+/// Order in place with the contract's default pins (`11808`, `9090`, `8899`).
 pub fn sort_listeners(items: &mut [TcpListenerInfo]) {
-    items.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+    sort_listeners_with(items, &PINNED_PORTS);
 }
 
 /// Every IPv4 and IPv6 listening socket, ordered as [`sort_listeners`] describes.

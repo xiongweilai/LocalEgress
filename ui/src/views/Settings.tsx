@@ -12,6 +12,7 @@ import {
   Toggle,
   monoInputClass,
 } from "../components/Primitives";
+import { FeedbackBar } from "../components/FeedbackBar";
 import type { Feedback } from "../App";
 
 interface Actions {
@@ -28,6 +29,7 @@ interface Actions {
     logKeep: number;
   }) => void;
   onReload: () => void;
+  onDismissFeedback: () => void;
 }
 
 export function Settings({ config, actions }: { config: ConfigDto | null; actions: Actions }) {
@@ -291,23 +293,7 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
         {dirty ? <span className="ml-1 text-[11px] text-warn">{t("common.unsaved")}</span> : null}
       </div>
 
-      {actions.feedback ? (
-        <div className="mt-3 flex items-start gap-2">
-          <span
-            className={[
-              "mt-[6px] inline-block h-[6px] w-[6px] shrink-0 rounded-full",
-              actions.feedback.tone === "ok"
-                ? "bg-ok"
-                : actions.feedback.tone === "bad"
-                  ? "bg-bad"
-                  : "bg-warn",
-            ].join(" ")}
-          />
-          <span className="text-[11.5px] leading-5 text-muted" title={actions.feedback.detail ?? actions.feedback.text}>
-            {actions.feedback.text}
-          </span>
-        </div>
-      ) : null}
+      <FeedbackBar feedback={actions.feedback} onDismiss={actions.onDismissFeedback} />
     </div>
   );
 }

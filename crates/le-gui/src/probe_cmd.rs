@@ -21,6 +21,12 @@ use serde::Serialize;
 pub const POSITIVE_TTL: Duration = Duration::from_secs(60);
 /// Every network step of an endpoint test is bounded by this.
 pub const TEST_TIMEOUT: Duration = Duration::from_secs(3);
+/// The shorter bound a detection sweep uses: a local proxy answers in single-digit milliseconds, a closed
+/// port refuses at once, so waiting the full test timeout per candidate would only stall the list.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(400);
+/// How many candidates a sweep actually dials. The listener table can hold hundreds of sockets, and the list
+/// exists to offer a choice, not to audit the machine.
+pub const PROBE_CANDIDATES_MAX: usize = 12;
 
 pub const KEY_PROXY: &str = "proxy";
 pub const KEY_DIRECT: &str = "direct";
@@ -230,6 +236,12 @@ pub struct LocalProxyDto {
     /// `proxy` when the image looks like a proxy, `port` when only the port is interesting.
     pub kind: &'static str,
     pub loopback: bool,
+    /// `socks5` | `http` once a handshake answered, empty when none did.
+    pub proto: String,
+    /// Round-trip of that handshake in milliseconds; 0 when nothing answered.
+    pub latency_ms: u64,
+    /// True only for a real SOCKS5 greeting or HTTP `CONNECT` reply — an open port alone is not a proxy.
+    pub ok: bool,
 }
 
 /// Keep the listeners worth showing: a well-known proxy port, or a proxy image, on loopback.
@@ -251,6 +263,9 @@ pub fn classify_local_proxies(table: &[TcpListenerInfo]) -> Vec<LocalProxyDto> {
                 pid: item.pid,
                 kind: if proxy_image { "proxy" } else { "port" },
                 loopback: item.address.starts_with("127.") || item.address == "::1",
+                proto: String::new(),
+                latency_ms: 0,
+                ok: false,
             })
         })
         .collect();
@@ -269,6 +284,52 @@ pub fn classify_local_proxies(table: &[TcpListenerInfo]) -> Vec<LocalProxyDto> {
             .then_with(|| left.port.cmp(&right.port))
     });
     out
+}
+
+/// Classify, then **prove** each candidate: an open port is not a proxy until a SOCKS5 greeting or an HTTP
+/// `CONNECT` reply comes back. The handshake is also the measurement — its round-trip is what the row shows,
+/// so "this one answers in 3 ms" is evidence rather than a guess.
+///
+/// The dials run in parallel under one short deadline: a dozen candidates that each waited the full endpoint
+/// test would freeze the view for seconds.
+pub fn probe_local_proxies(table: &[TcpListenerInfo]) -> Vec<LocalProxyDto> {
+    let mut rows = classify_local_proxies(table);
+    let probe_count = rows.len().min(PROBE_CANDIDATES_MAX);
+    let outcomes: Vec<(String, u64, bool)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = rows[..probe_count]
+            .iter()
+            .map(|row| scope.spawn(move || handshake(&row.address, row.port)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap_or_default())
+            .collect()
+    });
+    for (row, (proto, latency, ok)) in rows.iter_mut().zip(outcomes) {
+        row.proto = proto;
+        row.latency_ms = latency;
+        row.ok = ok;
+    }
+    rows
+}
+
+/// Try SOCKS5 first (what the upstream usually speaks), then HTTP. Returns `(proto, latency_ms, ok)`.
+fn handshake(address: &str, port: u16) -> (String, u64, bool) {
+    // A wildcard row is reachable through loopback; dialling `0.0.0.0` is not a destination.
+    let host = match address {
+        "0.0.0.0" | "::" | "" => "127.0.0.1",
+        other => other,
+    };
+    for proto in ["socks5", "http"] {
+        let started = Instant::now();
+        let answered = test_endpoint_with(proto, host, port, HANDSHAKE_TIMEOUT)
+            .map(|report| report.ok)
+            .unwrap_or(false);
+        if answered {
+            return (proto.to_string(), elapsed_millis(started), true);
+        }
+    }
+    (String::new(), 0, false)
 }
 
 fn looks_like_proxy(process: &str) -> bool {
@@ -292,6 +353,16 @@ pub struct EndpointTestDto {
 /// Connect to `host:port` and prove the protocol answers. `socks5` performs the greeting and a CONNECT;
 /// `http` sends a `CONNECT` and accepts any status line as proof of an HTTP proxy.
 pub fn test_endpoint(kind: &str, host: &str, port: u16) -> Result<EndpointTestDto, String> {
+    test_endpoint_with(kind, host, port, TEST_TIMEOUT)
+}
+
+/// The same test under a caller-chosen deadline — the detection sweep uses a much shorter one.
+fn test_endpoint_with(
+    kind: &str,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<EndpointTestDto, String> {
     let kind = kind.trim().to_ascii_lowercase();
     if kind != "socks5" && kind != "http" {
         return Err("protocol must be socks5 or http".to_string());
@@ -307,8 +378,7 @@ pub fn test_endpoint(kind: &str, host: &str, port: u16) -> Result<EndpointTestDt
     match kind.as_str() {
         "socks5" => {
             let proxy = probe::resolve(host, port).map_err(|err| err.to_string())?;
-            probe::socks5_greeting(proxy, started + TEST_TIMEOUT)
-                .map_err(|err| err.to_string())?;
+            probe::socks5_greeting(proxy, started + timeout).map_err(|err| err.to_string())?;
             Ok(EndpointTestDto {
                 ok: true,
                 millis: elapsed_millis(started),
@@ -317,7 +387,7 @@ pub fn test_endpoint(kind: &str, host: &str, port: u16) -> Result<EndpointTestDt
         }
         _ => {
             let address = probe::resolve(host, port).map_err(|err| err.to_string())?;
-            let detail = http_proxy_ping(address, started + TEST_TIMEOUT)?;
+            let detail = http_proxy_ping(address, started + timeout)?;
             Ok(EndpointTestDto { ok: true, millis: elapsed_millis(started), detail })
         }
     }
@@ -479,6 +549,46 @@ mod tests {
         assert_eq!(found[1].kind, "port");
         assert_eq!(found[2].port, 7890);
         assert_eq!(found[2].process, "clash-verge.exe");
+    }
+
+    #[test]
+    fn a_detected_row_carries_the_handshake_protocol_and_latency() {
+        // A real SOCKS5 greeting: the sweep must report `socks5` and a measured round-trip, not just "open".
+        let socks = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let socks_port = socks.local_addr().expect("addr").port();
+        thread::spawn(move || {
+            for incoming in socks.incoming() {
+                let Ok(mut stream) = incoming else { return };
+                let mut greeting = [0u8; 3];
+                let _ = stream.read_exact(&mut greeting);
+                let _ = stream.write_all(&[0x05, 0x00]);
+                let mut head = [0u8; 5];
+                let _ = stream.read_exact(&mut head);
+                let _ = stream.write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+            }
+        });
+
+        // A port that is closed by the time the sweep dials it: classified (a well-known proxy port) but no
+        // handshake, so the row must stay honest about that.
+        let closed_port = {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            drop(listener);
+            port
+        };
+
+        let rows = probe_local_proxies(&[
+            row(socks_port, "127.0.0.1", "xray.exe", 910),
+            row(closed_port, "127.0.0.1", "xray.exe", 911),
+        ]);
+        assert_eq!(rows.len(), 2, "both candidates are kept: the sweep reports, it does not filter");
+        let live = rows.iter().find(|item| item.port == socks_port).expect("socks row");
+        assert!(live.ok, "{live:?}");
+        assert_eq!(live.proto, "socks5");
+        let dead = rows.iter().find(|item| item.port == closed_port).expect("closed row");
+        assert!(!dead.ok, "an open-then-closed port proves nothing");
+        assert!(dead.proto.is_empty());
+        assert_eq!(dead.latency_ms, 0);
     }
 
     #[test]

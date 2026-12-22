@@ -11,6 +11,7 @@ import type {
 import {
   countryTag,
   egressAdapter,
+  egressPath,
   formatRate,
   formatStamp,
   headline,
@@ -25,6 +26,7 @@ import { useI18n } from "../lib/i18n";
 import type { Translate } from "../lib/i18n";
 import { useRate } from "../lib/useRate";
 import { Dot, CodeTag, GhostButton, Metric, Segmented, Sparkline, Tag } from "../components/Primitives";
+import { FeedbackBar } from "../components/FeedbackBar";
 import type { Feedback } from "../App";
 
 interface Actions {
@@ -32,6 +34,7 @@ interface Actions {
   busy: string;
   onSetPreset: (preset: string) => void;
   onTogglePause: (paused: boolean) => void;
+  onDismissFeedback: () => void;
 }
 
 export function Overview({
@@ -66,7 +69,10 @@ export function Overview({
   const [copied, setCopied] = useState(false);
   const status = snapshot?.status;
   const present = snapshot?.statusPresent ?? false;
-  const head = headline({ present, status: status ?? emptyStatus() }, t);
+  // One answer for the headline and the Path card, so a healthy tunnel can never be labelled "direct" here
+  // while the headline says it is carrying traffic through the upstream.
+  const path = status ? egressPath(status, config) : "direct";
+  const head = headline({ present, status: status ?? emptyStatus() }, t, path);
   const egress = status ? egressAdapter(adapters, status) : null;
   const endpoint = status ? hotspotEndpoint(status, config?.hotspotProxyPort ?? 8899) : "";
   const rate = useRate(connections);
@@ -143,8 +149,12 @@ export function Overview({
         <Metric
           label={t("ov.path")}
           level="secondary"
-          value={status?.upstream ? t("ov.upstream") : t("ov.direct")}
-          note={status ? `${presetLabel(preset, t)} · ${upstreamLabel(status, t)}` : "—"}
+          value={path === "upstream" ? t("ov.upstream") : t("ov.direct")}
+          note={
+            status
+              ? `${presetLabel(preset, t)} · ${upstreamLabel(status, config, t)}`
+              : "—"
+          }
           title={status?.preset ? t("ov.preset", { name: status.preset }) : undefined}
         />
       </div>
@@ -207,14 +217,7 @@ export function Overview({
         {paused ? <Tag tone="warn">{t("ov.paused")}</Tag> : null}
       </div>
 
-      {actions.feedback ? (
-        <div className="mt-4 flex items-start gap-2">
-          <span className="mt-[5px]">
-            <Dot tone={actions.feedback.tone} size={6} />
-          </span>
-          <span className="text-[11.5px] leading-5 text-muted">{actions.feedback.text}</span>
-        </div>
-      ) : null}
+      <FeedbackBar feedback={actions.feedback} onDismiss={actions.onDismissFeedback} />
 
       {endpoint ? (
         <button

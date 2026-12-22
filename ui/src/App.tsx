@@ -32,21 +32,32 @@ export interface Feedback {
   detail?: string;
 }
 
-/** How a write report is announced: the honest state decides the dot, never the mere absence of a throw. */
+/**
+ * How a write report is announced: the honest state decides the dot, never the mere absence of a throw.
+ *
+ * The visible sentence is localized (`fb.verified` / `fb.pending` / `fb.unchanged`) plus the fields the
+ * controller echoed back; the English technical sentence from Rust rides along as the tooltip instead of
+ * being the only thing a Chinese user can read.
+ */
 export function feedbackOf(report: WriteReportDto, t: Translate): Feedback {
   const shown = report.pending.slice(0, 3).join("、");
   const more = report.pending.length > 3 ? t("common.andMore", { n: report.pending.length }) : "";
   const pending = report.pending.length > 0 ? t("common.pendingApply", { list: `${shown}${more}` }) : "";
-  const detail = report.pending.length > 3 ? report.pending.join("、") : undefined;
   const verified =
     report.verified.length > 0 ? t("common.verified", { list: report.verified.join(" ") }) : "";
-  if (report.liveState === "verified") {
-    return { tone: "ok", text: `${report.liveDetail}${verified}${pending}`, detail };
-  }
-  if (report.liveState === "pending") {
-    return { tone: "warn", text: `${report.liveDetail}${pending}`, detail };
-  }
-  return { tone: "warn", text: `${report.liveDetail}${pending}`, detail };
+  const summary =
+    report.liveState === "verified"
+      ? t("fb.verified")
+      : report.liveState === "unchanged"
+        ? t("fb.unchanged")
+        : t("fb.pending");
+  const tone: Feedback["tone"] =
+    report.liveState === "verified" ? "ok" : report.liveState === "pending" ? "warn" : "warn";
+  return {
+    tone,
+    text: `${summary}${verified}${pending}`,
+    detail: report.liveDetail || undefined,
+  };
 }
 
 export default function App() {
@@ -66,6 +77,8 @@ export default function App() {
   const [epoch, setEpoch] = useState(0);
   // The one modal: an action that interrupts traffic is announced before it runs, never after.
   const [confirm, setConfirm] = useState<ConfirmRequest | null>(null);
+  /** True while `switch_upstream` is pending: the card shows a spinner and refuses a second click. */
+  const [switchBusy, setSwitchBusy] = useState(false);
 
   const snapshotReader = useCallback(() => ipc.readSnapshot(), [epoch]);
   const { value: snapshot, error: snapshotError } = usePolled(snapshotReader, 1500);
@@ -148,6 +161,47 @@ export default function App() {
 
   const onSaveUpstream = (edit: UpstreamEditDto) =>
     runWrite("upstream", () => ipc.saveUpstream(edit));
+
+  /**
+   * One-click switch to a remembered upstream.
+   *
+   * The card states the exact endpoint, then the button's spinner is bound to the real command: nothing here
+   * resolves a timer. On success every poller is re-read (`epoch`) and the exit IP is re-probed with `force`,
+   * so the Overview and the listener table cannot be left showing the previous endpoint. On failure the
+   * spinner stops at once and the exact error is shown — the card is not closed over a lie.
+   */
+  const onSwitchUpstream = (target: { kind: string; host: string; port: number; label: string }) => {
+    const endpoint = `${target.kind} ${target.host}:${target.port}`;
+    setConfirm({
+      title: t("hist.confirmTitle", { endpoint }),
+      detail: t("hist.confirmDetail"),
+      confirmLabel: t("hist.confirm"),
+      busyLabel: t("hist.switching"),
+      holdOpen: true,
+      run: () => {
+        setSwitchBusy(true);
+        void (async () => {
+          try {
+            const report = await ipc.switchUpstream(
+              target.kind,
+              target.host,
+              target.port,
+              target.label,
+            );
+            setFeedback(feedbackOf(report, t));
+            setEpoch((value) => value + 1);
+            await refreshProbe(true);
+          } catch (err) {
+            setFeedback({ tone: "bad", text: ipc.errorText(err) });
+            setEpoch((value) => value + 1);
+          } finally {
+            setSwitchBusy(false);
+            setConfirm(null);
+          }
+        })();
+      },
+    });
+  };
 
   const onSaveSettings = (edit: SettingsEditDto) =>
     runWrite("settings", () => ipc.saveSettings(edit));
@@ -247,6 +301,14 @@ export default function App() {
     void ipc.openRoot().catch(() => undefined);
   };
 
+  // A success notice clears itself; an error or a warning waits for the `×`. A failure that disappears on its
+  // own is a failure nobody can act on.
+  useEffect(() => {
+    if (!feedback || feedback.tone !== "ok") return;
+    const timer = window.setTimeout(() => setFeedback(null), 6000);
+    return () => window.clearTimeout(timer);
+  }, [feedback]);
+
   const version = snapshot?.version ?? null;
   const subtitle = snapshot?.status.time
     ? formatStamp(snapshot.status.time)
@@ -262,12 +324,17 @@ export default function App() {
     onSaveUpstream,
     onSaveSettings,
     onReload,
+    onSwitchUpstream,
+    switching: switchBusy,
+    onDismissFeedback: () => setFeedback(null),
   };
 
   return (
     <div className="flex h-screen w-screen select-none flex-col overflow-hidden bg-sheet text-ink">
       <TitleBar subtitle={subtitle} />
-      {confirm ? <ConfirmDialog request={confirm} onCancel={() => setConfirm(null)} /> : null}
+      {confirm ? (
+        <ConfirmDialog request={confirm} busy={switchBusy} onCancel={() => setConfirm(null)} />
+      ) : null}
       <div className="flex min-h-0 flex-1">
         <Sidebar active={view} onSelect={setView} root={snapshot?.root ?? ""} version={version} />
         <main className="min-w-0 flex-1 overflow-y-auto">
@@ -294,6 +361,7 @@ export default function App() {
                 listeners={listeners ?? []}
                 snapshot={snapshot}
                 listenerError={listenersError}
+                reloadSignal={epoch}
                 actions={actions}
               />
             ) : null}

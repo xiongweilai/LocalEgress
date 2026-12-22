@@ -198,6 +198,31 @@ export interface LocalProxyDto {
   /** `proxy` when the image looks like a proxy, `port` when only the port is interesting. */
   kind: string;
   loopback: boolean;
+  /** `socks5` | `http` once a handshake answered; empty when none did. */
+  proto: string;
+  /** Round-trip of that handshake in milliseconds; 0 when nothing answered. */
+  latencyMs: number;
+  /** True only for a real SOCKS5 greeting or HTTP CONNECT reply — an open port alone is not a proxy. */
+  ok: boolean;
+}
+
+/** One remembered upstream. There is no credential field here, by design. */
+export interface UpstreamHistoryEntry {
+  /** `socks5` | `http` */
+  kind: string;
+  host: string;
+  port: number;
+  /** A display name (`xray.exe`), empty when nothing named it. */
+  label: string;
+  lastUsedAt: string;
+}
+
+export interface UpstreamHistoryDto {
+  path: string;
+  /** Newest first, at most 10, deduplicated by `kind + host + port`. */
+  entries: UpstreamHistoryEntry[];
+  /** Non-empty when the file exists but could not be read. */
+  error: string;
 }
 
 export interface EndpointTestDto {
@@ -345,6 +370,19 @@ export const testUpstream = (proto: string, host: string, port: number) =>
 
 export const saveUpstream = (edit: UpstreamEditDto) =>
   invoke<WriteReportDto>("save_upstream", { edit });
+
+/**
+ * Switch the live upstream to one endpoint and wait for the verified reload.
+ *
+ * The resolve is the proof: the command only returns after `PUT /configs?force=true` **and** the `GET /configs`
+ * read-back agreed. A rejected promise is the real error text from Rust.
+ */
+export const switchUpstream = (kind: string, host: string, port: number, label: string) =>
+  invoke<WriteReportDto>("switch_upstream", { kind, host, port, label });
+
+export const readUpstreamHistory = () => invoke<UpstreamHistoryDto>("read_upstream_history");
+export const removeUpstreamHistory = (kind: string, host: string, port: number) =>
+  invoke<UpstreamHistoryDto>("remove_upstream_history", { kind, host, port });
 export const saveSettings = (edit: SettingsEditDto) =>
   invoke<WriteReportDto>("save_settings", { edit });
 export const setPreset = (preset: string) => invoke<WriteReportDto>("set_preset", { preset });

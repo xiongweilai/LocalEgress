@@ -40,20 +40,21 @@ pub struct ListenerDto {
     pub pid: u32,
     /// Empty when the pid could not be resolved to an image name.
     pub process: String,
-    /// 11808 / 9090 / 8899 — the ports this product cares about.
+    /// A port this product pins to the top of the table — the live upstream, the controller, the hotspot.
     pub pinned: bool,
     /// Bound to every interface, which the contract forbids for the hotspot proxy.
     pub wildcard: bool,
 }
 
 impl ListenerDto {
-    pub fn from_core(info: &TcpListenerInfo) -> Self {
+    /// Build the row against the *live* pin list, so a moved upstream port stays pinned.
+    pub fn from_core(info: &TcpListenerInfo, pinned: &[u16]) -> Self {
         Self {
             address: info.address.clone(),
             port: info.port,
             pid: info.pid,
             process: info.process.clone().unwrap_or_default(),
-            pinned: le_core::win::listeners::PINNED_PORTS.contains(&info.port),
+            pinned: pinned.contains(&info.port),
             wildcard: info.is_wildcard(),
         }
     }

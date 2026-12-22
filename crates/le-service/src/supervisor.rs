@@ -158,7 +158,7 @@ impl Supervisor {
 
         let mut hotspot = HotspotRuntime::new(&paths, &settings, &logs);
         let mut live = LiveState::new(&settings);
-        live.observe(&settings, &mut status);
+        live.observe(&paths, &settings, &mut status);
         self.publish(&paths, &mut status, &logs);
 
         let mut core = self.start_core(&paths, &mut status, &logs);
@@ -235,7 +235,12 @@ impl Supervisor {
             if Instant::now() >= next_tick {
                 // The live facts first, the hotspot second: yielding the tunnel is what sets `adapter` to
                 // false in hotspot mode, and an observation taken afterwards must not argue with it.
-                live.observe(&settings, &mut status);
+                if live.observe(&paths, &settings, &mut status) {
+                    logs.guard(&format!(
+                        "config/localegress.json changed on disk; live state re-read: preset {}, upstream {}",
+                        status.preset, status.active_upstream
+                    ));
+                }
                 hotspot.tick(&mut status, &logs);
                 self.publish(&paths, &mut status, &logs);
                 next_tick = Instant::now() + self.cfg.tick;
@@ -460,6 +465,24 @@ struct LiveState {
     /// Cached upstream socket, so a host name is not resolved on every beat.
     upstream_addr: Option<SocketAddr>,
     upstream_at: Option<Instant>,
+    /// Fingerprint of `config/localegress.json` at the last read.
+    ///
+    /// The GUI hot-reloads by rewriting that file; before this, the supervisor kept reporting the upstream it
+    /// booted with, so `activeUpstream` could stay on a port that nothing listened on any more.
+    config_stamp: Option<ConfigStamp>,
+}
+
+/// Cheap identity of a file: `(mtime, length)`. Both move on every atomic write, so a rewrite is never missed
+/// and an untouched file never triggers a re-read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConfigStamp {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+}
+
+fn config_stamp(path: &Path) -> Option<ConfigStamp> {
+    let meta = fs::metadata(path).ok()?;
+    Some(ConfigStamp { modified: meta.modified().ok(), len: meta.len() })
 }
 
 /// `socks5 127.0.0.1:11808` — the same shape the C# build wrote into `activeUpstream`.
@@ -502,11 +525,59 @@ impl LiveState {
             outbound_at: None,
             upstream_addr: None,
             upstream_at: None,
+            config_stamp: None,
         }
     }
 
+    /// Re-read `config/localegress.json` when it changed on disk. Returns true when new values were adopted.
+    ///
+    /// This is what makes a GUI hot-reload visible in the heartbeat: the GUI rewrites the file and pushes the
+    /// rendered YAML to the core, and the supervisor has to follow, or `status.json` keeps naming the endpoint
+    /// the service started with.
+    fn refresh(&mut self, paths: &AppPaths) -> bool {
+        let path = paths.config_file();
+        let stamp = config_stamp(&path);
+        // `None` means the file is gone (or unreadable); record that and keep the loaded values rather than
+        // blanking the live state on a transient sharing violation.
+        if stamp.is_none() {
+            self.config_stamp = None;
+            return false;
+        }
+        if stamp == self.config_stamp {
+            return false;
+        }
+        let Some(cfg) = fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| LocalEgressConfig::from_json(&text).ok())
+        else {
+            // A file caught mid-write (older builds, hand edits) is not a reason to forget the live facts.
+            self.config_stamp = stamp;
+            return false;
+        };
+        let upstream = UpstreamName::from_config(&cfg);
+        let upstream_changed = upstream != self.upstream;
+        self.tun_name = cfg.tun.adapter_name.clone();
+        self.preset = cfg.rules.preset.as_str().to_string();
+        self.upstream = upstream;
+        if upstream_changed {
+            // The cached socket belongs to the endpoint that was replaced.
+            self.upstream_addr = None;
+            self.upstream_at = None;
+        }
+        self.config_stamp = stamp;
+        true
+    }
+
     /// Refresh the five fields. Called once per heartbeat, before the hotspot tick owns `adapter`.
-    fn observe(&mut self, settings: &LocalEgressConfig, status: &mut StatusSnapshot) {
+    ///
+    /// Returns true when `config/localegress.json` had been rewritten since the previous beat.
+    fn observe(
+        &mut self,
+        paths: &AppPaths,
+        settings: &LocalEgressConfig,
+        status: &mut StatusSnapshot,
+    ) -> bool {
+        let reloaded = self.refresh(paths);
         status.preset = self.preset.clone();
         status.active_upstream = self.upstream.label();
         status.adapter = self.tunnel_is_up();
@@ -527,6 +598,7 @@ impl LiveState {
         status.outbound_interface = self.outbound.clone();
 
         status.upstream = self.upstream_answers(now);
+        reloaded
     }
 
     fn tunnel_is_up(&self) -> bool {
@@ -811,10 +883,9 @@ mod tests {
         cfg.upstream.port = 1;
         let mut live = LiveState::new(&cfg);
         let mut status = StatusSnapshot::default();
+        let paths = AppPaths::from_root(lab("live-fields"));
 
-        live.observe(&cfg, &mut status);
-
-        assert_eq!(status.preset, cfg.rules.preset.as_str(), "preset comes from the loaded config");
+        live.observe(&paths, &cfg, &mut status);
         assert_eq!(
             status.active_upstream,
             format!("{} {}:{}", cfg.upstream.kind.as_str(), cfg.upstream.host, cfg.upstream.port)
@@ -835,11 +906,54 @@ mod tests {
         cfg.upstream.port = port;
         let mut live = LiveState::new(&cfg);
         let mut status = StatusSnapshot::default();
+        let paths = AppPaths::from_root(lab("live-reachable"));
 
-        live.observe(&cfg, &mut status);
+        live.observe(&paths, &cfg, &mut status);
 
         assert!(status.upstream, "a listening socket must read as reachable");
         drop(listener);
+    }
+
+    /// The GUI hot-reloads by rewriting `config/localegress.json`. Before this, `LiveState` kept the config it
+    /// booted with, so `activeUpstream` stayed on the old endpoint forever — the Overview card then disagreed
+    /// with what the core was actually doing.
+    #[test]
+    fn a_hot_reloaded_config_replaces_the_upstream_the_service_booted_with() {
+        let root = lab("hot-upstream");
+        let paths = AppPaths::from_root(root.clone());
+        fs::create_dir_all(root.join("config")).expect("config dir");
+        atomic_write(
+            &paths.config_file(),
+            br#"{"version":1,"upstream":{"type":"socks5","host":"127.0.0.1","port":11808}}"#,
+        )
+        .expect("boot config");
+
+        let booted = LocalEgressConfig::default();
+        let mut live = LiveState::new(&booted);
+        let mut status = StatusSnapshot::default();
+        assert!(live.observe(&paths, &booted, &mut status), "the first beat adopts the file on disk");
+        assert_eq!(status.active_upstream, "socks5 127.0.0.1:11808");
+
+        // No change, no re-read: the stamp is what makes the 2 s heartbeat cheap.
+        assert!(!live.observe(&paths, &booted, &mut status));
+
+        // The window switched upstream. A distinct length keeps the change visible even on a coarse clock.
+        atomic_write(
+            &paths.config_file(),
+            br#"{"version":1,"upstream":{"type":"http","host":"127.0.0.1","port":57777}}"#,
+        )
+        .expect("hot-reloaded config");
+        assert!(live.observe(&paths, &booted, &mut status), "the rewrite must be noticed");
+        assert_eq!(
+            status.active_upstream, "http 127.0.0.1:57777",
+            "the heartbeat reports the endpoint the file names now, not the one it booted with"
+        );
+
+        // A garbage file (an older build's write, a hand edit) must not blank the live facts.
+        atomic_write(&paths.config_file(), b"{ not json").expect("broken config");
+        assert!(!live.observe(&paths, &booted, &mut status));
+        assert_eq!(status.active_upstream, "http 127.0.0.1:57777");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 /** Display derivations. Pure functions only, so a wrong sentence is a visible bug, not a hidden state. */
-import type { AdapterDto, AdaptersDto, StatusSnapshot } from "./ipc";
+import type { AdapterDto, AdaptersDto, ConfigDto, StatusSnapshot } from "./ipc";
 import type { Translate } from "./i18n";
 
 export type Tone = "ok" | "warn" | "bad" | "idle";
@@ -18,18 +18,21 @@ export function headline(
     status: StatusSnapshot;
   },
   t: Translate,
+  /** The path the Overview already derived; absent means `status.upstream` decides. */
+  path?: "upstream" | "direct",
 ): { tone: Tone; text: string } {
   const { present, status } = input;
   if (!present) return { tone: "idle", text: t("head.noSnapshot") };
   if (status.recoveryBlocked) return { tone: "warn", text: t("head.recoveryBlocked") };
   if (status.service === "recovery-required") return { tone: "warn", text: t("head.waitingRecovery") };
   if (status.service === "stopped") return { tone: "idle", text: t("head.serviceStopped") };
-  const path = status.upstream ? t("head.upstreamRelay") : t("head.cnDirect");
+  const route = path ?? (status.upstream ? "upstream" : "direct");
+  const routeLabel = route === "upstream" ? t("head.upstreamRelay") : t("head.cnDirect");
   if (status.leasePhase.toUpperCase() === "ACTIVE") {
-    return { tone: "ok", text: t("head.carrying", { path }) };
+    return { tone: "ok", text: t("head.carrying", { path: routeLabel }) };
   }
-  if (status.service === "starting") return { tone: "idle", text: t("head.starting", { path }) };
-  return { tone: "idle", text: path };
+  if (status.service === "starting") return { tone: "idle", text: t("head.starting", { path: routeLabel }) };
+  return { tone: "idle", text: routeLabel };
 }
 
 /** Eight characters is enough to tell two leases apart on screen; the full id stays in the tooltip. */
@@ -64,9 +67,52 @@ export function withPrefix(adapter: AdapterDto | null): string {
   return `${adapter.ipv4}/${adapter.prefixLen}`;
 }
 
-export function upstreamLabel(status: StatusSnapshot, t: Translate): string {
-  if (status.activeUpstream.length > 0) return status.activeUpstream;
+/**
+ * The upstream the config names, as `kind host:port`. Empty when the config was not read.
+ *
+ * This is the fallback for `activeUpstream`, not a second opinion: `status.json` is written by the service from
+ * the same file, so the two agree after a hot-reload (the supervisor re-reads the file for exactly this).
+ */
+export function configuredUpstream(config: ConfigDto | null): string {
+  if (!config || !config.present) return "";
+  const host = config.upstreamHost.trim();
+  if (host.length === 0 || config.upstreamPort <= 0) return "";
+  return `${config.upstreamKind || "socks5"} ${host}:${config.upstreamPort}`;
+}
+
+/** The endpoint traffic actually leaves through: `status.activeUpstream` first, the config second. */
+export function upstreamLabel(
+  status: StatusSnapshot,
+  config: ConfigDto | null,
+  t: Translate,
+): string {
+  const named = status.activeUpstream.trim();
+  if (named.length > 0) return named;
+  const configured = configuredUpstream(config);
+  if (configured.length > 0) return configured;
   return status.upstream ? t("derive.online") : t("derive.notRecorded");
+}
+
+/**
+ * Whether the path is the upstream or direct — one answer for the headline and the Path card, so the two
+ * cannot disagree.
+ *
+ * `status.upstream` is the service's own TCP check of the endpoint it names, and it decides. The second
+ * branch covers the case the trial hit: a healthy tunnel on a preset that keeps the proxy group, with the named
+ * endpoint equal to the configured one, where only the 300 ms socket probe failed. Calling that "direct" is
+ * what made the card contradict traffic that was demonstrably leaving through the upstream.
+ */
+export function egressPath(
+  status: StatusSnapshot,
+  config: ConfigDto | null,
+): "upstream" | "direct" {
+  if (status.upstream) return "upstream";
+  const named = status.activeUpstream.trim();
+  const configured = configuredUpstream(config);
+  if (status.health && status.adapter && named.length > 0 && named === configured) {
+    return "upstream";
+  }
+  return "direct";
 }
 
 /** `192.168.137.1:8899` from the snapshot, or the configured port when the listener is closed. */

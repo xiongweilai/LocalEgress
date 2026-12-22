@@ -94,11 +94,25 @@ pub fn read_version(state: State<'_, AppState>) -> VersionDto {
     }
 }
 
+/// The listening table, with the three ports this product owns pinned to the top.
+///
+/// The pin list is read from the config, not from a constant: `11808` is only the reference installation's
+/// upstream, and a user who moves the local proxy to another port must see that port pinned (and labelled as
+/// the upstream) instead of a hardcoded `11808` that is not even listening.
+pub fn pinned_ports(paths: &AppPaths) -> [u16; 3] {
+    let cfg = std::fs::read_to_string(paths.config_file())
+        .ok()
+        .and_then(|text| LocalEgressConfig::from_json(&text).ok())
+        .unwrap_or_default();
+    [cfg.upstream.port, cfg.controller.port, cfg.supervisor.hotspot_proxy_port]
+}
+
 #[tauri::command]
-pub fn list_listeners() -> Result<Vec<ListenerDto>, String> {
+pub fn list_listeners(state: State<'_, AppState>) -> Result<Vec<ListenerDto>, String> {
+    let pinned = pinned_ports(&state.paths);
     let mut table = listeners::list_tcp_listeners().map_err(|err| err.to_string())?;
-    listeners::sort_listeners(&mut table);
-    Ok(table.iter().map(ListenerDto::from_core).collect())
+    listeners::sort_listeners_with(&mut table, &pinned);
+    Ok(table.iter().map(|info| ListenerDto::from_core(info, &pinned)).collect())
 }
 
 #[tauri::command]
@@ -339,10 +353,14 @@ pub fn cached_exit_ips(state: State<'_, AppState>) -> Option<ProbeDto> {
     state.probe.snapshot()
 }
 
+/// Candidate local proxies, each **proven** by a handshake rather than merely listed.
+///
+/// The sweep used to return every open well-known port; an idle port that nothing speaks proxy on looked
+/// identical to a working one. Now each row carries the protocol that answered, its latency, and `ok`.
 #[tauri::command]
 pub fn detect_local_proxies() -> Result<Vec<LocalProxyDto>, String> {
     let table = listeners::list_tcp_listeners().map_err(|err| err.to_string())?;
-    Ok(probe_cmd::classify_local_proxies(&table))
+    Ok(probe_cmd::probe_local_proxies(&table))
 }
 
 #[tauri::command]
@@ -388,6 +406,42 @@ pub fn read_quality(state: State<'_, AppState>) -> crate::metrics_cmd::QualityDt
 #[tauri::command]
 pub fn save_upstream(state: State<'_, AppState>, edit: UpstreamEdit) -> Result<WriteReport, String> {
     apply::save_upstream(&state.paths, &edit)
+}
+
+/// Switch the live upstream to one remembered endpoint.
+///
+/// The same verified pipeline as saving the form: write, render, `PUT /configs?force=true`, `GET /configs`
+/// read-back, then drop the sockets that were opened through the previous upstream. `label` is the display
+/// name to remember (`xray.exe`, `Mihomo 7890`); it is never a credential.
+#[tauri::command]
+pub fn switch_upstream(
+    state: State<'_, AppState>,
+    kind: String,
+    host: String,
+    port: i64,
+    label: Option<String>,
+) -> Result<WriteReport, String> {
+    apply::switch_upstream(&state.paths, &kind, &host, port, &label.unwrap_or_default())
+}
+
+/// The remembered upstreams, newest first.
+#[tauri::command]
+pub fn read_upstream_history(state: State<'_, AppState>) -> apply::UpstreamHistoryDto {
+    apply::read_upstream_history(&state.paths)
+}
+
+/// Forget one remembered endpoint (the `×` on a history row).
+#[tauri::command]
+pub fn remove_upstream_history(
+    state: State<'_, AppState>,
+    kind: String,
+    host: String,
+    port: i64,
+) -> Result<apply::UpstreamHistoryDto, String> {
+    if !(1..=65535).contains(&port) {
+        return Err(format!("port must be between 1 and 65535, got {port}"));
+    }
+    apply::remove_upstream_history(&state.paths, &kind, &host, port as u16)
 }
 
 #[tauri::command]
