@@ -26,6 +26,9 @@ export function headline(
   if (status.recoveryBlocked) return { tone: "warn", text: t("head.recoveryBlocked") };
   if (status.service === "recovery-required") return { tone: "warn", text: t("head.waitingRecovery") };
   if (status.service === "stopped") return { tone: "idle", text: t("head.serviceStopped") };
+  if (status.followState === "follow-failed") {
+    return { tone: "bad", text: t("up.followFailed", { target: status.followTarget }) };
+  }
   const route = path ?? (status.upstream ? "upstream" : "direct");
   const routeLabel = route === "upstream" ? t("head.upstreamRelay") : t("head.cnDirect");
   if (status.leasePhase.toUpperCase() === "ACTIVE") {
@@ -33,6 +36,32 @@ export function headline(
   }
   if (status.service === "starting") return { tone: "idle", text: t("head.starting", { path: routeLabel }) };
   return { tone: "idle", text: routeLabel };
+}
+
+/**
+ * The upstream auto-follow sentence, or `null` while idle. The service writes the state word and target;
+ * the wording is localised here, so a plain English reason never leaks into the Chinese UI.
+ */
+export function followSentence(
+  status: StatusSnapshot,
+  t: Translate,
+): { tone: Tone; text: string; detail: string } | null {
+  switch (status.followState) {
+    case "following":
+      return { tone: "idle", text: t("up.followFollowing"), detail: status.followMessage };
+    case "followed":
+      return { tone: "ok", text: t("up.followed", { target: status.followTarget }), detail: "" };
+    case "prompt":
+      return { tone: "warn", text: t("up.followPrompt", { target: status.followTarget }), detail: "" };
+    case "follow-failed":
+      return {
+        tone: "bad",
+        text: t("up.followFailed", { target: status.followTarget }),
+        detail: status.followMessage,
+      };
+    default:
+      return null;
+  }
 }
 
 /** Eight characters is enough to tell two leases apart on screen; the full id stays in the tooltip. */

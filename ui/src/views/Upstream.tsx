@@ -14,9 +14,10 @@ import {
   removeUpstreamHistory,
   testUpstream,
 } from "../lib/ipc";
-import { formatMillis, formatStamp } from "../lib/derive";
+import { followSentence, formatMillis, formatStamp } from "../lib/derive";
 import { useI18n } from "../lib/i18n";
 import {
+  Dot,
   Field,
   GhostButton,
   PrimaryButton,
@@ -46,6 +47,7 @@ interface Actions {
     port: number;
     fallbacks: string[];
     autoDetect: boolean;
+    autoFollow: boolean;
   }) => void;
   /** Opens the confirm card for one endpoint; the switch itself is the App's command. */
   onSwitchUpstream: (target: SwitchTarget) => void;
@@ -82,6 +84,7 @@ export function Upstream({
   const [port, setPort] = useState("11808");
   const [fallbackText, setFallbackText] = useState("");
   const [autoDetect, setAutoDetect] = useState(true);
+  const [autoFollow, setAutoFollow] = useState(true);
   const [dirty, setDirty] = useState(false);
   const [proxies, setProxies] = useState<LocalProxyDto[] | null>(null);
   const [detecting, setDetecting] = useState(false);
@@ -100,6 +103,7 @@ export function Upstream({
     setPort(String(config.upstreamPort || 11808));
     setFallbackText(config.fallbacks.join("\n"));
     setAutoDetect(config.autoDetect);
+    setAutoFollow(config.autoFollow);
   }, [config, dirty]);
 
   useEffect(() => {
@@ -194,6 +198,7 @@ export function Upstream({
   };
 
   const entries = history?.entries ?? [];
+  const follow = status ? followSentence(status, t) : null;
 
   return (
     <div className="max-w-[760px]">
@@ -266,20 +271,37 @@ export function Upstream({
           />
           <div className="mt-1 text-[10.5px] text-faint">{t("up.fallbackHint")}</div>
         </Field>
-        <div>
-          <div className="mb-1 text-[11px] tracking-[0.04em] text-faint">{t("up.autoSwitch")}</div>
-          <div className="flex h-8 items-center gap-2.5">
-            <Toggle
-              checked={autoDetect}
-              label={t("up.autoSwitchLabel")}
-              onChange={(next) => {
-                setAutoDetect(next);
-                touch();
-              }}
-            />
-            <span className="text-[12px] text-muted">
-              {autoDetect ? t("up.failover") : t("up.off")}
-            </span>
+        <div className="flex flex-col gap-3">
+          <div>
+            <div className="mb-1 text-[11px] tracking-[0.04em] text-faint">{t("up.autoSwitch")}</div>
+            <div className="flex h-8 items-center gap-2.5">
+              <Toggle
+                checked={autoDetect}
+                label={t("up.autoSwitchLabel")}
+                onChange={(next) => {
+                  setAutoDetect(next);
+                  touch();
+                }}
+              />
+              <span className="text-[12px] text-muted">
+                {autoDetect ? t("up.failover") : t("up.off")}
+              </span>
+            </div>
+          </div>
+          <div>
+            <div className="mb-1 text-[11px] tracking-[0.04em] text-faint">{t("up.follow")}</div>
+            <div className="flex h-8 items-center gap-2.5">
+              <Toggle
+                checked={autoFollow}
+                label={t("up.followLabel")}
+                onChange={(next) => {
+                  setAutoFollow(next);
+                  touch();
+                }}
+              />
+              <span className="text-[12px] text-muted">{t("up.follow")}</span>
+            </div>
+            <div className="text-[10.5px] leading-4 text-faint">{t("up.followLabel")}</div>
           </div>
         </div>
       </div>
@@ -300,6 +322,7 @@ export function Upstream({
               port: Number(port),
               fallbacks,
               autoDetect,
+              autoFollow,
             })
           }
           disabled={actions.busy !== "" || actions.switching}
@@ -317,6 +340,16 @@ export function Upstream({
             : test
               ? `${test.ok ? t("up.answered") : t("up.noReply")} · ${formatMillis(test.millis)} · ${test.detail}`
               : ""}
+        </div>
+      ) : null}
+
+      {follow ? (
+        <div
+          className="mt-2 flex items-center gap-2 pl-2 text-[11.5px] text-muted"
+          title={follow.detail || undefined}
+        >
+          <Dot tone={follow.tone} size={6} />
+          <span>{follow.text}</span>
         </div>
       ) : null}
 

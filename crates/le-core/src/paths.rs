@@ -79,6 +79,13 @@ impl AppPaths {
         self.data_dir().join("controller.json")
     }
 
+    /// Presence of this flag marks a graceful exit. It is written before the lease is released and
+    /// deliberately **kept on disk**: the next startup reads it, then removes it. A missing flag next to
+    /// a state journal means the previous run crashed or was killed.
+    pub fn shutdown_flag_file(&self) -> PathBuf {
+        self.data_dir().join("shutdown.flag")
+    }
+
     pub fn generated_config(&self) -> PathBuf {
         self.root.join("bin").join("mihomo").join("config.generated.yaml")
     }

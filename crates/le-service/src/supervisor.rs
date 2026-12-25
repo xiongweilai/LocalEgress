@@ -16,13 +16,19 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use le_core::controller::ControllerClient;
-use le_core::fsx::{read_text, local_stamp, RotatingLogger};
-use le_core::journal::RecoveryRequest;
+use le_core::controller::{ControllerClient, Expectation};
+use le_core::follow::{FollowCandidate, FollowDecision, FollowGuard};
+use le_core::fsx::{atomic_write, read_text, local_stamp, RotatingLogger};
+use le_core::history::record_upstream_history;
+use le_core::journal::{RecoveryRequest, StateJournal};
 use le_core::lease::{Lease, LeaseError, LeaseOptions, LeasePhase, DEFAULT_STALE_AFTER, LEASE_OWNER};
+use le_core::probe::{handshake_kind, probe_kind};
 use le_core::render;
+use le_core::shutdown::{consume_clean, mark_clean, ExitKind};
 use le_core::status::StatusSnapshot;
 use le_core::win::adapter;
+use le_core::win::listeners::list_tcp_listeners;
+use le_core::win::process::{path_of, start_ticks};
 use le_core::{AppPaths, LocalEgressConfig};
 
 /// Bound on the upstream socket check. A listening socket answers in microseconds; anything slower is a
@@ -103,6 +109,21 @@ impl Supervisor {
     pub fn run(&self, stop: &AtomicBool) -> RunOutcome {
         let paths = AppPaths::from_root(self.cfg.root.clone());
         let settings = read_settings(&paths);
+        let logs = Logs {
+            guard: RotatingLogger::from_supervisor(paths.logs_dir().join("guard.log"), &settings.supervisor),
+            watcher: RotatingLogger::from_supervisor(paths.logs_dir().join("watcher.log"), &settings.supervisor),
+        };
+
+        // Did the previous run stop on purpose, crash, or is this a fresh install? The shutdown flag is
+        // the only signal that distinguishes a graceful exit from a kill/crash; the journal tells us whether
+        // there was ever a run to clean up after.
+        let state_exists = paths.state_file().exists();
+        let exit_kind = ExitKind::classify(&paths, state_exists);
+        match exit_kind {
+            ExitKind::Clean => {}
+            ExitKind::Crashed => self.reap_orphan_core(&paths, &logs),
+            ExitKind::FirstInstall => {}
+        }
 
         // The lease comes first: a second instance must not write a single byte of the root.
         let lease_options = LeaseOptions::new(paths.state_file())
@@ -119,10 +140,6 @@ impl Supervisor {
             Err(other) => return RunOutcome::Failed(format!("lease: {other}")),
         };
 
-        let logs = Logs {
-            guard: RotatingLogger::from_supervisor(paths.logs_dir().join("guard.log"), &settings.supervisor),
-            watcher: RotatingLogger::from_supervisor(paths.logs_dir().join("watcher.log"), &settings.supervisor),
-        };
         logs.guard(&format!(
             "supervisor start: root {} version {}",
             paths.root().display(),
@@ -138,6 +155,12 @@ impl Supervisor {
             ));
         }
         logs.guard(&format!("lease {} acquired, phase {}", lease.lease_id(), lease.phase()));
+        // The clean flag has done its job now that this instance owns the lease; remove it so a later crash
+        // is recognised as a crash rather than mistaken for another graceful exit.
+        if exit_kind == ExitKind::Clean {
+            consume_clean(&paths);
+            logs.guard("previous run stopped on purpose; clean-exit flag consumed");
+        }
 
         let mut status = StatusSnapshot {
             service: "starting".to_string(),
@@ -158,6 +181,7 @@ impl Supervisor {
 
         let mut hotspot = HotspotRuntime::new(&paths, &settings, &logs);
         let mut live = LiveState::new(&settings);
+        let mut follow = FollowGuard::new();
         live.observe(&paths, &settings, &mut status);
         self.publish(&paths, &mut status, &logs);
 
@@ -242,6 +266,7 @@ impl Supervisor {
                     ));
                 }
                 hotspot.tick(&mut status, &logs);
+                self.tick_follow(&paths, &mut follow, &mut status, &logs);
                 self.publish(&paths, &mut status, &logs);
                 next_tick = Instant::now() + self.cfg.tick;
             }
@@ -291,6 +316,215 @@ impl Supervisor {
                 status.last_error = err.to_string();
             }
         }
+    }
+
+    // -- upstream auto-follow -------------------------------------------------
+
+    /// Per-candidate handshake bound. A local proxy answers in single-digit milliseconds; this mirrors the
+    /// GUI sweep's short bound so a dead port does not stall the heartbeat.
+    const FOLLOW_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(400);
+    const FOLLOW_CANDIDATES_MAX: usize = 12;
+
+    /// One heartbeat of follow observation. Runs only while the core is live, healthy and not in recovery
+    /// or hotspot mode; the strict AND rule and debounce live in [`FollowGuard`].
+    fn tick_follow(
+        &self,
+        paths: &AppPaths,
+        follow: &mut FollowGuard,
+        status: &mut StatusSnapshot,
+        logs: &Logs,
+    ) {
+        let cfg = read_settings(paths);
+        if !cfg.auto_follow_enabled() {
+            return;
+        }
+        if !status.controller || !status.health || status.service != "running" {
+            return;
+        }
+        if status.recovery_blocked || status.hotspot_compat {
+            return;
+        }
+
+        let old_alive = handshake_kind(
+            cfg.upstream.kind,
+            &cfg.upstream.host,
+            cfg.upstream.port,
+            Self::FOLLOW_HANDSHAKE_TIMEOUT,
+        )
+        .is_ok();
+
+        let candidates = self.scan_follow_candidates(&cfg);
+        match follow.observe(Instant::now(), old_alive, &candidates) {
+            FollowDecision::Hold => {
+                // A "both alive" hint is transient; once the other port disappears it must not linger.
+                // The followed / follow-failed results stay visible until the next event overrides them.
+                if !follow.is_in_flight() && status.follow_state == "prompt" {
+                    status.follow_state = String::new();
+                    status.follow_target = String::new();
+                    status.follow_message = String::new();
+                }
+            }
+            FollowDecision::PromptOnly => {
+                // Old and new both answer: surface a hint only, never switch.
+                status.follow_state = "prompt".to_string();
+                if let Some(candidate) = candidates.first() {
+                    status.follow_target = candidate.label();
+                    status.follow_message = format!("another proxy answers on {}", candidate.label());
+                }
+            }
+            FollowDecision::Ready(candidate) => {
+                self.apply_follow(paths, &cfg, follow, &candidate, status, logs);
+            }
+        }
+    }
+
+    /// Local listeners that answered a real handshake, excluding the current upstream and the ports this
+    /// project owns (controller, hotspot proxy). An open port that speaks neither SOCKS5 nor HTTP is not
+    /// a proxy and is dropped by [`probe_kind`].
+    fn scan_follow_candidates(&self, cfg: &LocalEgressConfig) -> Vec<FollowCandidate> {
+        let Ok(listeners) = list_tcp_listeners() else { return Vec::new() };
+        let excluded = [cfg.upstream.port, cfg.controller.port, 8899u16];
+        let mut seen = std::collections::HashSet::new();
+        let mut out: Vec<FollowCandidate> = Vec::new();
+        for item in listeners {
+            if excluded.contains(&item.port) {
+                continue;
+            }
+            let loopback = matches!(item.address.as_str(), "127.0.0.1" | "::1" | "0.0.0.0" | "::");
+            if !loopback || !seen.insert(item.port) {
+                continue;
+            }
+            let host = match item.address.as_str() {
+                "0.0.0.0" | "::" | "" => "127.0.0.1",
+                other => other,
+            };
+            if let Some(answer) = probe_kind(host, item.port, Self::FOLLOW_HANDSHAKE_TIMEOUT) {
+                out.push(FollowCandidate {
+                    kind: answer.kind,
+                    host: host.to_string(),
+                    port: item.port,
+                    millis: answer.millis,
+                });
+            }
+            if out.len() >= Self::FOLLOW_CANDIDATES_MAX {
+                break;
+            }
+        }
+        out.sort_by_key(|item| item.millis);
+        out
+    }
+
+    /// Migrate to `candidate` through the same verified hot-reload pipeline a manual switch uses: validate
+    /// → atomic write → render + commit ACL → `PUT /configs?force=true` → GET read-back → `GET /proxies`
+    /// node check → drop old connections. Any failure rolls the old config back and lands in an explicit
+    /// failed state; it never silently keeps a half-applied upstream.
+    fn apply_follow(
+        &self,
+        paths: &AppPaths,
+        _current: &LocalEgressConfig,
+        follow: &mut FollowGuard,
+        candidate: &FollowCandidate,
+        status: &mut StatusSnapshot,
+        logs: &Logs,
+    ) {
+        follow.set_in_flight(true);
+        status.follow_state = "following".to_string();
+        status.follow_target = candidate.label();
+        status.follow_message = String::new();
+        self.publish(paths, status, logs);
+
+        let backup = read_text(&paths.config_file());
+
+        let result = self.follow_pipeline(paths, candidate, logs);
+        match result {
+            Ok(()) => {
+                let _ = record_upstream_history(
+                    paths,
+                    candidate.kind.as_str(),
+                    &candidate.host,
+                    candidate.port,
+                    "",
+                );
+                status.follow_state = "followed".to_string();
+                status.follow_message = format!("followed {}", candidate.label());
+                follow.set_in_flight(false);
+                logs.guard(&format!("upstream followed: {}", candidate.label()));
+            }
+            Err(reason) => {
+                self.rollback_follow(paths, backup, follow, candidate, status, logs, reason);
+            }
+        }
+    }
+
+    /// The verified pipeline itself. Returns the first step that did not hold up; the caller owns the
+    /// rollback and the status write.
+    fn follow_pipeline(
+        &self,
+        paths: &AppPaths,
+        candidate: &FollowCandidate,
+        logs: &Logs,
+    ) -> Result<(), String> {
+        let old_text = read_text(&paths.config_file()).ok_or("config file is unreadable")?;
+        let mut next = LocalEgressConfig::from_json(&old_text)
+            .map_err(|err| format!("config is invalid: {err}"))?;
+        next.upstream.kind = candidate.kind;
+        next.upstream.host = candidate.host.clone();
+        next.upstream.port = candidate.port;
+        next.validate().map_err(|err| format!("config validation failed: {err}"))?;
+
+        let text = serde_json::to_string_pretty(&next)
+            .map_err(|err| format!("config could not be serialized: {err}"))?;
+        atomic_write(&paths.config_file(), text.as_bytes())
+            .map_err(|err| format!("could not write config: {err}"))?;
+
+        let setup = render::render_for(paths, &next).map_err(|err| format!("render failed: {err}"))?;
+        setup.commit().map_err(|err| format!("config commit failed: {err}"))?;
+
+        let client = ControllerClient::load(&paths.controller_file())
+            .map_err(|err| format!("controller record unusable: {err}"))?;
+        let expect = [Expectation::new("mode", serde_json::json!("rule"))];
+        client
+            .reload_configs(&paths.generated_config(), &expect)
+            .map_err(|err| format!("reload read-back failed: {err}"))?;
+        verify_proxy_upstream(&client, candidate)?;
+
+        if let Err(err) = client.close_all_connections() {
+            // Dropping the old sockets is best-effort: a failure here does not undo the verified switch.
+            logs.guard(&format!("follow: dropping old connections: {err}"));
+        }
+        Ok(())
+    }
+
+    /// Restore the backed-up config and re-render/reload the previous upstream. The status stays explicit:
+    /// `follow-failed` with the reason, never a silent "success".
+    #[allow(clippy::too_many_arguments)]
+    fn rollback_follow(
+        &self,
+        paths: &AppPaths,
+        backup: Option<String>,
+        follow: &mut FollowGuard,
+        candidate: &FollowCandidate,
+        status: &mut StatusSnapshot,
+        logs: &Logs,
+        reason: String,
+    ) {
+        logs.guard(&format!("follow to {} failed: {reason}; rolling back", candidate.label()));
+        if let Some(old) = backup {
+            let _ = atomic_write(&paths.config_file(), old.as_bytes());
+            if let Ok(old_cfg) = LocalEgressConfig::from_json(&old) {
+                if let Ok(setup) = render::render_for(paths, &old_cfg) {
+                    let _ = setup.commit();
+                    if let Ok(client) = ControllerClient::load(&paths.controller_file()) {
+                        let _ = client.reload_configs(&paths.generated_config(), &[]);
+                    }
+                }
+            }
+        }
+        status.follow_state = "follow-failed".to_string();
+        status.follow_target = candidate.label();
+        status.follow_message = format!("follow to {} failed; kept the previous upstream: {reason}", candidate.label());
+        status.last_error = reason.clone();
+        follow.set_in_flight(false);
     }
 
     fn start_core(&self, paths: &AppPaths, status: &mut StatusSnapshot, logs: &Logs) -> Option<CoreProcess> {
@@ -399,6 +633,41 @@ impl Supervisor {
         status.last_error = reason;
     }
 
+    /// After a crash/kill, the journal's core may still be holding the TUN adapter. Reap **only** that one
+    /// recorded process, and only when the live pid still matches the recorded image path and start ticks.
+    /// The pid alone is never trusted: a recycled pid can be another application's proxy, and no image-name
+    /// sweep may touch a process that is not ours.
+    fn reap_orphan_core(&self, paths: &AppPaths, logs: &Logs) {
+        let Some(text) = read_text(&paths.state_file()) else { return };
+        let Ok(journal) = StateJournal::from_json(&text) else { return };
+        let identity = journal.process_identity();
+        if identity.is_empty() {
+            return;
+        }
+        let pid = identity.process_id;
+        let Some(live_path) = path_of(pid) else {
+            logs.guard(&format!("orphan check: pid {pid} is gone; nothing to reap"));
+            return;
+        };
+        if !live_path.eq_ignore_ascii_case(&identity.process_path) {
+            logs.guard(&format!(
+                "orphan check: pid {pid} now runs {live_path}, not {}; left alone",
+                identity.process_path
+            ));
+            return;
+        }
+        let Some(live_ticks) = start_ticks(pid) else {
+            logs.guard(&format!("orphan check: pid {pid} start time unreadable; left alone"));
+            return;
+        };
+        if live_ticks != identity.process_start_utc_ticks {
+            logs.guard(&format!("orphan check: pid {pid} was recycled (start time differs); left alone"));
+            return;
+        }
+        logs.guard(&format!("reaping orphan core pid {pid} ({live_path}) from the crashed run"));
+        terminate_pid(pid);
+    }
+
     fn publish(&self, paths: &AppPaths, status: &mut StatusSnapshot, logs: &Logs) {
         status.time = local_stamp();
         status.lease_owner = LEASE_OWNER.to_string();
@@ -423,6 +692,12 @@ impl Supervisor {
         logs: &Logs,
     ) -> RunOutcome {
         logs.guard("stop requested: taking the core down first");
+        // Mark a graceful exit **before** the lease is released, and leave the flag on disk: the next
+        // startup reads it and removes it. Deleting it here would make the next boot look like a crash.
+        match mark_clean(&paths) {
+            Ok(()) => {}
+            Err(err) => logs.guard(&format!("could not write clean-exit flag: {err}")),
+        }
         if let Some(mut core) = core {
             let pid = core.pid();
             core.terminate();
@@ -831,6 +1106,41 @@ fn sleep_unless_stopped(total: Duration, stop: &AtomicBool) {
             return;
         }
         std::thread::sleep(Duration::from_millis(25).min(total));
+    }
+}
+
+/// Confirm the active `Upstream` node really names the candidate endpoint. `/configs` does not carry the
+/// selected proxy's server, so this reads the node directly; a mismatch means the switch did not land even
+/// though the core accepted the reload.
+fn verify_proxy_upstream(client: &ControllerClient, candidate: &FollowCandidate) -> Result<(), String> {
+    let proxy = client.get_proxy("Upstream").map_err(|err| err.to_string())?;
+    let server = proxy.get("server").and_then(serde_json::Value::as_str).unwrap_or_default();
+    let port = proxy.get("port").and_then(serde_json::Value::as_u64).map(|p| p as u16);
+    if server.eq_ignore_ascii_case(&candidate.host) && port == Some(candidate.port) {
+        Ok(())
+    } else {
+        Err(format!(
+            "active upstream is {server}:{:?}, expected {}",
+            port,
+            candidate.label()
+        ))
+    }
+}
+
+/// Terminate one pid already verified as ours by the caller. Best-effort: a closed handle or access
+/// denial is logged by the caller's context, not retried here.
+fn terminate_pid(pid: u32) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    // SAFETY: opening a terminate-only handle; the returned handle is closed below.
+    let raw = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+    if raw.is_null() {
+        return;
+    }
+    // SAFETY: `raw` is a live handle; exit code 1 marks an intentional reaping stop.
+    unsafe {
+        let _ = TerminateProcess(raw, 1);
+        CloseHandle(raw);
     }
 }
 

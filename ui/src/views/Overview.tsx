@@ -12,6 +12,7 @@ import {
   countryTag,
   egressAdapter,
   egressPath,
+  followSentence,
   formatRate,
   formatStamp,
   headline,
@@ -73,6 +74,7 @@ export function Overview({
   // while the headline says it is carrying traffic through the upstream.
   const path = status ? egressPath(status, config) : "direct";
   const head = headline({ present, status: status ?? emptyStatus() }, t, path);
+  const follow = status ? followSentence(status, t) : null;
   const egress = status ? egressAdapter(adapters, status) : null;
   const endpoint = status ? hotspotEndpoint(status, config?.hotspotProxyPort ?? 8899) : "";
   const rate = useRate(connections);
@@ -97,6 +99,16 @@ export function Overview({
         <span className="text-[13px] text-ink">{head.text}</span>
         <span className="text-[11.5px] tabular-nums text-faint">{formatStamp(status?.time ?? "")}</span>
       </div>
+
+      {follow ? (
+        <div
+          className="mt-2 flex items-center gap-2 text-[11.5px] text-muted"
+          title={follow.detail || undefined}
+        >
+          <Dot tone={follow.tone} size={6} />
+          <span>{follow.text}</span>
+        </div>
+      ) : null}
 
       {/*
         Three addresses, three different facts: what the world sees, what China sees, what the NIC has.
@@ -337,5 +349,8 @@ function emptyStatus(): StatusSnapshot {
     recoveryBlocked: false,
     recoveryBlockedReason: "",
     recoveryRequestedAt: "",
+    followState: "",
+    followTarget: "",
+    followMessage: "",
   };
 }

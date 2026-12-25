@@ -31,6 +31,12 @@ export interface StatusSnapshot {
   recoveryBlocked: boolean;
   recoveryBlockedReason: string;
   recoveryRequestedAt: string;
+  /** Upstream auto-follow state: `idle` | `following` | `followed` | `prompt` | `follow-failed`. */
+  followState: string;
+  /** `kind host:port` the follow most recently targeted, empty when none. */
+  followTarget: string;
+  /** Detail for the last follow attempt, empty when idle. */
+  followMessage: string;
 }
 
 export interface SnapshotDto {
@@ -92,6 +98,8 @@ export interface ConfigDto {
   upstreamUdp: boolean;
   fallbacks: string[];
   autoDetect: boolean;
+  /** Service-side port migration; distinct from `autoDetect`, on by default. */
+  autoFollow: boolean;
   tunEnabled: boolean;
   tunAdapter: string;
   tunStack: string;
@@ -259,6 +267,7 @@ export interface UpstreamEditDto {
   port: number;
   fallbacks: string[];
   autoDetect: boolean;
+  autoFollow: boolean;
 }
 
 export interface SettingsEditDto {

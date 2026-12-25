@@ -163,6 +163,9 @@ pub struct ConfigDto {
     /// `socks5 1.2.3.4:1080` per entry, the way the form edits them.
     pub fallbacks: Vec<String>,
     pub auto_detect: bool,
+    /// Service-side upstream port migration on (default). Distinct from `auto_detect`: this follows a port
+    /// move only after the old handshake fails and a new one answers.
+    pub auto_follow: bool,
     pub tun_enabled: bool,
     pub tun_adapter: String,
     pub tun_stack: String,
@@ -205,6 +208,7 @@ impl ConfigDto {
                 })
                 .collect(),
             auto_detect: cfg.upstream.auto_detect,
+            auto_follow: cfg.auto_follow_enabled(),
             tun_enabled: cfg.tun.enabled,
             tun_adapter: cfg.tun.adapter_name.clone(),
             tun_stack: cfg.tun.stack.as_str().to_string(),

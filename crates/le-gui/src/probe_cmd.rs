@@ -7,14 +7,13 @@
 //! is listening".
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use le_core::fsx::local_stamp;
-use le_core::probe::{self, Endpoint, IpProbe, NegativeCache, ProbeError};
+use le_core::probe::{self, handshake_kind, Endpoint, IpProbe, NegativeCache, ProbeError};
 use le_core::win::listeners::TcpListenerInfo;
+use le_core::UpstreamKind;
 use serde::Serialize;
 
 /// A successful probe is reused for this long; "Refresh IP" bypasses it.
@@ -364,9 +363,11 @@ fn test_endpoint_with(
     timeout: Duration,
 ) -> Result<EndpointTestDto, String> {
     let kind = kind.trim().to_ascii_lowercase();
-    if kind != "socks5" && kind != "http" {
-        return Err("protocol must be socks5 or http".to_string());
-    }
+    let upstream_kind = match kind.as_str() {
+        "http" => UpstreamKind::Http,
+        "socks5" => UpstreamKind::Socks5,
+        _ => return Err("protocol must be socks5 or http".to_string()),
+    };
     if port == 0 {
         return Err("port must be between 1 and 65535".to_string());
     }
@@ -374,50 +375,8 @@ fn test_endpoint_with(
     if host.is_empty() {
         return Err("address must not be empty".to_string());
     }
-    let started = Instant::now();
-    match kind.as_str() {
-        "socks5" => {
-            let proxy = probe::resolve(host, port).map_err(|err| err.to_string())?;
-            probe::socks5_greeting(proxy, started + timeout).map_err(|err| err.to_string())?;
-            Ok(EndpointTestDto {
-                ok: true,
-                millis: elapsed_millis(started),
-                detail: "SOCKS5 reply (no auth)".to_string(),
-            })
-        }
-        _ => {
-            let address = probe::resolve(host, port).map_err(|err| err.to_string())?;
-            let detail = http_proxy_ping(address, started + timeout)?;
-            Ok(EndpointTestDto { ok: true, millis: elapsed_millis(started), detail })
-        }
-    }
-}
-
-fn http_proxy_ping(address: SocketAddr, deadline: Instant) -> Result<String, String> {
-    let left = deadline.saturating_duration_since(Instant::now());
-    if left.is_zero() {
-        return Err("probe timed out".to_string());
-    }
-    let mut stream =
-        TcpStream::connect_timeout(&address, left).map_err(|err| format!("connect failed: {err}"))?;
-    let _ = stream.set_read_timeout(Some(left));
-    let _ = stream.set_write_timeout(Some(left));
-    let request = "CONNECT 127.0.0.1:1 HTTP/1.1\r\nHost: 127.0.0.1:1\r\nUser-Agent: LocalEgress/0.1\r\n\r\n";
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|err| format!("connect failed: {err}"))?;
-    let mut buffer = [0u8; 128];
-    let read = stream.read(&mut buffer).map_err(|err| match err.kind() {
-        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => "probe timed out".to_string(),
-        _ => format!("connect failed: {err}"),
-    })?;
-    let head = String::from_utf8_lossy(&buffer[..read]).to_string();
-    let status_line = head.lines().next().unwrap_or("");
-    if !status_line.starts_with("HTTP/") {
-        return Err("reply is not HTTP".to_string());
-    }
-    let code = status_line.split_whitespace().nth(1).unwrap_or("?");
-    Ok(format!("HTTP {code}"))
+    let answer = handshake_kind(upstream_kind, host, port, timeout).map_err(|err| err.to_string())?;
+    Ok(EndpointTestDto { ok: true, millis: answer.millis, detail: answer.detail })
 }
 
 fn elapsed_millis(started: Instant) -> u64 {
@@ -427,7 +386,7 @@ fn elapsed_millis(started: Instant) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::BufRead;
+    use std::io::{BufRead, Read, Write};
     use std::net::TcpListener;
     use std::thread;
 

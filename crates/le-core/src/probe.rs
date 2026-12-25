@@ -19,6 +19,8 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
+use crate::config::UpstreamKind;
+
 /// Default loopback SOCKS5 port of the bundled upstream.
 pub const DEFAULT_PROXY_PORT: u16 = 11808;
 /// Every probe is bounded by this, end to end (the command layer promises ≤ 3 s).
@@ -309,6 +311,78 @@ pub fn socks5_greeting(proxy: SocketAddr, deadline: Instant) -> Result<(), Probe
         )));
     }
     Ok(())
+}
+
+/// A proved handshake against one local proxy: the protocol that answered, its round-trip, and a short
+/// detail string (never a payload body).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandshakeAnswer {
+    pub kind: UpstreamKind,
+    pub millis: u64,
+    pub detail: String,
+}
+
+/// The HTTP `CONNECT` greeting: any `HTTP/` status line proves an HTTP proxy answered, the same way a
+/// no-auth SOCKS5 reply proves a SOCKS5 server. A refused target still means the protocol is live.
+pub fn http_connect_greeting(address: SocketAddr, deadline: Instant) -> Result<String, ProbeError> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(ProbeError::Timeout);
+    }
+    let mut stream = TcpStream::connect_timeout(&address, left)
+        .map_err(|err| ProbeError::Transport(err.to_string()))?;
+    arm(&stream, deadline)?;
+    let request = "CONNECT 127.0.0.1:1 HTTP/1.1\r\nHost: 127.0.0.1:1\r\nUser-Agent: LocalEgress/2.2\r\nConnection: close\r\n\r\n";
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|err| ProbeError::Transport(err.to_string()))?;
+    let mut buffer = [0u8; 128];
+    let read = stream.read(&mut buffer).map_err(|err| match err.kind() {
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => ProbeError::Timeout,
+        other => ProbeError::Transport(other.to_string()),
+    })?;
+    let head = String::from_utf8_lossy(&buffer[..read]).to_string();
+    let status_line = head.lines().next().unwrap_or("");
+    if !status_line.starts_with("HTTP/") {
+        return Err(ProbeError::Payload("reply is not HTTP".to_string()));
+    }
+    let code = status_line.split_whitespace().nth(1).unwrap_or("?");
+    Ok(format!("HTTP {code}"))
+}
+
+/// Prove one named protocol answers on `host:port`. The handshake is the measurement; no outbound
+/// address service is contacted, so this stays a local-only check.
+pub fn handshake_kind(
+    kind: UpstreamKind,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<HandshakeAnswer, ProbeError> {
+    let started = Instant::now();
+    let address = resolve(host, port)?;
+    let detail = match kind {
+        UpstreamKind::Socks5 => {
+            socks5_greeting(address, started + timeout)?;
+            "SOCKS5 reply (no auth)".to_string()
+        }
+        UpstreamKind::Http => http_connect_greeting(address, started + timeout)?,
+    };
+    Ok(HandshakeAnswer {
+        kind,
+        millis: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+        detail,
+    })
+}
+
+/// Try SOCKS5 first (the usual local proxy), then HTTP. Returns the first protocol that answered, or
+/// `None` when neither spoke. Used by the local-proxy sweep: an open port alone is not a proxy.
+pub fn probe_kind(host: &str, port: u16, timeout: Duration) -> Option<HandshakeAnswer> {
+    for kind in [UpstreamKind::Socks5, UpstreamKind::Http] {
+        if let Ok(answer) = handshake_kind(kind, host, port, timeout) {
+            return Some(answer);
+        }
+    }
+    None
 }
 
 /// Minimal SOCKS5: no auth, CONNECT, domain address type. Returns the tunnelled stream.

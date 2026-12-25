@@ -502,6 +502,17 @@ impl ControllerClient {
         self.parse_json(&text, "GET /connections")
     }
 
+    /// `GET /proxies/{name}` — one proxy node or group. Used to confirm the active upstream node still
+    /// names the endpoint the config points at; `/configs` does not carry the selected proxy server.
+    ///
+    /// `name` is an internal constant (`Upstream` / `PROXY`), never user input, so it is interpolated
+    /// directly into the path without escaping.
+    pub fn get_proxy(&self, name: &str) -> Result<Value, ControllerError> {
+        let (code, text) = self.send(Method::Get, &format!("/proxies/{name}"), None)?;
+        self.expect_success(code, &text, "GET /proxies")?;
+        self.parse_json(&text, "GET /proxies")
+    }
+
     /// `DELETE /connections` — drop every established connection.
     ///
     /// New rules only decide *new* dials, and a browser or an IM client holds its sockets for minutes, so a

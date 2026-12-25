@@ -97,6 +97,11 @@ impl LocalEgressConfig {
         self.supervisor.interface_rewire.unwrap_or(true)
     }
 
+    /// `upstream.auto_follow` is `bool?`: absent means enabled.
+    pub fn auto_follow_enabled(&self) -> bool {
+        self.upstream.auto_follow.unwrap_or(true)
+    }
+
     /// Contract §11: `log_keep` lives in 1-20 regardless of what the file says.
     pub fn effective_log_copies(&self) -> u32 {
         self.supervisor.log_keep.clamp(1, 20)
@@ -196,6 +201,9 @@ pub struct UpstreamConfig {
     pub password_dpapi: String,
     pub health_timeout_ms: u32,
     pub auto_detect: bool,
+    /// `bool?`: absent means enabled. When on, the service migrates the upstream endpoint on its own
+    /// only after both the old port stops answering a real handshake and a new port answers one.
+    pub auto_follow: Option<bool>,
     /// Only entries listed here may ever be adopted by auto-detection.
     pub confirmed: Vec<String>,
     pub fallbacks: Vec<FallbackUpstream>,
@@ -214,6 +222,7 @@ impl Default for UpstreamConfig {
             password_dpapi: String::new(),
             health_timeout_ms: 800,
             auto_detect: false,
+            auto_follow: None,
             confirmed: Vec::new(),
             fallbacks: Vec::new(),
         }
@@ -581,6 +590,7 @@ mod tests {
         // optional bools: absent means enabled
         assert!(cfg.hotspot_compat_enabled());
         assert!(cfg.interface_rewire_enabled());
+        assert!(cfg.auto_follow_enabled());
     }
 
     #[test]
@@ -659,6 +669,7 @@ mod tests {
         let cfg = LocalEgressConfig::default();
         let text = serde_json::to_string(&cfg).expect("serialize");
         assert!(text.contains("\"hotspot_compat\":null"));
+        assert!(text.contains("\"auto_follow\":null"));
         let back = LocalEgressConfig::from_json(&text).expect("deserialize");
         assert_eq!(back, cfg);
     }

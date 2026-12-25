@@ -21,7 +21,9 @@ pub mod config;
 pub mod connections;
 pub mod controller;
 pub mod diag;
+pub mod follow;
 pub mod fsx;
+pub mod history;
 pub mod journal;
 pub mod lease;
 pub mod metrics;
@@ -30,6 +32,7 @@ pub mod probe;
 pub mod render;
 pub mod rendered;
 pub mod rules;
+pub mod shutdown;
 pub mod status;
 pub mod version;
 pub mod win;
@@ -42,16 +45,23 @@ pub use config::{
 pub use connections::{summarize as summarize_connections, ConnectionsSummary};
 pub use controller::{ControllerClient, ControllerConfig, ControllerError, Expectation};
 pub use diag::{classify_ipv4, redact, Ipv4Class, Redaction};
+pub use follow::{FollowCandidate, FollowDecision, FollowGuard, FOLLOW_WINDOW, STABLE_HITS};
 pub use fsx::{atomic_write, format_local, local_stamp, read_text, utc_compact, RotatingLogger};
+pub use history::{
+    push_history, read_upstream_history, record_upstream_history, remove_upstream_history,
+    HISTORY_MAX, UpstreamHistoryDto, UpstreamHistoryEntry,
+};
 pub use journal::{ProcessIdentity, RecoveryRequest, StateJournal};
 pub use lease::{
     Lease, LeaseError, LeaseOptions, LeasePhase, Takeover, LEASE_OWNER, PHASE_ACQUIRING,
     PHASE_ACTIVE, PHASE_RELEASING,
 };
 pub use paths::AppPaths;
+pub use probe::{HandshakeAnswer, handshake_kind, http_connect_greeting, probe_kind};
 pub use render::{
     check as check_rendered, render as render_config, render_checked, write as write_rendered,
     ControllerBinding, RenderError, RenderInput, Rendered,
 };
 pub use rules::{render_preview as render_rules_preview, CustomRule};
+pub use shutdown::{consume_clean, mark_clean, ExitKind};
 pub use status::StatusSnapshot;

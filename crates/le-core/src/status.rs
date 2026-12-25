@@ -48,6 +48,12 @@ pub struct StatusSnapshot {
     pub recovery_blocked: bool,
     pub recovery_blocked_reason: String,
     pub recovery_requested_at: String,
+    /// Upstream auto-follow state: `idle`, `following`, `followed`, `follow-failed`.
+    pub follow_state: String,
+    /// `kind host:port` the follow most recently targeted, empty when none.
+    pub follow_target: String,
+    /// Human/error detail for the last follow attempt, empty when idle.
+    pub follow_message: String,
 }
 
 impl StatusSnapshot {

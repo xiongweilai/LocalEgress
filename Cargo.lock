@@ -1544,7 +1544,7 @@ dependencies = [
 
 [[package]]
 name = "le-cli"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "le-core",
  "serde_json",
@@ -1553,7 +1553,7 @@ dependencies = [
 
 [[package]]
 name = "le-core"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "regex",
  "serde",
@@ -1565,7 +1565,7 @@ dependencies = [
 
 [[package]]
 name = "le-gui"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "le-core",
  "serde",
@@ -1578,7 +1578,7 @@ dependencies = [
 
 [[package]]
 name = "le-service"
-version = "2.1.2"
+version = "2.2.0"
 dependencies = [
  "le-core",
  "serde_json",
