@@ -10,23 +10,24 @@ export function Adapters({ data, error }: { data: AdaptersDto | null; error: str
   const rows = data?.adapters ?? [];
 
   return (
-    <div className="max-w-[820px]">
-      <div className="flex items-baseline gap-2.5">
-        <SectionLabel>{t("ad.defaultRoute")}</SectionLabel>
-        <span className="text-[12.5px] tabular-nums text-ink">
-          {route ? `${route.gateway} · /${route.prefixLen}` : t("ad.notRead")}
-        </span>
-        <span className="text-[11.5px] text-faint">
-          {route
-            ? t("ad.dev", {
-                name: route.adapter || `#${route.interfaceIndex}`,
-                n: route.interfaceIndex,
-              })
-            : ""}
-        </span>
-      </div>
+    <div className="mx-auto max-w-[920px]">
+      <section className="card">
+        <div className="flex items-baseline gap-2.5 mb-3">
+          <SectionLabel>{t("ad.defaultRoute")}</SectionLabel>
+          <span className="text-[12.5px] tabular-nums text-ink">
+            {route ? `${route.gateway} · /${route.prefixLen}` : t("ad.notRead")}
+          </span>
+          <span className="text-[11.5px] text-faint">
+            {route
+              ? t("ad.dev", {
+                  name: route.adapter || `#${route.interfaceIndex}`,
+                  n: route.interfaceIndex,
+                })
+              : ""}
+          </span>
+        </div>
 
-      <div className="mt-8 grid grid-cols-[1fr_64px_150px_130px_64px_76px] gap-3 px-2 pb-1.5 text-[11px] tracking-[0.04em] text-faint">
+        <div className="grid grid-cols-[1fr_64px_150px_130px_64px_76px] gap-3 px-2 pb-1.5 text-[11px] tracking-[0.04em] text-faint">
         <span>{t("ad.colAdapter")}</span>
         <span>{t("ad.colType")}</span>
         <span>IPv4</span>
@@ -66,8 +67,9 @@ export function Adapters({ data, error }: { data: AdaptersDto | null; error: str
       {rows.length === 0 ? (
         <div className="px-2 py-3 text-[12px] text-faint">{error || t("ad.noAdapters")}</div>
       ) : null}
+      </section>
 
-      <div className="mt-8 flex items-center gap-2 text-[11.5px] text-faint">
+      <div className="mt-5 flex items-center gap-2 text-[11.5px] text-faint">
         <Dot tone={data?.hotspot ? "warn" : "idle"} size={6} />
         {data?.hotspot
           ? t("ad.hotspotAdapter", { name: data.hotspot })

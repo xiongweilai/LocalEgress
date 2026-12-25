@@ -106,8 +106,8 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
   };
 
   return (
-    <div className="max-w-[600px]">
-      <div className="mb-2 text-[11px] leading-5 text-faint">
+    <div className="mx-auto max-w-[760px]">
+      <div className="mb-4 text-[11px] leading-5 text-faint">
         {t("set.summary", {
           state: config?.present ? t("set.configLoaded") : t("set.configMissing"),
           port: config?.controllerPort ?? "—",
@@ -120,61 +120,61 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
         The language switch comes first: it is the only control on this page that changes what every other
         control is called, and it applies the moment it is clicked — no save, no reload.
       */}
-      <SectionLabel>{t("set.language")}</SectionLabel>
-      <div className="mt-1 flex items-center gap-3">
-        <Segmented
-          value={lang}
-          options={[
-            { id: "zh-CN", label: t("set.langZh") },
-            { id: "en", label: t("set.langEn") },
-          ]}
-          onChange={(next) => setLang(next === "en" ? "en" : "zh-CN")}
-        />
-      </div>
-
-      <div className="mt-3">
-        <SectionLabel>{t("set.preset")}</SectionLabel>
-        <div className="mt-1 flex items-center gap-3">
+      <section className="card mb-5">
+        <div className="set-group">
+          <SectionLabel>{t("set.language")}</SectionLabel>
           <Segmented
-            value={preset}
-            options={presetOptions(t)}
-            onChange={(next) => {
-              setPreset(next);
-              touch();
-            }}
+            value={lang}
+            options={[
+              { id: "zh-CN", label: t("set.langZh") },
+              { id: "en", label: t("set.langEn") },
+            ]}
+            onChange={(next) => setLang(next === "en" ? "en" : "zh-CN")}
           />
-          <span className="text-[11.5px] text-faint">
-            {t("set.current", { name: presetLabel(config?.rulesPreset ?? "", t) })}
-          </span>
         </div>
-      </div>
 
-      <div className="mt-3">
-        <SectionLabel>{t("set.systemProxy")}</SectionLabel>
-        <div className="mt-1 flex items-center gap-3">
-          <Segmented
-            value={proxyMode === "respect-user" ? "respect-user" : "managed"}
-            options={proxyPolicies}
-            onChange={(next) => {
-              setProxyMode(next);
-              touch();
-            }}
-          />
-          <span className="text-[11.5px] text-faint">{t("set.systemProxyNote")}</span>
+        <div className="set-group">
+          <SectionLabel>{t("set.preset")}</SectionLabel>
+          <div className="mt-1 flex flex-wrap items-center gap-3">
+            <Segmented
+              value={preset}
+              options={presetOptions(t)}
+              onChange={(next) => {
+                setPreset(next);
+                touch();
+              }}
+            />
+            <span className="text-[11.5px] text-faint">
+              {t("set.current", { name: presetLabel(config?.rulesPreset ?? "", t) })}
+            </span>
+          </div>
         </div>
-      </div>
 
-      <div className="mt-3">
+        <div className="set-group mb-0">
+          <SectionLabel>{t("set.systemProxy")}</SectionLabel>
+          <div className="mt-1 flex flex-wrap items-center gap-3">
+            <Segmented
+              value={proxyMode === "respect-user" ? "respect-user" : "managed"}
+              options={proxyPolicies}
+              onChange={(next) => {
+                setProxyMode(next);
+                touch();
+              }}
+            />
+            <span className="text-[11.5px] text-faint">{t("set.systemProxyNote")}</span>
+          </div>
+        </div>
+      </section>
+
+      <section className="card mb-5">
         <SectionLabel>{t("set.startup")}</SectionLabel>
-        <div className="flex items-start justify-between gap-6 py-[3px]">
+        <div className="kv-row mt-1">
           <div className="min-w-0">
             <div className="text-[12.5px] text-ink">{t("set.autostart")}</div>
             <div className="text-[11px] text-faint">{t("set.autostartNote")}</div>
           </div>
           <div className="flex shrink-0 items-center gap-2 pt-1">
-            {autostart === null ? (
-              <span className="text-[11px] text-faint">{t("set.reading")}</span>
-            ) : null}
+            {autostart === null ? <span className="text-[11px] text-faint">{t("set.reading")}</span> : null}
             <Toggle
               checked={autostart ?? false}
               onChange={(next) => void onToggleAutostart(next)}
@@ -183,60 +183,62 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
             />
           </div>
         </div>
-        {autostartNote ? (
-          <div className="mt-1 text-[11px] leading-5 text-faint">{autostartNote}</div>
-        ) : null}
-      </div>
+        {autostartNote ? <div className="mt-1 text-[11px] leading-5 text-faint">{autostartNote}</div> : null}
+      </section>
 
-      <div className="mt-3">
+      <section className="card mb-5">
         <SectionLabel>{t("set.ipv6")}</SectionLabel>
-        <Row
-          title={t("set.ipv6Mihomo")}
-          note={t("set.ipv6MihomoNote")}
-          checked={ipv6}
-          onChange={(next) => {
-            setIpv6(next);
-            touch();
-          }}
-        />
-        <Row
-          title={t("set.ipv6Tun")}
-          note={t("set.ipv6TunNote")}
-          checked={disableIpv6OnTun}
-          onChange={(next) => {
-            setDisableIpv6OnTun(next);
-            touch();
-          }}
-        />
-      </div>
-
-      <div className="mt-3">
-        <SectionLabel>{t("set.hotspot")}</SectionLabel>
-        <Row
-          title={t("set.hotspotEnable")}
-          note={t("set.hotspotNote")}
-          checked={hotspotCompat}
-          onChange={(next) => {
-            setHotspotCompat(next);
-            touch();
-          }}
-        />
-        <div className="mt-1 flex items-center gap-3">
-          <span className="w-[168px] shrink-0 text-[12.5px] leading-5 text-ink">{t("set.hotspotPort")}</span>
-          <input
-            value={hotspotPort}
-            onChange={(event) => {
-              setHotspotPort(event.target.value);
+        <div className="mt-1">
+          <Row
+            title={t("set.ipv6Mihomo")}
+            note={t("set.ipv6MihomoNote")}
+            checked={ipv6}
+            onChange={(next) => {
+              setIpv6(next);
               touch();
             }}
-            className={`${monoInputClass} max-w-[120px]`}
-            inputMode="numeric"
           />
-          <span className="shrink-0 whitespace-nowrap text-[11px] text-faint">{t("set.hotspotBound")}</span>
+          <Row
+            title={t("set.ipv6Tun")}
+            note={t("set.ipv6TunNote")}
+            checked={disableIpv6OnTun}
+            onChange={(next) => {
+              setDisableIpv6OnTun(next);
+              touch();
+            }}
+          />
         </div>
-      </div>
+      </section>
 
-      <div className="mt-3">
+      <section className="card mb-5">
+        <SectionLabel>{t("set.hotspot")}</SectionLabel>
+        <div className="mt-1">
+          <Row
+            title={t("set.hotspotEnable")}
+            note={t("set.hotspotNote")}
+            checked={hotspotCompat}
+            onChange={(next) => {
+              setHotspotCompat(next);
+              touch();
+            }}
+          />
+          <div className="mt-1 flex items-center gap-3 py-[3px]">
+            <span className="w-[168px] shrink-0 text-[12.5px] leading-5 text-ink">{t("set.hotspotPort")}</span>
+            <input
+              value={hotspotPort}
+              onChange={(event) => {
+                setHotspotPort(event.target.value);
+                touch();
+              }}
+              className={`${monoInputClass} max-w-[120px]`}
+              inputMode="numeric"
+            />
+            <span className="shrink-0 whitespace-nowrap text-[11px] text-faint">{t("set.hotspotBound")}</span>
+          </div>
+        </div>
+      </section>
+
+      <section className="card mb-5">
         <SectionLabel>{t("set.logs")}</SectionLabel>
         <div className="mt-1 grid grid-cols-[160px_160px] gap-8">
           <Field label={t("set.logSize")} hint={t("set.logSizeHint")}>
@@ -262,9 +264,9 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
             />
           </Field>
         </div>
-      </div>
+      </section>
 
-      <div className="mt-4 flex flex-wrap items-center gap-1">
+      <div className="flex flex-wrap items-center gap-1">
         <PrimaryButton
           onClick={() =>
             actions.onSaveSettings({
@@ -283,11 +285,7 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
         >
           {actions.busy === "settings" ? t("common.saving") : t("common.save")}
         </PrimaryButton>
-        <GhostButton
-          onClick={actions.onReload}
-          disabled={actions.busy !== ""}
-          title={t("set.reloadTitle")}
-        >
+        <GhostButton onClick={actions.onReload} disabled={actions.busy !== ""} title={t("set.reloadTitle")}>
           {actions.busy === "reload" ? t("set.reloading") : t("set.reload")}
         </GhostButton>
         {dirty ? <span className="ml-1 text-[11px] text-warn">{t("common.unsaved")}</span> : null}

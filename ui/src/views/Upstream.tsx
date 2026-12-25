@@ -201,10 +201,10 @@ export function Upstream({
   const follow = status ? followSentence(status, t) : null;
 
   return (
-    <div className="max-w-[760px]">
-      <div className="flex items-baseline justify-between">
+    <div className="mx-auto max-w-[920px]">
+      <div className="top-row">
         <SectionLabel>{t("up.section")}</SectionLabel>
-        <span className="text-[11px] tabular-nums text-faint">
+        <span className="ml-auto text-[11px] tabular-nums text-faint">
           {status?.activeUpstream
             ? t("up.active", { name: status.activeUpstream })
             : status?.upstream
@@ -213,8 +213,10 @@ export function Upstream({
         </span>
       </div>
 
-      <div className="mt-1 grid grid-cols-[132px_1fr_96px] gap-5">
-        <Field label={t("up.protocol")}>
+      <div className="two-col">
+        {/* Configured endpoint */}
+        <section className="card">
+          <div className="field-label">{t("up.protocol")}</div>
           <Segmented
             value={kind === "http" ? "http" : "socks5"}
             options={[
@@ -226,144 +228,143 @@ export function Upstream({
               touch();
             }}
           />
-        </Field>
-        <Field label={t("up.address")}>
-          <input
-            value={host}
-            onChange={(event) => {
-              setHost(event.target.value);
-              touch();
-            }}
-            className={monoInputClass}
-            spellCheck={false}
-            placeholder="127.0.0.1"
-          />
-        </Field>
-        <Field label={t("up.port")}>
-          <input
-            value={port}
-            onChange={(event) => {
-              setPort(event.target.value);
-              touch();
-            }}
-            className={monoInputClass}
-            inputMode="numeric"
-            placeholder="11808"
-          />
-        </Field>
-      </div>
 
-      <div className="mt-5 grid grid-cols-[1fr_180px] gap-5">
-        <Field
-          label={t("up.fallbacks")}
-          hint={t("common.entries", { n: fallbacks.length })}
-        >
-          <textarea
-            value={fallbackText}
-            onChange={(event) => {
-              setFallbackText(event.target.value);
-              touch();
-            }}
-            rows={2}
-            spellCheck={false}
-            placeholder={"socks5 1.2.3.4:1080"}
-            className="w-full resize-none border-0 border-b border-line bg-transparent px-0 py-1.5 font-mono text-[12.5px] leading-5 text-ink outline-none transition-colors duration-150 ease-out placeholder:text-faint focus:border-ink"
-          />
-          <div className="mt-1 text-[10.5px] text-faint">{t("up.fallbackHint")}</div>
-        </Field>
-        <div className="flex flex-col gap-3">
-          <div>
-            <div className="mb-1 text-[11px] tracking-[0.04em] text-faint">{t("up.autoSwitch")}</div>
-            <div className="flex h-8 items-center gap-2.5">
-              <Toggle
-                checked={autoDetect}
-                label={t("up.autoSwitchLabel")}
-                onChange={(next) => {
-                  setAutoDetect(next);
+          <div className="form-grid mt-4">
+            <Field label={t("up.address")}>
+              <input
+                value={host}
+                onChange={(event) => {
+                  setHost(event.target.value);
                   touch();
                 }}
+                className={monoInputClass}
+                spellCheck={false}
+                placeholder="127.0.0.1"
               />
-              <span className="text-[12px] text-muted">
-                {autoDetect ? t("up.failover") : t("up.off")}
-              </span>
-            </div>
-          </div>
-          <div>
-            <div className="mb-1 text-[11px] tracking-[0.04em] text-faint">{t("up.follow")}</div>
-            <div className="flex h-8 items-center gap-2.5">
-              <Toggle
-                checked={autoFollow}
-                label={t("up.followLabel")}
-                onChange={(next) => {
-                  setAutoFollow(next);
+            </Field>
+            <Field label={t("up.port")}>
+              <input
+                value={port}
+                onChange={(event) => {
+                  setPort(event.target.value);
                   touch();
                 }}
+                className={monoInputClass}
+                inputMode="numeric"
+                placeholder="11808"
               />
-              <span className="text-[12px] text-muted">{t("up.follow")}</span>
-            </div>
-            <div className="text-[10.5px] leading-4 text-faint">{t("up.followLabel")}</div>
+            </Field>
           </div>
-        </div>
+
+          <div className="mt-4">
+            <Field label={t("up.fallbacks")} hint={t("common.entries", { n: fallbacks.length })}>
+              <textarea
+                value={fallbackText}
+                onChange={(event) => {
+                  setFallbackText(event.target.value);
+                  touch();
+                }}
+                rows={2}
+                spellCheck={false}
+                placeholder={"socks5 1.2.3.4:1080"}
+                className={`${monoInputClass} w-full resize-none leading-5`}
+              />
+            </Field>
+            <div className="mt-1 text-[10.5px] text-faint">{t("up.fallbackHint")}</div>
+          </div>
+
+          <div className="mt-4 flex flex-wrap items-center gap-2.5">
+            <GhostButton onClick={() => void detect()} disabled={detecting} title={t("up.detectTitle")}>
+              {detecting ? <Spinner /> : null}
+              {t("up.detect")}
+            </GhostButton>
+            <GhostButton onClick={() => void runTest()} disabled={testing} title={t("up.testTitle")}>
+              {testing ? <Spinner /> : null}
+              {t("up.test")}
+            </GhostButton>
+            <span style={{ flex: 1 }} />
+            <PrimaryButton
+              onClick={() =>
+                actions.onSaveUpstream({
+                  kind,
+                  host: host.trim(),
+                  port: Number(port),
+                  fallbacks,
+                  autoDetect,
+                  autoFollow,
+                })
+              }
+              disabled={actions.busy !== "" || actions.switching}
+              title={t("up.saveTitle")}
+            >
+              {actions.busy === "upstream" ? t("common.saving") : t("common.save")}
+            </PrimaryButton>
+            {dirty ? <span className="draft">{t("common.unsaved")}</span> : null}
+          </div>
+
+          {test || testError ? (
+            <div className="mt-3 pl-1 text-[11.5px] tabular-nums text-muted">
+              {testError
+                ? testError
+                : test
+                  ? `${test.ok ? t("up.answered") : t("up.noReply")} · ${formatMillis(test.millis)} · ${test.detail}`
+                  : ""}
+            </div>
+          ) : null}
+        </section>
+
+        {/* Automatic strategy */}
+        <section className="card">
+          <div className="section-title">{t("up.autoSwitch")}</div>
+          <div className="kv-row">
+            <div className="min-w-0">
+              <div className="text-[12.5px] text-ink">{t("up.autoSwitchLabel")}</div>
+              <div className="text-[11px] text-faint">{autoDetect ? t("up.failover") : t("up.off")}</div>
+            </div>
+            <Toggle
+              checked={autoDetect}
+              label={t("up.autoSwitchLabel")}
+              onChange={(next) => {
+                setAutoDetect(next);
+                touch();
+              }}
+            />
+          </div>
+          <div className="kv-row">
+            <div className="min-w-0">
+              <div className="text-[12.5px] text-ink">{t("up.follow")}</div>
+              <div className="text-[10.5px] leading-4 text-faint">{t("up.followLabel")}</div>
+            </div>
+            <Toggle
+              checked={autoFollow}
+              label={t("up.followLabel")}
+              onChange={(next) => {
+                setAutoFollow(next);
+                touch();
+              }}
+            />
+          </div>
+          {follow ? (
+            <div className="mt-3 flex items-center gap-2 text-[11.5px] text-muted" title={follow.detail || undefined}>
+              <Dot tone={follow.tone} size={6} />
+              <span>{follow.text}</span>
+            </div>
+          ) : null}
+        </section>
       </div>
-
-      <div className="mt-5 flex flex-wrap items-center gap-1">
-        <GhostButton onClick={() => void detect()} disabled={detecting} title={t("up.detectTitle")}>
-          {detecting ? t("up.testing") : t("up.detect")}
-        </GhostButton>
-        <GhostButton onClick={() => void runTest()} disabled={testing} title={t("up.testTitle")}>
-          {testing ? t("up.testing") : t("up.test")}
-        </GhostButton>
-        <span className="mx-1 text-[11px] text-faint">|</span>
-        <PrimaryButton
-          onClick={() =>
-            actions.onSaveUpstream({
-              kind,
-              host: host.trim(),
-              port: Number(port),
-              fallbacks,
-              autoDetect,
-              autoFollow,
-            })
-          }
-          disabled={actions.busy !== "" || actions.switching}
-          title={t("up.saveTitle")}
-        >
-          {actions.busy === "upstream" ? t("common.saving") : t("common.save")}
-        </PrimaryButton>
-        {dirty ? <span className="ml-1 text-[11px] text-warn">{t("common.unsaved")}</span> : null}
-      </div>
-
-      {test || testError ? (
-        <div className="mt-2 pl-2 text-[11.5px] tabular-nums text-muted">
-          {testError
-            ? testError
-            : test
-              ? `${test.ok ? t("up.answered") : t("up.noReply")} · ${formatMillis(test.millis)} · ${test.detail}`
-              : ""}
-        </div>
-      ) : null}
-
-      {follow ? (
-        <div
-          className="mt-2 flex items-center gap-2 pl-2 text-[11.5px] text-muted"
-          title={follow.detail || undefined}
-        >
-          <Dot tone={follow.tone} size={6} />
-          <span>{follow.text}</span>
-        </div>
-      ) : null}
 
       <FeedbackBar feedback={actions.feedback} onDismiss={actions.onDismissFeedback} />
 
-      <div className="mt-5">
+      {/* Detected local proxies */}
+      <section className="card mt-5">
+        <div className="section-title">{t("up.localProxy")}</div>
         {proxyError ? (
           <div className="text-[11.5px] text-bad">{proxyError}</div>
         ) : proxies ? (
           proxies.length === 0 ? (
-            <div className="text-[11.5px] text-faint">{t("up.noLocalProxy")}</div>
+            <div className="py-1 text-[12px] text-faint">{t("up.noLocalProxy")}</div>
           ) : (
             <div className="flex flex-col gap-0.5">
-              <span className="mb-0.5 text-[11px] text-faint">{t("up.localProxy")}</span>
               {proxies.map((item) => (
                 <div
                   key={`${item.address}:${item.port}`}
@@ -417,10 +418,10 @@ export function Upstream({
             </div>
           )
         ) : null}
-      </div>
+      </section>
 
-      {/* The history sits under the form it fills: click a row to switch to it, one confirm card, one spinner. */}
-      <div className="mt-9">
+      {/* History */}
+      <section className="card mt-5">
         <div className="flex items-baseline justify-between">
           <SectionLabel>{t("hist.title")}</SectionLabel>
           <span className="text-[11px] text-faint">{t("hist.hint")}</span>
@@ -435,8 +436,6 @@ export function Upstream({
           ) : (
             entries.map((entry) => {
               const name = endpointLabel(entry.kind, entry.host, entry.port);
-              // `status.activeUpstream` is written from the same file with the same shape, so the row whose
-              // name equals it *is* the endpoint in force — no second guess about ports.
               const active = activeEndpoint.length > 0 && name === activeEndpoint;
               return (
                 <div
@@ -491,55 +490,57 @@ export function Upstream({
             })
           )}
         </div>
-      </div>
+      </section>
 
-      <div className="mt-9 flex items-baseline justify-between">
-        <SectionLabel>{t("up.listeners", { list: pinnedList || "—" })}</SectionLabel>
-        <span className="text-[11px] tabular-nums text-faint">
-          {t("common.entries", { n: listeners.length })}
-        </span>
-      </div>
-
-      <div className="mt-2">
-        <div className="grid grid-cols-[64px_1fr_64px_170px_84px] gap-3 px-2 pb-1.5 text-[11px] tracking-[0.04em] text-faint">
-          <span>{t("up.colPort")}</span>
-          <span>{t("up.colAddress")}</span>
-          <span className="text-right">PID</span>
-          <span>{t("up.colProcess")}</span>
-          <span>{t("up.colTag")}</span>
+      {/* Listeners */}
+      <section className="card mt-5">
+        <div className="flex items-baseline justify-between">
+          <SectionLabel>{t("up.listeners", { list: pinnedList || "—" })}</SectionLabel>
+          <span className="text-[11px] tabular-nums text-faint">
+            {t("common.entries", { n: listeners.length })}
+          </span>
         </div>
-        {listeners.map((item, index) => (
-          <div
-            key={`${item.address}:${item.port}:${item.pid}:${index}`}
-            className="reveal grid grid-cols-[64px_1fr_64px_170px_84px] items-center gap-3 px-2 py-1.5 text-[12.5px]"
-          >
-            <span className={`tabular-nums ${item.pinned ? "font-medium text-ink" : "text-muted"}`}>
-              {item.port}
-            </span>
-            <span className="truncate tabular-nums text-muted" title={item.address}>
-              {item.address}
-            </span>
-            <span className="text-right tabular-nums text-faint">{item.pid}</span>
-            <span className="truncate text-muted" title={item.process}>
-              {item.process || "—"}
-            </span>
-            <span className="flex items-center gap-1.5">
-              {item.wildcard ? (
-                <Tag tone="bad" title={t("up.wildcardTitle")}>
-                  0.0.0.0
-                </Tag>
-              ) : item.pinned ? (
-                <Tag tone="neutral">{pinLabel(item.port)}</Tag>
-              ) : null}
-            </span>
+        <div className="mt-2">
+          <div className="grid grid-cols-[64px_1fr_64px_170px_84px] gap-3 px-2 pb-1.5 text-[11px] tracking-[0.04em] text-faint">
+            <span>{t("up.colPort")}</span>
+            <span>{t("up.colAddress")}</span>
+            <span className="text-right">PID</span>
+            <span>{t("up.colProcess")}</span>
+            <span>{t("up.colTag")}</span>
           </div>
-        ))}
-        {listeners.length === 0 ? (
-          <div className="px-2 py-3 text-[12px] text-faint">
-            {listenerError || t("up.noListeners")}
-          </div>
-        ) : null}
-      </div>
+          {listeners.map((item, index) => (
+            <div
+              key={`${item.address}:${item.port}:${item.pid}:${index}`}
+              className="reveal grid grid-cols-[64px_1fr_64px_170px_84px] items-center gap-3 px-2 py-1.5 text-[12.5px]"
+            >
+              <span className={`tabular-nums ${item.pinned ? "font-medium text-ink" : "text-muted"}`}>
+                {item.port}
+              </span>
+              <span className="truncate tabular-nums text-muted" title={item.address}>
+                {item.address}
+              </span>
+              <span className="text-right tabular-nums text-faint">{item.pid}</span>
+              <span className="truncate text-muted" title={item.process}>
+                {item.process || "—"}
+              </span>
+              <span className="flex items-center gap-1.5">
+                {item.wildcard ? (
+                  <Tag tone="bad" title={t("up.wildcardTitle")}>
+                    0.0.0.0
+                  </Tag>
+                ) : item.pinned ? (
+                  <Tag tone="neutral">{pinLabel(item.port)}</Tag>
+                ) : null}
+              </span>
+            </div>
+          ))}
+          {listeners.length === 0 ? (
+            <div className="px-2 py-3 text-[12px] text-faint">
+              {listenerError || t("up.noListeners")}
+            </div>
+          ) : null}
+        </div>
+      </section>
     </div>
   );
 }

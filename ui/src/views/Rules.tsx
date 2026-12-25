@@ -124,8 +124,8 @@ export function Rules({
   };
 
   return (
-    <div className="max-w-[880px]">
-      <div className="flex items-baseline justify-between gap-6">
+    <div className="mx-auto max-w-[920px]">
+      <div className="top-row">
         <div className="min-w-0">
           <div className="text-[15px] font-medium text-ink">
             {t("rules.title")}
@@ -137,7 +137,7 @@ export function Rules({
             {t("rules.order", { path: data?.configPath || t("rules.configNotRead") })}
           </div>
         </div>
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="ml-auto flex shrink-0 items-center gap-2">
           <GhostButton onClick={add} disabled={busy || rules.length >= (data?.maxRules ?? 200)}>
             {t("rules.new")}
           </GhostButton>
@@ -147,17 +147,17 @@ export function Rules({
         </div>
       </div>
 
-      {error ? <div className="mt-3 text-[11.5px] text-bad">{error}</div> : null}
+      {error ? <div className="mb-3 text-[11.5px] text-bad">{error}</div> : null}
 
       {/* The report sits next to the button that produced it: a `pending` sentence is the honest
           answer here, and it must not be something the user has to scroll to find. */}
       {report ? (
-        <div className="mt-3 max-w-[760px] text-[11.5px] leading-5 text-muted" title={report.detail}>
+        <div className="mb-3 max-w-[760px] text-[11.5px] leading-5 text-muted" title={report.detail}>
           {report.text}
         </div>
       ) : null}
 
-      <div className="mt-8">
+      <section className="card mb-5">
         <SectionLabel>{t("rules.list")}</SectionLabel>
         <div className="mt-1 grid grid-cols-[104px_1fr_84px_1fr_56px] gap-3 border-b border-line px-1 pb-2 text-[11px] tracking-[0.04em] text-faint">
           <span>{t("rules.colType")}</span>
@@ -253,9 +253,9 @@ export function Rules({
         {rules.length === 0 ? (
           <div className="px-1 py-3 text-[12px] text-faint">{t("rules.empty")}</div>
         ) : null}
-      </div>
+      </section>
 
-      <div className="mt-8">
+      <section className="card">
         <div className="flex items-baseline justify-between">
           <SectionLabel>{t("rules.preview")}</SectionLabel>
           <span className="text-[11px] text-faint">{t("rules.previewHint")}</span>
@@ -271,7 +271,7 @@ export function Rules({
               : t("rules.tailProxy")}
           </span>
         </div>
-      </div>
+      </section>
     </div>
   );
 }

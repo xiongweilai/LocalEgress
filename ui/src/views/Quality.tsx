@@ -17,28 +17,30 @@ export function Quality({ data, error }: { data: QualityDto | null; error: strin
   }));
 
   return (
-    <div className="max-w-[860px]">
-      <div className="grid grid-cols-4 gap-6">
-        <Key label={t("q.uptime")} value={data ? `${data.onlinePct.toFixed(1)}%` : "—"} note={t("q.uptimeNote")} />
-        <Key
-          label={t("q.avgLatency")}
-          value={data && data.samples > 0 ? `${data.avgLatencyMs} ms` : "—"}
-          note={t("q.avgLatencyNote", { n: data?.degradedMs ?? 300 })}
-        />
-        <Key
-          label={t("q.outages")}
-          value={data ? String(data.interruptions) : "—"}
-          note={t("q.outagesNote")}
-          tone={data && data.interruptions > 0 ? "warn" : "plain"}
-        />
-        <Key
-          label={t("q.proxyShare")}
-          value={data ? `${data.proxyPct}%` : "—"}
-          note={t("q.proxyShareNote")}
-        />
-      </div>
+    <div className="mx-auto max-w-[920px]">
+      <section className="card mb-5">
+        <div className="grid grid-cols-2 gap-6 sm:grid-cols-4">
+          <Key label={t("q.uptime")} value={data ? `${data.onlinePct.toFixed(1)}%` : "—"} note={t("q.uptimeNote")} />
+          <Key
+            label={t("q.avgLatency")}
+            value={data && data.samples > 0 ? `${data.avgLatencyMs} ms` : "—"}
+            note={t("q.avgLatencyNote", { n: data?.degradedMs ?? 300 })}
+          />
+          <Key
+            label={t("q.outages")}
+            value={data ? String(data.interruptions) : "—"}
+            note={t("q.outagesNote")}
+            tone={data && data.interruptions > 0 ? "warn" : "plain"}
+          />
+          <Key
+            label={t("q.proxyShare")}
+            value={data ? `${data.proxyPct}%` : "—"}
+            note={t("q.proxyShareNote")}
+          />
+        </div>
+      </section>
 
-      <div className="mt-8">
+      <section className="card mb-5">
         <div className="flex items-baseline justify-between">
           <div className="text-[11px] tracking-[0.04em] text-muted">{t("q.bar")}</div>
           <div className="text-[11px] tabular-nums text-faint">
@@ -55,9 +57,9 @@ export function Quality({ data, error }: { data: QualityDto | null; error: strin
             {data?.since ? t("q.since", { at: data.since }) : t("q.noSamples")}
           </span>
         </div>
-      </div>
+      </section>
 
-      <div className="mt-8">
+      <section className="card mb-5">
         <div className="flex items-baseline justify-between">
           <div className="text-[11px] tracking-[0.04em] text-muted">{t("q.latency")}</div>
           <div className="text-[11px] tabular-nums text-faint">
@@ -72,9 +74,9 @@ export function Quality({ data, error }: { data: QualityDto | null; error: strin
           )}
         </div>
         <div className="mt-1 text-[11px] leading-5 text-faint">{data?.note ?? ""}</div>
-      </div>
+      </section>
 
-      <div className="mt-8">
+      <section className="card">
         <div className="flex items-baseline justify-between">
           <div className="text-[11px] tracking-[0.04em] text-muted">{t("q.incidents")}</div>
           <div className="text-[11px] tabular-nums text-faint">
@@ -105,9 +107,9 @@ export function Quality({ data, error }: { data: QualityDto | null; error: strin
             </div>
           ) : null}
         </div>
-      </div>
+      </section>
 
-      <div className="mt-8 border-t border-line pt-3 text-[11px] tabular-nums text-faint">
+      <div className="mt-5 text-[11px] tabular-nums text-faint">
         {data
           ? t("q.files", { files: data.files, max: data.maxFiles, dir: data.metricsDir })
           : error

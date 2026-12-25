@@ -147,6 +147,80 @@ html[data-theme="dark"] {
     @apply border-b border-line;
   }
 
+  /* ---- shared view layout ---- */
+  .section-title {
+    @apply mb-3 text-[12px] tracking-[0.04em] text-faint;
+  }
+  .two-col {
+    display: grid;
+    grid-template-columns: 1.2fr 1fr;
+    gap: 20px;
+  }
+  .act-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 4px 18px;
+  }
+  .kv-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 16px;
+    padding: 13px 4px;
+    border-bottom: 1px solid var(--stroke);
+  }
+  .kv-row:last-child {
+    border-bottom: 0;
+  }
+  .form-grid {
+    display: grid;
+    grid-template-columns: 1fr 120px;
+    gap: 14px;
+  }
+  .top-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 18px;
+  }
+  .metric-big {
+    @apply text-[28px] font-semibold tabular-nums text-ink;
+  }
+  .metric-col {
+    padding: 6px 4px;
+  }
+  .metric-col .lab {
+    @apply text-[11px] text-faint;
+  }
+  .set-group {
+    margin-bottom: 30px;
+  }
+  .set-group h2 {
+    @apply text-[13px] font-semibold;
+  }
+  .set-group .g-note {
+    @apply mb-3 text-[11px] text-faint;
+  }
+  .field-label {
+    @apply mb-[7px] text-[11px] tracking-[0.04em] text-faint;
+  }
+  .draft {
+    @apply rounded-[7px] px-[9px] py-[3px] text-[11px] text-warn;
+    background: rgba(245, 158, 11, 0.12);
+  }
+
+  @media (max-width: 900px) {
+    .two-col {
+      grid-template-columns: 1fr;
+    }
+    .form-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+
   /* Frosted card, matching the preview surface. */
   .card {
     background: var(--card);

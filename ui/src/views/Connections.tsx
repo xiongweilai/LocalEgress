@@ -188,29 +188,29 @@ export function Connections({
   const menuGuarded = menu ? isProtected(menu.process) : false;
 
   return (
-    <div className="max-w-[820px]">
-      <div className="flex items-center gap-4">
-        <div className="flex items-baseline gap-2">
-          <span className="text-[23px] font-semibold leading-none tracking-[-0.01em] tabular-nums text-ink">
-            {data?.active ?? 0}
-          </span>
-          <span className="text-[11.5px] text-faint">{t("conn.active")}</span>
+    <div className="mx-auto max-w-[920px]">
+      <section className="card mb-5">
+        <div className="flex flex-wrap items-center gap-6">
+          <div className="flex items-baseline gap-2">
+            <span className="metric-big">{data?.active ?? 0}</span>
+            <span className="text-[11.5px] text-faint">{t("conn.active")}</span>
+          </div>
+          <div className="flex items-baseline gap-3 text-[11.5px] tabular-nums text-faint">
+            <span>↓ {formatBytes(data?.downloadTotal ?? 0)}</span>
+            <span>↑ {formatBytes(data?.uploadTotal ?? 0)}</span>
+            <span>{data ? formatStamp(data.checkedAt) : ""}</span>
+          </div>
+          <div className="ml-auto w-[220px]">
+            <SearchBox value={query} onChange={setQuery} placeholder={t("conn.search")} />
+          </div>
         </div>
-        <div className="flex items-baseline gap-3 text-[11.5px] tabular-nums text-faint">
-          <span>↓ {formatBytes(data?.downloadTotal ?? 0)}</span>
-          <span>↑ {formatBytes(data?.uploadTotal ?? 0)}</span>
-          <span>{data ? formatStamp(data.checkedAt) : ""}</span>
-        </div>
-        <div className="ml-auto w-[220px]">
-          <SearchBox value={query} onChange={setQuery} placeholder={t("conn.search")} />
-        </div>
-      </div>
+      </section>
 
       {error ? (
-        <div className="mt-4 text-[11.5px] text-faint">{error}</div>
+        <div className="mb-4 text-[11.5px] text-faint">{error}</div>
       ) : null}
 
-      <div className="mt-8">
+      <section className="card mb-5">
         <div className="flex items-baseline justify-between">
           <SectionLabel>{t("conn.byProcess")}</SectionLabel>
           <span className="text-[11px] tabular-nums text-faint">
@@ -264,9 +264,9 @@ export function Connections({
                 : t("conn.noActive")}
           </div>
         ) : null}
-      </div>
+      </section>
 
-      <div className="mt-8">
+      <section className="card">
         <div className="flex items-baseline justify-between">
           <SectionLabel>{t("conn.detail")}</SectionLabel>
           <span className="text-[11px] tabular-nums text-faint">
@@ -318,7 +318,7 @@ export function Connections({
             </div>
           ) : null}
         </div>
-      </div>
+      </section>
 
       {menu ? (
         <>

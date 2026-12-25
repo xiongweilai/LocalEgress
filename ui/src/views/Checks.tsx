@@ -93,17 +93,18 @@ export function Checks({
   };
 
   return (
-    <div className="max-w-[760px]">
-      <div className="flex items-baseline justify-between">
-        <SectionLabel>{t("ck.section")}</SectionLabel>
-        <span className="text-[11px] tabular-nums text-faint">
-          {t("ck.healthy", {
-            ok: checks.filter((item) => item.state === "ok").length,
-            total: checks.length,
-          })}
-        </span>
-      </div>
-      <div className="mt-1">
+    <div className="mx-auto max-w-[920px]">
+      <section className="card mb-5">
+        <div className="flex items-baseline justify-between">
+          <SectionLabel>{t("ck.section")}</SectionLabel>
+          <span className="text-[11px] tabular-nums text-faint">
+            {t("ck.healthy", {
+              ok: checks.filter((item) => item.state === "ok").length,
+              total: checks.length,
+            })}
+          </span>
+        </div>
+        <div className="mt-1">
         {checks.map((check) => (
           <div key={check.id} className="reveal flex items-center gap-3 px-2 py-1.5 text-[12.5px]">
             <Dot tone={check.state} size={6} />
@@ -116,9 +117,11 @@ export function Checks({
         {checks.length === 0 ? (
           <div className="px-2 py-3 text-[12px] text-faint">{checksError || t("ck.none")}</div>
         ) : null}
-      </div>
+        </div>
+      </section>
 
-      <div className="mt-9 flex items-center gap-1">
+      <section className="card mb-5">
+        <div className="flex flex-wrap items-center gap-1">
         <GhostButton onClick={onExport} disabled={exporting} title={t("ck.exportTitle")}>
           {exporting ? t("ck.exporting") : t("ck.export")}
         </GhostButton>
@@ -139,10 +142,11 @@ export function Checks({
         <span className="ml-1 truncate text-[11px] text-faint" title={snapshot?.root ?? ""}>
           {snapshot?.root ?? ""}
         </span>
-      </div>
+        </div>
+      </section>
 
       {active ? (
-        <div className="mt-3">
+        <section className="card mb-5">
           <div className="mb-1 flex items-center gap-2 px-2 text-[11px] tabular-nums text-faint">
             <span>{active.at}</span>
             <span>{t("ck.active")}</span>
@@ -184,11 +188,11 @@ export function Checks({
               </span>
             </div>
           ))}
-        </div>
+        </section>
       ) : null}
 
       {diag ? (
-        <div className="mt-4 px-2">
+        <section className="card mb-5">
           <div className="break-all font-mono text-[11.5px] leading-5 text-muted">
             {diag.dryRun ? t("ck.dryRun") : diag.path || "—"}
           </div>
@@ -201,9 +205,9 @@ export function Checks({
               paths: diag.maskedPaths,
             })}
           </div>
-        </div>
+        </section>
       ) : null}
-      {diagError ? <div className="mt-3 px-2 text-[11.5px] text-bad">{diagError}</div> : null}
+      {diagError ? <div className="mb-3 px-2 text-[11.5px] text-bad">{diagError}</div> : null}
 
       <LogTail />
     </div>
