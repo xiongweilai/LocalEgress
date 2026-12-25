@@ -4,6 +4,7 @@ import type { ConfirmRequest } from "./components/Confirm";
 import { Sidebar } from "./components/Sidebar";
 import type { ViewId } from "./components/Sidebar";
 import { TitleBar } from "./components/TitleBar";
+import { AmbientCanvas } from "./components/AmbientCanvas";
 import { formatStamp, presetLabel } from "./lib/derive";
 import { useI18n } from "./lib/i18n";
 import type { Translate } from "./lib/i18n";
@@ -63,6 +64,7 @@ export function feedbackOf(report: WriteReportDto, t: Translate): Feedback {
 export default function App() {
   const { t } = useI18n();
   const [view, setView] = useState<ViewId>("overview");
+  const [navOpen, setNavOpen] = useState(false);
   const [diag, setDiag] = useState<DiagDto | null>(null);
   const [diagError, setDiagError] = useState("");
   const [exporting, setExporting] = useState(false);
@@ -349,13 +351,26 @@ export default function App() {
   };
 
   return (
-    <div className="flex h-screen w-screen select-none flex-col overflow-hidden bg-sheet text-ink">
-      <TitleBar subtitle={subtitle} />
+    <div className="relative flex h-screen w-screen select-none flex-col overflow-hidden bg-sheet text-ink">
+      <AmbientCanvas />
+      <div className="ambient-glow" aria-hidden>
+        <i></i>
+        <i></i>
+        <i></i>
+      </div>
+      <TitleBar subtitle={subtitle} onToggleMenu={() => setNavOpen((value) => !value)} />
       {confirm ? (
         <ConfirmDialog request={confirm} busy={switchBusy} onCancel={() => setConfirm(null)} />
       ) : null}
-      <div className="flex min-h-0 flex-1">
-        <Sidebar active={view} onSelect={setView} root={snapshot?.root ?? ""} version={version} />
+      <div className="relative z-[1] flex min-h-0 flex-1">
+        <Sidebar
+          active={view}
+          onSelect={setView}
+          root={snapshot?.root ?? ""}
+          version={version}
+          open={navOpen}
+          onClose={() => setNavOpen(false)}
+        />
         <main className="min-w-0 flex-1 overflow-y-auto">
           <div className="px-9 py-7">
             {view === "overview" ? (

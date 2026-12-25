@@ -26,7 +26,7 @@ export function FeedbackBar({
       : feedback.tone === "bad"
         ? "bg-bad"
         : feedback.tone === "idle"
-          ? "bg-[#D1D5DB]"
+          ? "bg-[var(--stroke)]"
           : "bg-warn";
   return (
     <div className="mt-3 flex items-start gap-2">
@@ -43,7 +43,7 @@ export function FeedbackBar({
           onClick={onDismiss}
           title={t("fb.dismiss")}
           aria-label={t("fb.dismiss")}
-          className="-mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded text-[13px] leading-none text-faint transition-colors duration-150 ease-out hover:bg-[#F3F4F6] hover:text-ink"
+          className="-mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded text-[13px] leading-none text-faint transition-colors duration-150 ease-out hover:bg-hover hover:text-ink"
         >
           ×
         </button>

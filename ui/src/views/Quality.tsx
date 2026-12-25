@@ -50,7 +50,7 @@ export function Quality({ data, error }: { data: QualityDto | null; error: strin
           <Legend color="#10B981" label={t("q.legendHealthy")} />
           <Legend color="#F59E0B" label={t("q.legendDegraded")} />
           <Legend color="#F43F5E" label={t("q.legendDown")} />
-          <Legend color="#E5E7EB" label={t("q.legendNone")} />
+          <Legend color="var(--stroke)" label={t("q.legendNone")} />
           <span className="ml-auto tabular-nums">
             {data?.since ? t("q.since", { at: data.since }) : t("q.noSamples")}
           </span>
@@ -172,7 +172,7 @@ function colorOf(slot: string): string {
     case "down":
       return "#F43F5E";
     default:
-      return "#E5E7EB";
+      return "var(--stroke)";
   }
 }
 

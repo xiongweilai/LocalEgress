@@ -2,6 +2,63 @@
 @tailwind components;
 @tailwind utilities;
 
+/* ============================== design tokens ============================== */
+:root {
+  --bg: #fafafb;
+  --ink: #18181b;
+  --body: #3f3f46;
+  --muted: #71717a;
+  --faint: #a1a1aa;
+  --card: rgba(255, 255, 255, 0.8);
+  --card-hover: rgba(255, 255, 255, 0.93);
+  --input: rgba(242, 243, 245, 0.86);
+  --input-hover: rgba(236, 238, 241, 0.95);
+  --input-focus: #ffffff;
+  --input-border: rgba(24, 24, 27, 0.16);
+  --shadow: 0 18px 50px -14px rgba(24, 24, 27, 0.075), 0 4px 12px -2px rgba(24, 24, 27, 0.028);
+  --shadow-hover: 0 26px 60px -14px rgba(24, 24, 27, 0.115), 0 6px 16px -2px rgba(24, 24, 27, 0.04);
+  --ok: #10b981;
+  --blue: #3b82f6;
+  --warn: #f59e0b;
+  --bad: #ef4444;
+  --gold: #d4af37;
+  --gold-soft: #f7e39c;
+  --gold-deep: #9f7512;
+  --clay: #d97757;
+  --clay-hover: #c6613f;
+  --clay-soft: rgba(217, 119, 87, 0.12);
+  --on-clay: #ffffff;
+  --ice: #7ab6e8;
+  --ice-deep: #3e7fb8;
+  --nav-bg: rgba(255, 255, 255, 0.86);
+  --nav-border: rgba(24, 24, 27, 0.06);
+  --row-hover: #f3f4f6;
+  --backdrop: rgba(24, 24, 27, 0.18);
+  --stroke: #e5e7eb;
+}
+
+html[data-theme="dark"] {
+  --bg: #070709;
+  --ink: #fafafa;
+  --body: #d4d4d8;
+  --muted: #a1a1aa;
+  --faint: #71717a;
+  --card: rgba(22, 22, 26, 0.7);
+  --card-hover: rgba(22, 22, 26, 0.82);
+  --input: rgba(38, 38, 44, 0.6);
+  --input-hover: rgba(48, 48, 56, 0.7);
+  --input-focus: #18181b;
+  --input-border: rgba(250, 250, 250, 0.16);
+  --shadow: 0 18px 50px -14px rgba(0, 0, 0, 0.55), 0 4px 12px -2px rgba(0, 0, 0, 0.35);
+  --shadow-hover: 0 26px 60px -14px rgba(0, 0, 0, 0.6), 0 6px 16px -2px rgba(0, 0, 0, 0.4);
+  --nav-bg: rgba(20, 20, 24, 0.86);
+  --nav-border: rgba(250, 250, 250, 0.08);
+  --row-hover: rgba(250, 250, 250, 0.06);
+  --backdrop: rgba(0, 0, 0, 0.42);
+  --stroke: #26262c;
+  --clay-soft: rgba(217, 119, 87, 0.18);
+}
+
 @layer base {
   html,
   body,
@@ -11,12 +68,19 @@
 
   body {
     margin: 0;
-    background: #ffffff;
-    color: #111111;
-    font-family: Inter, "Segoe UI Variable", "Microsoft YaHei UI", sans-serif;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: "Soho Sans", Inter, -apple-system, BlinkMacSystemFont, "Segoe UI Variable",
+      "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
     font-feature-settings: "cv05" 1;
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
+    overflow: hidden;
+    transition: background 0.35s ease, color 0.35s ease;
+  }
+
+  ::placeholder {
+    color: var(--faint);
   }
 
   /* A quiet scrollbar: no track, no arrows, no border. */
@@ -29,34 +93,28 @@
   }
   ::-webkit-scrollbar-thumb {
     background: transparent;
-    border-radius: 9999px;
+    border-radius: 999px;
   }
   *:hover::-webkit-scrollbar-thumb {
-    background: #e5e7eb;
+    background: var(--stroke);
   }
   ::-webkit-scrollbar-thumb:hover {
-    background: #d1d5db;
+    background: var(--faint);
   }
 
-  /*
-    Keyboard focus, in this window's own language.
-
-    The browser default is a 2 px black ring, which on a borderless white canvas reads as a rendering
-    bug — it fights the hover tint it lands on top of. A soft #E5E7EB ring does the same job (it still
-    only appears for keyboard users) without becoming the darkest thing on the page.
-  */
+  /* Keyboard focus ring stays on theme ink. */
   button:focus-visible,
   a:focus-visible,
   [role="menuitem"]:focus-visible,
   [role="switch"]:focus-visible,
   [role="button"]:focus-visible {
     outline: none;
-    box-shadow: 0 0 0 2px #e5e7eb;
+    box-shadow: 0 0 0 2px var(--ink);
   }
 }
 
 @layer components {
-  /* The one interaction surface: flat on white until hovered or focused by keyboard. */
+  /* The one hoverable surface: flat until the pointer or keyboard lands on it. */
   .reveal {
     @apply rounded-lg bg-transparent transition-colors duration-150 ease-out;
   }
@@ -66,6 +124,7 @@
   .reveal:focus-visible {
     @apply bg-hover outline-none;
   }
+
   .metric-value {
     @apply text-[26px] font-medium leading-none tracking-tight tabular-nums text-ink;
   }
@@ -78,13 +137,320 @@
     @apply inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-1.5 py-0.5 text-[11px] leading-none;
   }
 
-  /* A quieter pill for a two-letter country code: it sits beside a 23px number and must not compete. */
   .pill-xs {
     @apply inline-flex shrink-0 items-center whitespace-nowrap rounded px-1 py-[2px] text-[10px] font-medium leading-none tracking-[0.04em];
+    background: var(--row-hover);
+    color: var(--muted);
   }
 
-  /* The hairline under a block title: one edge, never a box. */
   .hairline {
     @apply border-b border-line;
+  }
+
+  /* Frosted card, matching the preview surface. */
+  .card {
+    background: var(--card);
+    backdrop-filter: blur(16px);
+    border-radius: 20px;
+    box-shadow: var(--shadow);
+    padding: 22px;
+    transition: box-shadow 0.34s ease, transform 0.34s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .card:hover {
+    box-shadow: var(--shadow-hover);
+  }
+
+  /* Clay primary: the one committing action for ordinary flows. */
+  .btn-primary {
+    @apply inline-flex h-9 items-center gap-1.5 rounded-[11px] px-4 text-[12.5px] font-semibold text-onclay;
+    background: var(--clay);
+    box-shadow: 0 4px 14px rgba(217, 119, 87, 0.28);
+    transition: transform 0.34s cubic-bezier(0.22, 1, 0.36, 1), background 0.15s ease, box-shadow 0.34s ease;
+  }
+  .btn-primary:hover:not(:disabled) {
+    transform: translateY(-2px);
+    background: var(--clay-hover);
+  }
+  .btn-primary:disabled {
+    cursor: default;
+    opacity: 0.55;
+  }
+
+  /* Clay ghost: soft clay wash with clay text. */
+  .btn-ghost {
+    @apply inline-flex h-[34px] items-center gap-1.5 rounded-[10px] px-3.5 text-[12.5px];
+    background: var(--clay-soft);
+    color: var(--clay);
+    transition: transform 0.34s cubic-bezier(0.22, 1, 0.36, 1), background 0.15s ease;
+  }
+  .btn-ghost:hover:not(:disabled) {
+    transform: translateY(-2px);
+    background: rgba(217, 119, 87, 0.2);
+  }
+  .btn-ghost:disabled {
+    cursor: default;
+    opacity: 0.55;
+  }
+  .btn-ghost.danger {
+    color: var(--bad);
+    background: rgba(239, 68, 68, 0.1);
+  }
+  .btn-ghost.danger:hover:not(:disabled) {
+    background: rgba(239, 68, 68, 0.18);
+  }
+
+  /* A quiet list row with a gentle slide-in on hover. */
+  .row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px;
+    border-radius: 11px;
+    transition: transform 0.42s cubic-bezier(0.34, 1.56, 0.64, 1), background 0.15s ease;
+  }
+  .row:hover {
+    background: var(--row-hover);
+    transform: translateX(6px);
+  }
+
+  /* ============================== status capsule ============================== */
+  /*
+   * Method A: a static capsule whose outline never rotates. A huge square conic
+   * disc sits behind the opaque core and rotates inside the clipped 2px edge.
+   */
+  .gilded-btn {
+    position: relative;
+    display: inline-flex;
+    padding: 2px;
+    border-radius: 9999px;
+    overflow: hidden;
+  }
+  .gilded-btn::before {
+    content: "";
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 240%;
+    aspect-ratio: 1 / 1;
+    background: conic-gradient(
+      from 0deg,
+      rgba(212, 175, 55, 0.12) 0deg,
+      rgba(212, 175, 55, 0.35) 60deg,
+      #f7e39c 115deg,
+      #fff9e2 150deg,
+      #d4af37 190deg,
+      #9f7512 245deg,
+      rgba(212, 175, 55, 0.12) 360deg
+    );
+    transform: translate(-50%, -50%) rotate(0deg);
+    animation: goldSpin 9s linear infinite;
+  }
+  @keyframes goldSpin {
+    to {
+      transform: translate(-50%, -50%) rotate(360deg);
+    }
+  }
+  .gilded-core {
+    position: relative;
+    z-index: 1;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    height: 64px;
+    padding: 0 56px;
+    border-radius: 9999px;
+    background: var(--card);
+    backdrop-filter: blur(16px);
+    color: var(--ink);
+    font-size: 22px;
+    font-weight: 600;
+    letter-spacing: 0.16em;
+    transition: background 0.25s ease, color 0.25s ease;
+  }
+  .gilded-core .rdot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: var(--gold);
+  }
+
+  /* Paused: iced light-blue box, ice-blue text, frost edge + drifting snow. */
+  .gilded-btn.paused::before {
+    animation: none;
+    opacity: 0.9;
+    background: conic-gradient(
+      from 0deg,
+      rgba(168, 216, 235, 0.16) 0deg,
+      rgba(255, 255, 255, 0.9) 60deg,
+      #dceff7 115deg,
+      #ffffff 150deg,
+      #a8d8eb 190deg,
+      #bfe3f2 245deg,
+      rgba(168, 216, 235, 0.16) 360deg
+    );
+  }
+  .gilded-btn.paused .gilded-core {
+    background: #e6f2fb;
+    color: #3e7fb8;
+  }
+  .gilded-btn.paused .rdot {
+    background: var(--ice);
+  }
+  html[data-theme="dark"] .gilded-btn.paused .gilded-core {
+    background: rgba(122, 182, 232, 0.16);
+    color: #9ccbef;
+  }
+  html[data-theme="dark"] .frost-snow span {
+    color: #c8e6f5;
+  }
+
+  .frost-snow {
+    position: absolute;
+    inset: -22px;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.25s ease;
+  }
+  .gilded-btn.paused ~ .frost-snow {
+    opacity: 1;
+  }
+  .frost-snow span {
+    position: absolute;
+    font-size: 15px;
+    line-height: 1;
+    color: #5e9fcf;
+    opacity: 0;
+    animation: snowFloat 4s ease-in-out infinite;
+  }
+  .frost-snow .f1 {
+    left: 4%;
+    top: 32%;
+    animation-delay: 0s;
+  }
+  .frost-snow .f2 {
+    left: 16%;
+    top: 8%;
+    animation-delay: 0.7s;
+  }
+  .frost-snow .f3 {
+    right: 12%;
+    top: 20%;
+    animation-delay: 1.3s;
+  }
+  .frost-snow .f4 {
+    right: 4%;
+    top: 42%;
+    animation-delay: 1.9s;
+  }
+  .frost-snow .f5 {
+    left: 36%;
+    top: -6%;
+    animation-delay: 2.4s;
+  }
+  .frost-snow .f6 {
+    right: 28%;
+    top: -8%;
+    animation-delay: 1s;
+  }
+  @keyframes snowFloat {
+    0% {
+      transform: translateY(8px) rotate(0deg);
+      opacity: 0;
+    }
+    25% {
+      opacity: 0.95;
+    }
+    100% {
+      transform: translateY(-12px) rotate(30deg);
+      opacity: 0;
+    }
+  }
+}
+
+/* ============================== menu bubble entrance ============================== */
+.menu-backdrop {
+  opacity: 0;
+  animation: backdropIn 0.22s ease forwards;
+}
+.menu-bubble {
+  opacity: 0;
+  transform: translateY(-10px) scale(0.96);
+  transform-origin: top left;
+  animation: bubbleIn 0.34s cubic-bezier(0.34, 1.25, 0.64, 1) forwards;
+}
+@keyframes bubbleIn {
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+@keyframes backdropIn {
+  to {
+    opacity: 1;
+  }
+}
+
+/* Ambient layers: canvas plus soft breathing glows behind the shell. */
+#bg-canvas {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+}
+.ambient-glow {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+  filter: blur(10px);
+}
+.ambient-glow i {
+  position: absolute;
+  border-radius: 50%;
+  opacity: 0.5;
+  animation: breathe 28s ease-in-out infinite alternate;
+}
+.ambient-glow i:nth-child(1) {
+  width: 52vw;
+  height: 52vw;
+  left: -14vw;
+  top: -18vw;
+  background: radial-gradient(circle, rgba(212, 175, 55, 0.1), transparent 62%);
+}
+.ambient-glow i:nth-child(2) {
+  width: 46vw;
+  height: 46vw;
+  right: -16vw;
+  top: 8vw;
+  background: radial-gradient(circle, rgba(59, 130, 246, 0.1), transparent 60%);
+  animation-delay: -9s;
+}
+.ambient-glow i:nth-child(3) {
+  width: 40vw;
+  height: 40vw;
+  left: 22vw;
+  bottom: -20vw;
+  background: radial-gradient(circle, rgba(16, 185, 129, 0.09), transparent 60%);
+  animation-delay: -18s;
+}
+@keyframes breathe {
+  0% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  100% {
+    transform: translate3d(4vw, 3vw, 0) scale(1.12);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gilded-btn::before,
+  .frost-snow span,
+  .ambient-glow i {
+    animation: none;
+  }
+  .row:hover,
+  .card:hover {
+    transform: none;
   }
 }

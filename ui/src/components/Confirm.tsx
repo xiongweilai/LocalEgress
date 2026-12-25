@@ -50,7 +50,7 @@ export function ConfirmDialog({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/10"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--backdrop)]"
       onMouseDown={cancel}
       role="presentation"
     >
@@ -60,7 +60,8 @@ export function ConfirmDialog({
         aria-label={request.title}
         // Stops a click inside the card from reaching the veil's cancel handler.
         onMouseDown={(event) => event.stopPropagation()}
-        className="w-[360px] select-none rounded-xl bg-white px-6 pb-5 pt-5 shadow-[0_16px_48px_rgba(17,24,39,0.16)]"
+        className="w-[360px] select-none rounded-xl px-6 pb-5 pt-5 shadow-[0_16px_48px_rgba(17,24,39,0.16)]"
+        style={{ background: "var(--card)", backdropFilter: "blur(16px)" }}
       >
         <div className="text-[14px] font-medium leading-5 text-ink">{request.title}</div>
         <p className="mt-2 text-[11.5px] leading-5 text-muted">{request.detail}</p>

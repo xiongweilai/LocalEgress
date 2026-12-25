@@ -27,7 +27,7 @@ import {
 import { useI18n } from "../lib/i18n";
 import type { Translate } from "../lib/i18n";
 import { useRate } from "../lib/useRate";
-import { Dot, CodeTag, GhostButton, Metric, PrimaryButton, Segmented, Sparkline, Tag } from "../components/Primitives";
+import { Dot, CodeTag, GhostButton, Segmented, Sparkline, Tag } from "../components/Primitives";
 import { FeedbackBar } from "../components/FeedbackBar";
 import type { Feedback } from "../App";
 
@@ -102,28 +102,47 @@ export function Overview({
     }
   };
 
+  const proxyValue = probeValue(probe, probing, probeError, "proxy", t);
+  const proxyNote = probeNote(probe, probing, probeError, "proxy", t);
+  const directValue = probeValue(probe, probing, probeError, "direct", t);
+  const directNote = probeNote(probe, probing, probeError, "direct", t);
+
   return (
-    <div className="max-w-[780px]">
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-2">
-          <Dot tone={head.tone} />
-          <span className="text-[13px] text-ink">{head.text}</span>
-          <span className="text-[11.5px] tabular-nums text-faint">{formatStamp(status?.time ?? "")}</span>
+    <div className="mx-auto max-w-[740px]">
+      {/* Centered headline: crumb, state capsule, egress mode. */}
+      <div className="pt-3 text-center">
+        <div className="flex items-center justify-center gap-2 text-[11.5px] tracking-[0.03em] text-faint">
+          <Dot tone={head.tone} size={6} />
+          <span>{head.text}</span>
+          {status?.time ? <span className="tabular-nums">{formatStamp(status.time)}</span> : null}
         </div>
-        {serviceDown ? (
-          <PrimaryButton
-            onClick={actions.onStartService}
-            disabled={startingService}
-            title={t("ov.startServiceTitle")}
-          >
-            {startingService ? t("ov.startingService") : t("ov.startService")}
-          </PrimaryButton>
-        ) : null}
+
+        <div className="mt-[18px] flex justify-center">
+          <div className={`gilded-btn ${paused ? "paused" : ""}`}>
+            <div className="gilded-core">
+              <span className="rdot" />
+              <span className="gilded-text">{paused ? t("ov.paused") : t("ov.connected")}</span>
+            </div>
+          </div>
+          <div className="frost-snow" aria-hidden>
+            <span className="f1">❄︎</span>
+            <span className="f2">❄︎</span>
+            <span className="f3">❄︎</span>
+            <span className="f4">❄︎</span>
+            <span className="f5">❄︎</span>
+            <span className="f6">❄︎</span>
+          </div>
+        </div>
+
+        <div className="mt-3 text-[12.5px] text-muted">
+          {t("ov.egressMode")}：
+          <b className="font-semibold text-ink">{path === "upstream" ? t("ov.upstream") : t("ov.direct")}</b>
+        </div>
       </div>
 
       {follow ? (
         <div
-          className="mt-2 flex items-center gap-2 text-[11.5px] text-muted"
+          className="mt-2 flex items-center justify-center gap-2 text-[11.5px] text-muted"
           title={follow.detail || undefined}
         >
           <Dot tone={follow.tone} size={6} />
@@ -131,104 +150,36 @@ export function Overview({
         </div>
       ) : null}
 
-      {/*
-        Three addresses, three different facts: what the world sees, what China sees, what the NIC has.
-        This is the one grouped surface in the window — a single #F9FAFB panel, no border, no shadow —
-        because these three numbers are the whole point of the page.
-      */}
-      <div className="mt-8 rounded-xl bg-panel px-6 py-5">
-        <div className="grid grid-cols-3 gap-6">
-          <Metric
-            label={t("ov.exitIp")}
-            value={probeValue(probe, probing, probeError, "proxy", t)}
-            note={probeNote(probe, probing, probeError, "proxy", t)}
-            title={probe?.detail || probeError || undefined}
-            labelTrailing={
-              probe?.proxyCountry ? (
-                <CodeTag title={probe.proxyCountry}>{countryTag(probe.proxyCountry)}</CodeTag>
-              ) : undefined
-            }
-          />
-          <Metric
-            label={t("ov.directIp")}
-            value={probeValue(probe, probing, probeError, "direct", t)}
-            note={probeNote(probe, probing, probeError, "direct", t)}
-            title={probe?.detail || probeError || undefined}
-          />
-          <Metric
-            label={t("ov.machineIp")}
-            level="secondary"
-            value={egress?.ipv4 || "—"}
-            note={egress ? `${egress.name} · /${egress.prefixLen}` : t("ov.noEgress")}
-            title={egress ? `${egress.description} · ifIndex ${egress.ifIndex}` : undefined}
-          />
-        </div>
-      </div>
-
-      <div className="mt-8 grid grid-cols-3 gap-6">
-        <Metric
-          label={t("ov.egressAdapter")}
-          level="secondary"
-          value={egress?.name || "—"}
-          note={status?.outboundInterface ? t("ov.pinned") : t("ov.autoDetected")}
-        />
-        <Metric
-          label={t("ov.lease")}
-          level="secondary"
-          value={status ? shortLease(status.leaseId) : "—"}
-          note={status?.leasePhase ? status.leasePhase : t("ov.noLease")}
-          title={status?.leaseId ? t("ov.fullLease", { id: status.leaseId }) : undefined}
-        />
-        <Metric
-          label={t("ov.path")}
-          level="secondary"
-          value={path === "upstream" ? t("ov.upstream") : t("ov.direct")}
-          note={
-            status
-              ? `${presetLabel(preset, t)} · ${upstreamLabel(status, config, t)}`
-              : "—"
+      {/* Three addresses, three facts: what the world sees, what China sees, what the NIC has. */}
+      <div className="mt-[34px] grid grid-cols-3 gap-6 text-center">
+        <Tile
+          label={t("ov.exitIp")}
+          trailing={
+            probe?.proxyCountry ? (
+              <CodeTag title={probe.proxyCountry}>{countryTag(probe.proxyCountry)}</CodeTag>
+            ) : undefined
           }
-          title={status?.preset ? t("ov.preset", { name: status.preset }) : undefined}
+          value={proxyValue}
+          note={proxyNote}
+          title={probe?.detail || probeError || undefined}
+        />
+        <Tile label={t("ov.directIp")} value={directValue} note={directNote} title={probe?.detail || probeError || undefined} />
+        <Tile
+          label={t("ov.machineIp")}
+          value={egress?.ipv4 || "—"}
+          note={egress ? `${egress.name} · /${egress.prefixLen}` : t("ov.noEgress")}
+          title={egress ? `${egress.description} · ifIndex ${egress.ifIndex}` : undefined}
         />
       </div>
 
-      <div className="mt-8 flex items-end justify-between gap-8">
-        <div className="shrink-0">
-          <div className="flex items-baseline gap-2">
-            <span className="text-[11px] text-info">↓</span>
-            <span className="text-[23px] font-semibold leading-none tracking-[-0.01em] tabular-nums text-ink">
-              {formatRate(rate.down)}
-            </span>
-            <span className="ml-3 text-[11px] text-ok">↑</span>
-            <span className="text-[15px] font-medium leading-none tabular-nums text-body">
-              {formatRate(rate.up)}
-            </span>
-          </div>
-          <div className="mt-2 text-[11px] text-faint">
-            {connectionsError
-              ? t("ov.controllerUnavailable", { error: connectionsError })
-              : connections
-                ? t("ov.activeConnections", {
-                    n: connections.active,
-                    at: formatStamp(connections.checkedAt),
-                  })
-                : t("ov.sampling")}
-          </div>
-        </div>
-        <div className="min-w-0 flex-1">
-          <Sparkline down={rate.downHistory} up={rate.upHistory} height={46} />
-        </div>
-      </div>
-
-      {/* The action strip: three quiet controls, no card, no fill — the canvas stays white. */}
-      <div className="mt-8 flex flex-wrap items-center gap-3 border-t border-line pt-4">
+      {/* Action strip: preset, pause/resume, refresh, self-help. */}
+      <div className="mt-[30px] flex flex-wrap items-center justify-center gap-2.5">
         <Segmented
           value={preset}
           options={presetOptions(t)}
           onChange={(next) => actions.onSetPreset(next)}
           disabled={actions.busy !== ""}
         />
-        <span className="text-[11px] text-line">|</span>
         <GhostButton
           onClick={() => actions.onTogglePause(!paused)}
           disabled={actions.busy !== ""}
@@ -240,11 +191,7 @@ export function Overview({
               ? t("ov.resume")
               : t("ov.pause")}
         </GhostButton>
-        <GhostButton
-          onClick={onRefreshProbe}
-          disabled={probing}
-          title={t("ov.refreshIpTitle")}
-        >
+        <GhostButton onClick={onRefreshProbe} disabled={probing} title={t("ov.refreshIpTitle")}>
           {probing ? t("ov.probing") : t("ov.refreshIp")}
         </GhostButton>
         {serviceDown ? (
@@ -257,6 +204,66 @@ export function Overview({
           </GhostButton>
         ) : null}
         {paused ? <Tag tone="warn">{t("ov.paused")}</Tag> : null}
+      </div>
+
+      {/* Rate card: current down/up, active count, sparkline, and the three egress facts. */}
+      <div className="card mt-[30px]">
+        <div className="flex items-baseline gap-4">
+          <span className="text-info">↓</span>
+          <span className="text-[26px] font-semibold leading-none tabular-nums text-ink">
+            {formatRate(rate.down)}
+          </span>
+          <span className="text-ok">↑</span>
+          <span className="text-[15px] font-medium leading-none tabular-nums text-body">
+            {formatRate(rate.up)}
+          </span>
+          <span className="flex-1" />
+          <span className="text-[11px] text-faint">
+            {connectionsError
+              ? t("ov.controllerUnavailable", { error: connectionsError })
+              : connections
+                ? t("ov.activeConnections", {
+                    n: connections.active,
+                    at: formatStamp(connections.checkedAt),
+                  })
+                : t("ov.sampling")}
+          </span>
+        </div>
+
+        <div className="mt-4">
+          <Sparkline down={rate.downHistory} up={rate.upHistory} height={46} />
+        </div>
+
+        <div className="mt-4 flex flex-col gap-0.5">
+          <div className="row">
+            <Dot tone={present ? "ok" : "idle"} size={6} />
+            <span className="text-[13px]">{t("ov.egressAdapter")}</span>
+            <span className="flex-1" />
+            <span className="muted font-mono text-[12.5px]">
+              {egress?.name || "—"}
+              <span className="text-faint">
+                · {status?.outboundInterface ? t("ov.pinned") : t("ov.autoDetected")}
+              </span>
+            </span>
+          </div>
+          <div className="row">
+            <Dot tone="idle" size={6} />
+            <span className="text-[13px]">{t("ov.lease")}</span>
+            <span className="flex-1" />
+            <span className="muted font-mono text-[12.5px]">
+              {status ? shortLease(status.leaseId) : "—"}
+              {status?.leasePhase ? <Tag tone="ok"> {status.leasePhase}</Tag> : null}
+            </span>
+          </div>
+          <div className="row">
+            <Dot tone="idle" size={6} />
+            <span className="text-[13px]">{t("ov.path")}</span>
+            <span className="flex-1" />
+            <span className="muted font-mono text-[12.5px]">
+              {status ? `${presetLabel(preset, t)} · ${upstreamLabel(status, config, t)}` : "—"}
+            </span>
+          </div>
+        </div>
       </div>
 
       <FeedbackBar feedback={actions.feedback} onDismiss={actions.onDismissFeedback} />
@@ -300,6 +307,33 @@ export function Overview({
       {snapshot && !snapshot.statusPresent && snapshot.statusError ? (
         <div className="mt-8 text-[11.5px] text-faint">{snapshot.statusError}</div>
       ) : null}
+    </div>
+  );
+}
+
+function Tile({
+  label,
+  trailing,
+  value,
+  note,
+  title,
+}: {
+  label: string;
+  trailing?: React.ReactNode;
+  value: string;
+  note: string;
+  title?: string;
+}) {
+  return (
+    <div title={title}>
+      <div className="flex items-center justify-center gap-1.5 text-[11px] text-muted">
+        {label}
+        {trailing}
+      </div>
+      <div className="mt-2 font-mono text-[23px] font-semibold tracking-[-0.01em] tabular-nums text-ink">
+        {value}
+      </div>
+      <div className="mt-1.5 text-[11px] text-faint">{note}</div>
     </div>
   );
 }

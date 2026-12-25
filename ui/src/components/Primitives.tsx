@@ -14,7 +14,7 @@ export function Dot({
         ? "bg-warn"
         : tone === "bad"
           ? "bg-bad"
-          : "bg-[#D1D5DB]";
+          : "bg-[var(--stroke)]";
   return (
     <span
       aria-hidden
@@ -24,17 +24,20 @@ export function Dot({
   );
 }
 
-/** Flat, borderless, and only visible as a surface once the pointer or the keyboard is on it. */
+/** Clay ghost: soft clay wash with clay text, for ordinary secondary actions. */
 export function GhostButton({
   children,
   onClick,
   title,
   disabled,
+  danger,
 }: {
   children: ReactNode;
   onClick: () => void;
   title?: string;
   disabled?: boolean;
+  /** Weakened red wash for destructive / undo flows. */
+  danger?: boolean;
 }) {
   return (
     <button
@@ -42,14 +45,14 @@ export function GhostButton({
       title={title}
       onClick={onClick}
       disabled={disabled}
-      className="reveal inline-flex h-8 items-center gap-2 px-2.5 text-[12.5px] text-ink disabled:cursor-default disabled:text-faint disabled:hover:bg-transparent"
+      className={`btn-ghost ${danger ? "danger" : ""}`}
     >
       {children}
     </button>
   );
 }
 
-/** The one committing action on a form. Small and dark — an element, not a banner. */
+/** The one committing action on a form: solid Clay, white text. */
 export function PrimaryButton({
   children,
   onClick,
@@ -67,7 +70,7 @@ export function PrimaryButton({
       title={title}
       onClick={onClick}
       disabled={disabled}
-      className="inline-flex h-8 items-center rounded-lg bg-ink px-3 text-[12.5px] font-medium text-white transition-opacity duration-150 ease-out disabled:cursor-default disabled:bg-[#D1D5DB]"
+      className="btn-primary"
     >
       {children}
     </button>
@@ -101,8 +104,8 @@ export function SectionLabel({ children }: { children: ReactNode }) {
 }
 
 /**
- * Three type sizes, three jobs. `primary` is the number the window exists for (23px, semibold, ink);
- * `secondary` is context the user reads only after the primary one (15px, medium, #374151); `tertiary`
+ * Three type sizes, three jobs. `primary` is the number the window exists for (22px, semibold, ink);
+ * `secondary` is context the user reads only after the primary one (15px, medium, body); `tertiary`
  * is the same thing for a dense list. A label never gets bolder than the value it labels.
  */
 export function Metric({
@@ -160,13 +163,13 @@ export function Tag({
 }) {
   const style =
     tone === "bad"
-      ? "bg-[#FEF2F2] text-bad"
+      ? "bg-[rgba(239,68,68,.12)] text-bad"
       : tone === "warn"
-        ? "bg-[#FFFBEB] text-warn"
+        ? "bg-[rgba(245,158,11,.13)] text-warn"
         : tone === "ok"
-          ? "bg-[#ECFDF5] text-ok"
+          ? "bg-[rgba(16,185,129,.12)] text-ok"
           : tone === "info"
-            ? "bg-[#EFF6FF] text-info"
+            ? "bg-[rgba(59,130,246,.12)] text-info"
             : "bg-hover text-muted";
   return (
     <span className={`pill ${style}`} title={title}>
@@ -175,10 +178,10 @@ export function Tag({
   );
 }
 
-/** The 10 px country code: a whisper next to a 23 px address, not a second badge. */
+/** The 10 px country code: a whisper next to a 22 px address, not a second badge. */
 export function CodeTag({ children, title }: { children: ReactNode; title?: string }) {
   return (
-    <span className="pill-xs bg-[#F3F4F6] text-muted" title={title}>
+    <span className="pill-xs" title={title}>
       {children}
     </span>
   );
@@ -206,11 +209,10 @@ export function Field({
 }
 
 export const inputClass =
-  "h-8 w-full border-0 border-b border-[#E5E7EB] bg-transparent px-0 text-[13px] text-ink outline-none transition-colors duration-150 ease-out placeholder:text-faint focus:border-ink";
-
+  "h-8 w-full border-0 border-b bg-transparent px-0 text-[13px] text-ink outline-none transition-colors duration-150 ease-out placeholder:text-faint focus:border-ink";
 export const monoInputClass = `${inputClass} font-mono text-[12.5px] tabular-nums`;
 
-/** Two or three mutually exclusive choices, sitting flat on the canvas. */
+/** Two or three mutually exclusive choices; the selected one is solid Clay. */
 export function Segmented<T extends string>({
   value,
   options,
@@ -223,7 +225,7 @@ export function Segmented<T extends string>({
   disabled?: boolean;
 }) {
   return (
-    <div className="inline-flex items-center gap-0.5">
+    <div className="inline-flex items-center gap-0.5 rounded-full p-[3px]" style={{ background: "var(--card)" }}>
       {options.map((option) => {
         const active = option.id === value;
         return (
@@ -235,10 +237,11 @@ export function Segmented<T extends string>({
               if (!active) onChange(option.id);
             }}
             className={[
-              "inline-flex h-7 items-center rounded-lg px-2.5 text-[12px] transition-colors duration-150 ease-out",
-              active ? "bg-hover font-medium text-ink" : "text-muted hover:bg-hover hover:text-ink",
+              "inline-flex h-7 items-center rounded-full px-3 text-[12px] transition-colors duration-150 ease-out",
+              active ? "font-semibold text-onclay" : "text-muted hover:text-ink",
               disabled ? "cursor-default opacity-60" : "",
             ].join(" ")}
+            style={active ? { background: "var(--clay)" } : undefined}
           >
             {option.label}
           </button>
@@ -248,7 +251,7 @@ export function Segmented<T extends string>({
   );
 }
 
-/** A switch with no track: a 28×16 outline that fills when on. */
+/** A switch that fills Clay when on; the knob stays white. */
 export function Toggle({
   checked,
   onChange,
@@ -269,14 +272,14 @@ export function Toggle({
       disabled={disabled}
       onClick={() => onChange(!checked)}
       className={[
-        "relative h-4 w-7 shrink-0 rounded-full transition-colors duration-150 ease-out",
-        checked ? "bg-ink" : "bg-[#E5E7EB]",
+        "relative h-6 w-[42px] shrink-0 rounded-full transition-colors duration-150 ease-out",
+        checked ? "bg-clay" : "bg-[var(--stroke)]",
         disabled ? "cursor-default opacity-60" : "",
       ].join(" ")}
     >
       <span
-        className="absolute top-[2px] h-3 w-3 rounded-full bg-white transition-all duration-150 ease-out"
-        style={{ left: checked ? 14 : 2 }}
+        className="absolute top-[3px] h-[18px] w-[18px] rounded-full bg-white transition-all duration-150 ease-out"
+        style={{ left: checked ? 21 : 3 }}
       />
     </button>
   );
@@ -301,7 +304,7 @@ export function SearchBox({
         value={value}
         onChange={(event) => onChange(event.target.value)}
         placeholder={placeholder}
-        className="h-8 w-full min-w-0 border-0 border-b border-transparent bg-transparent text-[12.5px] text-ink outline-none transition-colors duration-150 ease-out placeholder:text-faint focus:border-[#E5E7EB]"
+        className="h-8 w-full min-w-0 border-0 border-b border-transparent bg-transparent text-[12.5px] text-ink outline-none transition-colors duration-150 ease-out placeholder:text-faint focus:border-[var(--stroke)]"
       />
     </div>
   );
@@ -346,7 +349,7 @@ export function Sparkline({
       aria-hidden
     >
       <path d={path(up)} fill="none" stroke="#10B981" strokeWidth="1.1" vectorEffect="non-scaling-stroke" />
-      <path d={path(down)} fill="none" stroke="#2563EB" strokeWidth="1.3" vectorEffect="non-scaling-stroke" />
+      <path d={path(down)} fill="none" stroke="#3B82F6" strokeWidth="1.3" vectorEffect="non-scaling-stroke" />
     </svg>
   );
 }

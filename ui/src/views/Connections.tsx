@@ -333,8 +333,10 @@ export function Connections({
           />
           <div
             role="menu"
-            className="fixed z-50 w-[184px] rounded-lg bg-white py-1 shadow-[0_8px_28px_rgba(17,24,39,0.14)]"
+            className="fixed z-50 w-[184px] rounded-lg py-1 shadow-[0_8px_28px_rgba(17,24,39,0.14)]"
             style={{
+              background: "var(--card)",
+              backdropFilter: "blur(16px)",
               left: Math.max(8, Math.min(menu.x, window.innerWidth - MENU_WIDTH - 8)),
               top: Math.max(8, Math.min(menu.y, window.innerHeight - MENU_HEIGHT - 8)),
             }}
@@ -353,7 +355,7 @@ export function Connections({
             {menuGuarded ? (
               <div className="px-3 pb-1 pt-0.5 text-[10.5px] text-faint">{t("conn.loopback")}</div>
             ) : null}
-            <div className="my-1 h-px bg-[#F3F4F6]" />
+            <div className="my-1 h-px bg-line" />
             <MenuItem
               label={t("conn.reset")}
               disabled={menuGuarded || !hasCustom(menu.process)}
@@ -368,9 +370,10 @@ export function Connections({
         <div className="pointer-events-none fixed inset-x-0 bottom-8 z-50 flex justify-center">
           <div
             className={[
-              "max-w-[560px] truncate rounded-lg bg-white px-3 py-1.5 text-[12px] shadow-[0_8px_28px_rgba(17,24,39,0.14)]",
+              "max-w-[560px] truncate rounded-lg px-3 py-1.5 text-[12px] shadow-[0_8px_28px_rgba(17,24,39,0.14)]",
               toast.tone === "ok" ? "text-ink" : toast.tone === "warn" ? "text-warn" : "text-bad",
             ].join(" ")}
+            style={{ background: "var(--card)", backdropFilter: "blur(16px)" }}
           >
             {toast.text}
           </div>
@@ -400,8 +403,8 @@ function MenuItem({
       className={[
         "block w-full px-3 py-[5px] text-left text-[12.5px] transition-colors duration-100 ease-out",
         disabled
-          ? "cursor-default text-[#C7CBD1]"
-          : "text-ink hover:bg-[#F3F4F6]",
+          ? "cursor-default text-faint"
+          : "text-ink hover:bg-hover",
       ].join(" ")}
     >
       {label}

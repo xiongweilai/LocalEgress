@@ -1,0 +1,84 @@
+/**
+ * Appearance theme: light (浅昼), dark (星夜), or follow the system preference.
+ *
+ * The choice is persisted to `localStorage`; anything unreadable or unknown falls back to light.
+ * Only the resolved theme (`light` | `dark`) is written to `documentElement[data-theme]`, where the
+ * CSS token layer switches the whole surface contract. `system` re-resolves live when the OS
+ * preference changes.
+ */
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import type { ReactNode } from "react";
+
+export type ThemePref = "light" | "dark" | "system";
+export type ResolvedTheme = "light" | "dark";
+
+const STORAGE_KEY = "localegress.theme";
+const DEFAULT_THEME: ThemePref = "light";
+
+function readStoredTheme(): ThemePref {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    return raw === "light" || raw === "dark" || raw === "system" ? raw : DEFAULT_THEME;
+  } catch {
+    return DEFAULT_THEME;
+  }
+}
+
+function storeTheme(pref: ThemePref) {
+  try {
+    window.localStorage.setItem(STORAGE_KEY, pref);
+  } catch {
+    // Persisting is a convenience: the switch still works for this session.
+  }
+}
+
+function systemIsDark(): boolean {
+  return window.matchMedia("(prefers-color-scheme: dark)").matches;
+}
+
+export function resolveTheme(pref: ThemePref): ResolvedTheme {
+  if (pref === "system") return systemIsDark() ? "dark" : "light";
+  return pref;
+}
+
+interface ThemeValue {
+  theme: ThemePref;
+  resolved: ResolvedTheme;
+  setTheme: (next: ThemePref) => void;
+}
+
+const ThemeContext = createContext<ThemeValue | null>(null);
+
+export function ThemeProvider({ children }: { children: ReactNode }) {
+  const [theme, setThemeState] = useState<ThemePref>(() => readStoredTheme());
+  const resolved = resolveTheme(theme);
+
+  const setTheme = useCallback((next: ThemePref) => {
+    setThemeState(next);
+    storeTheme(next);
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = resolved;
+  }, [resolved]);
+
+  // Re-resolve while on `system` if the OS flips between light and dark.
+  useEffect(() => {
+    if (theme !== "system") return;
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = () => {
+      document.documentElement.dataset.theme = resolveTheme("system");
+    };
+    media.addEventListener("change", onChange);
+    return () => media.removeEventListener("change", onChange);
+  }, [theme]);
+
+  const value = useMemo<ThemeValue>(() => ({ theme, resolved, setTheme }), [theme, resolved, setTheme]);
+  return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;
+}
+
+export function useTheme(): ThemeValue {
+  const value = useContext(ThemeContext);
+  if (!value) throw new Error("useTheme must be used inside <ThemeProvider>");
+  return value;
+}

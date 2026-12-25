@@ -267,7 +267,7 @@ export function Upstream({
             rows={2}
             spellCheck={false}
             placeholder={"socks5 1.2.3.4:1080"}
-            className="w-full resize-none border-0 border-b border-[#E5E7EB] bg-transparent px-0 py-1.5 font-mono text-[12.5px] leading-5 text-ink outline-none transition-colors duration-150 ease-out placeholder:text-faint focus:border-ink"
+            className="w-full resize-none border-0 border-b border-line bg-transparent px-0 py-1.5 font-mono text-[12.5px] leading-5 text-ink outline-none transition-colors duration-150 ease-out placeholder:text-faint focus:border-ink"
           />
           <div className="mt-1 text-[10.5px] text-faint">{t("up.fallbackHint")}</div>
         </Field>
@@ -367,7 +367,7 @@ export function Upstream({
               {proxies.map((item) => (
                 <div
                   key={`${item.address}:${item.port}`}
-                  className="group flex h-8 items-center gap-2 rounded pl-1 pr-1 transition-colors duration-150 ease-out hover:bg-[#F3F4F6]"
+                  className="group flex h-8 items-center gap-2 rounded pl-1 pr-1 transition-colors duration-150 ease-out hover:bg-hover"
                 >
                   <button
                     type="button"
@@ -407,7 +407,7 @@ export function Upstream({
                       }
                       disabled={actions.switching}
                       title={t("up.clickToSwitch")}
-                      className="reveal shrink-0 rounded px-2 py-1 text-[10.5px] text-faint transition-colors duration-150 ease-out hover:bg-white hover:text-ink disabled:opacity-40"
+                      className="reveal shrink-0 rounded px-2 py-1 text-[10.5px] text-faint transition-colors duration-150 ease-out hover:bg-hover hover:text-ink disabled:opacity-40"
                     >
                       {t("hist.confirm")}
                     </button>
@@ -441,7 +441,7 @@ export function Upstream({
               return (
                 <div
                   key={`${entry.kind}:${entry.host}:${entry.port}`}
-                  className="group flex h-9 items-center gap-2 rounded px-2 transition-colors duration-150 ease-out hover:bg-[#F3F4F6]"
+                  className="group flex h-9 items-center gap-2 rounded px-2 transition-colors duration-150 ease-out hover:bg-hover"
                 >
                   <button
                     type="button"
@@ -460,7 +460,7 @@ export function Upstream({
                     {active ? (
                       <span className="inline-block h-[6px] w-[6px] shrink-0 rounded-full bg-ok" />
                     ) : (
-                      <span className="inline-block h-[6px] w-[6px] shrink-0 rounded-full bg-[#D1D5DB]" />
+                      <span className="inline-block h-[6px] w-[6px] shrink-0 rounded-full bg-[var(--stroke)]" />
                     )}
                     <span className="truncate font-mono text-[11.5px] text-ink">{name}</span>
                     {entry.label ? (
@@ -481,7 +481,7 @@ export function Upstream({
                       onClick={() => void forget(entry.kind, entry.host, entry.port)}
                       title={t("hist.remove")}
                       aria-label={t("hist.remove")}
-                      className="reveal shrink-0 rounded px-1.5 text-[12px] leading-5 text-faint transition-colors duration-150 ease-out hover:bg-white hover:text-ink"
+                      className="reveal shrink-0 rounded px-1.5 text-[12px] leading-5 text-faint transition-colors duration-150 ease-out hover:bg-hover hover:text-ink"
                     >
                       ×
                     </button>
