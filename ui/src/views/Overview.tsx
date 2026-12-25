@@ -70,16 +70,16 @@ export function Overview({
   const [copied, setCopied] = useState(false);
   const status = snapshot?.status;
   const present = snapshot?.statusPresent ?? false;
+  const preset = config?.rulesPreset || status?.preset || "";
+  const paused = config ? !config.tunEnabled : false;
   // One answer for the headline and the Path card, so a healthy tunnel can never be labelled "direct" here
   // while the headline says it is carrying traffic through the upstream.
-  const path = status ? egressPath(status, config) : "direct";
+  const path = status ? egressPath(status, config, preset, paused) : "direct";
   const head = headline({ present, status: status ?? emptyStatus() }, t, path);
   const follow = status ? followSentence(status, t) : null;
   const egress = status ? egressAdapter(adapters, status) : null;
   const endpoint = status ? hotspotEndpoint(status, config?.hotspotProxyPort ?? 8899) : "";
   const rate = useRate(connections);
-  const preset = config?.rulesPreset || status?.preset || "";
-  const paused = config ? !config.tunEnabled : false;
 
   const copy = async () => {
     if (endpoint.length === 0) return;

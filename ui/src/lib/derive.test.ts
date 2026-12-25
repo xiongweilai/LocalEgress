@@ -1,0 +1,98 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { egressPath } from "./derive.ts";
+import type { ConfigDto, StatusSnapshot } from "./ipc";
+
+function snapshot(over: Partial<StatusSnapshot>): StatusSnapshot {
+  return {
+    time: "",
+    upstream: false,
+    adapter: false,
+    health: false,
+    proxyEnable: 0,
+    proxyServer: "",
+    mihomoPid: 0,
+    preset: "",
+    service: "",
+    lastError: "",
+    activeUpstream: "",
+    conflicts: [],
+    controller: false,
+    hotspotCompat: false,
+    hotspotAdapter: "",
+    hotspotProxy: "",
+    outboundInterface: "",
+    leaseId: "",
+    leasePhase: "",
+    leaseOwner: "",
+    recoveryBlocked: false,
+    recoveryBlockedReason: "",
+    recoveryRequestedAt: "",
+    followState: "",
+    followTarget: "",
+    followMessage: "",
+    ...over,
+  };
+}
+
+const noConfig: ConfigDto | null = null;
+
+const configuredUpstream: ConfigDto = {
+  present: true,
+  error: "",
+  upstreamKind: "socks5",
+  upstreamHost: "127.0.0.1",
+  upstreamPort: 11808,
+  upstreamUdp: false,
+  fallbacks: [],
+  autoDetect: false,
+  autoFollow: true,
+  tunEnabled: true,
+  tunAdapter: "",
+  tunStack: "",
+  tunMtu: 0,
+  ipv6: false,
+  disableIpv6OnTun: false,
+  dnsMode: "",
+  rulesPreset: "global",
+  proxyMode: "",
+  findProcess: false,
+  hotspotCompat: false,
+  hotspotProxyPort: 8899,
+  logRotateMb: 1,
+  logKeep: 1,
+  controllerEnabled: false,
+  controllerPort: 0,
+};
+
+test("direct preset reads direct even when the upstream answers", () => {
+  assert.equal(egressPath(snapshot({ upstream: true }), noConfig, "direct", false), "direct");
+});
+
+test("cn-direct reads upstream when the proxy answers", () => {
+  assert.equal(egressPath(snapshot({ upstream: true }), noConfig, "cn-direct", false), "upstream");
+});
+
+test("global reads upstream when the proxy answers", () => {
+  assert.equal(egressPath(snapshot({ upstream: true }), noConfig, "global", false), "upstream");
+});
+
+test("paused reads direct regardless of preset", () => {
+  assert.equal(egressPath(snapshot({ upstream: true }), noConfig, "cn-direct", true), "direct");
+  assert.equal(egressPath(snapshot({ upstream: true }), noConfig, "global", true), "direct");
+});
+
+test("direct preset ignores a healthy named tunnel", () => {
+  const s = snapshot({ health: true, adapter: true, activeUpstream: "socks5 127.0.0.1:11808" });
+  assert.equal(egressPath(s, configuredUpstream, "direct", false), "direct");
+});
+
+test("proxy preset with no live endpoint reads direct", () => {
+  assert.equal(egressPath(snapshot({}), noConfig, "cn-direct", false), "direct");
+  assert.equal(egressPath(snapshot({}), noConfig, "global", false), "direct");
+});
+
+test("proxy preset keeps upstream on a healthy named tunnel the socket probe missed", () => {
+  const s = snapshot({ health: true, adapter: true, activeUpstream: "socks5 127.0.0.1:11808" });
+  assert.equal(egressPath(s, configuredUpstream, "global", false), "upstream");
+});

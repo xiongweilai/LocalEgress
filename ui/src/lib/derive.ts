@@ -126,15 +126,23 @@ export function upstreamLabel(
  * Whether the path is the upstream or direct — one answer for the headline and the Path card, so the two
  * cannot disagree.
  *
- * `status.upstream` is the service's own TCP check of the endpoint it names, and it decides. The second
- * branch covers the case the trial hit: a healthy tunnel on a preset that keeps the proxy group, with the named
- * endpoint equal to the configured one, where only the 300 ms socket probe failed. Calling that "direct" is
- * what made the card contradict traffic that was demonstrably leaving through the upstream.
+ * A paused session or the `direct` preset is always direct, even if a leftover upstream endpoint still
+ * answers a socket probe. Only a proxy preset (`global` / `cn-direct`) with an upstream present can show
+ * "走代理"; anything else — an unknown preset, or a proxy preset with no live endpoint — reads direct.
+ *
+ * `status.upstream` is the service's own TCP check of the endpoint it names. The second branch covers a
+ * healthy tunnel on a preset that keeps the proxy group, where only the short socket probe failed:
+ * calling that "direct" made the card contradict traffic leaving through the upstream.
  */
 export function egressPath(
   status: StatusSnapshot,
   config: ConfigDto | null,
+  preset: string,
+  paused: boolean,
 ): "upstream" | "direct" {
+  if (paused || preset === "direct") return "direct";
+  const proxyPreset = preset === "global" || preset === "cn-direct";
+  if (!proxyPreset) return "direct";
   if (status.upstream) return "upstream";
   const named = status.activeUpstream.trim();
   const configured = configuredUpstream(config);
