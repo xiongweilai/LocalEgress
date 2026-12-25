@@ -27,7 +27,7 @@ use le_core::render;
 use le_core::shutdown::{consume_clean, mark_clean, ExitKind};
 use le_core::status::StatusSnapshot;
 use le_core::win::adapter;
-use le_core::win::listeners::list_tcp_listeners;
+use le_core::win::listeners::{list_tcp_listeners, TcpListenerInfo};
 use le_core::win::process::{path_of, start_ticks};
 use le_core::{AppPaths, LocalEgressConfig};
 
@@ -325,6 +325,14 @@ impl Supervisor {
     const FOLLOW_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(400);
     const FOLLOW_CANDIDATES_MAX: usize = 12;
 
+    /// PID 4 is the System process hosting HTTP.sys; its registered local endpoints (NV containers,
+    /// RPC-style HTTP servers) are never proxy upstreams, so they are skipped before any handshake.
+    const SYSTEM_HTTP_PID: u32 = 4;
+
+    fn is_system_endpoint(item: &TcpListenerInfo) -> bool {
+        item.pid == Self::SYSTEM_HTTP_PID
+    }
+
     /// One heartbeat of follow observation. Runs only while the core is live, healthy and not in recovery
     /// or hotspot mode; the strict AND rule and debounce live in [`FollowGuard`].
     fn tick_follow(
@@ -388,6 +396,9 @@ impl Supervisor {
         let mut out: Vec<FollowCandidate> = Vec::new();
         for item in listeners {
             if excluded.contains(&item.port) {
+                continue;
+            }
+            if Self::is_system_endpoint(&item) {
                 continue;
             }
             let loopback = matches!(item.address.as_str(), "127.0.0.1" | "::1" | "0.0.0.0" | "::");
@@ -1363,5 +1374,23 @@ mod tests {
         assert_eq!(settings.supervisor.log_rotate_mb, 10);
         assert!((1..=20).contains(&settings.supervisor.log_keep));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn system_http_sys_listeners_are_skipped_as_candidates() {
+        let system = TcpListenerInfo {
+            address: "127.0.0.1".into(),
+            port: 13508,
+            pid: Supervisor::SYSTEM_HTTP_PID,
+            process: Some("System".into()),
+        };
+        let other = TcpListenerInfo {
+            address: "127.0.0.1".into(),
+            port: 7897,
+            pid: 1234,
+            process: Some("nvcontainer.exe".into()),
+        };
+        assert!(Supervisor::is_system_endpoint(&system));
+        assert!(!Supervisor::is_system_endpoint(&other));
     }
 }

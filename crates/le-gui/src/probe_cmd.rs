@@ -581,11 +581,12 @@ mod tests {
                     }
                     line.clear();
                 }
-                let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+                let _ = stream.write_all(b"HTTP/1.1 200 Connection established\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             }
         });
         let report = test_endpoint("http", "127.0.0.1", http_port).expect("http");
-        assert_eq!(report.detail, "HTTP 403");
+        assert!(report.ok);
+        assert_eq!(report.detail, "HTTP 200 Connection established");
     }
 
     #[test]

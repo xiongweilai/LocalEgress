@@ -322,8 +322,13 @@ pub struct HandshakeAnswer {
     pub detail: String,
 }
 
-/// The HTTP `CONNECT` greeting: any `HTTP/` status line proves an HTTP proxy answered, the same way a
-/// no-auth SOCKS5 reply proves a SOCKS5 server. A refused target still means the protocol is live.
+/// The HTTP `CONNECT` greeting: proves a real HTTP proxy accepted the CONNECT tunnel.
+///
+/// A plain web server (an HTTP.sys endpoint under PID 4, an app's local REST API) does not understand
+/// CONNECT and answers `400` / `404` / `405` / `501` — or a `200` HTML page. Those are not proxies and
+/// must not be accepted. Only a `200` "Connection established" (the RFC 9110 CONNECT success status)
+/// counts; any other 4xx/5xx code is rejected, and a `200` whose body looks like an HTML page is rejected
+/// too, because a real tunnel never serves a web page.
 pub fn http_connect_greeting(address: SocketAddr, deadline: Instant) -> Result<String, ProbeError> {
     let left = deadline.saturating_duration_since(Instant::now());
     if left.is_zero() {
@@ -332,22 +337,36 @@ pub fn http_connect_greeting(address: SocketAddr, deadline: Instant) -> Result<S
     let mut stream = TcpStream::connect_timeout(&address, left)
         .map_err(|err| ProbeError::Transport(err.to_string()))?;
     arm(&stream, deadline)?;
-    let request = "CONNECT 127.0.0.1:1 HTTP/1.1\r\nHost: 127.0.0.1:1\r\nUser-Agent: LocalEgress/2.2\r\nConnection: close\r\n\r\n";
+    let request = "CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\nUser-Agent: LocalEgress/2.2\r\nConnection: close\r\n\r\n";
     stream
         .write_all(request.as_bytes())
         .map_err(|err| ProbeError::Transport(err.to_string()))?;
-    let mut buffer = [0u8; 128];
+    let mut buffer = [0u8; 256];
     let read = stream.read(&mut buffer).map_err(|err| match err.kind() {
         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => ProbeError::Timeout,
         other => ProbeError::Transport(other.to_string()),
     })?;
     let head = String::from_utf8_lossy(&buffer[..read]).to_string();
     let status_line = head.lines().next().unwrap_or("");
-    if !status_line.starts_with("HTTP/") {
+    let mut parts = status_line.split_whitespace();
+    let version = parts.next().unwrap_or("");
+    if !version.starts_with("HTTP/") {
         return Err(ProbeError::Payload("reply is not HTTP".to_string()));
     }
-    let code = status_line.split_whitespace().nth(1).unwrap_or("?");
-    Ok(format!("HTTP {code}"))
+    let code: u16 = parts
+        .next()
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| ProbeError::Payload(format!("status line unparsed: {status_line}")))?;
+    if code != 200 {
+        return Err(ProbeError::Status(code));
+    }
+    // A real CONNECT tunnel stays open; it never returns an HTML page. A 200 carrying markup is a plain
+    // web endpoint answering an unknown method, not a proxy.
+    let body = head.split("\r\n\r\n").nth(1).unwrap_or_default().to_ascii_lowercase();
+    if body.starts_with("<html") || body.starts_with("<!doctype") {
+        return Err(ProbeError::Payload("200 body looks like a web page, not a proxy tunnel".to_string()));
+    }
+    Ok("HTTP 200 Connection established".to_string())
 }
 
 /// Prove one named protocol answers on `host:port`. The handshake is the measurement; no outbound
@@ -870,6 +889,82 @@ mod tests {
         let body = b"5\r\n{\"que\r\n10\r\nry\":\"1.1.1.1\"}\r\n0\r\n\r\n";
         let text = decode_chunked(body).expect("chunked");
         assert_eq!(parse_payload(&text).map(|p| p.ip), Some("1.1.1.1".to_string()));
+    }
+
+    // ------------------------------------------------------------------ http proxy handshake
+
+    /// A plain local web endpoint that answers every request with the given status and an HTML body.
+    /// This models an HTTP.sys / app REST port: it speaks HTTP, but it is not a proxy.
+    fn serve_plain_http(status: u16, body: &'static str) -> u16 {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        thread::spawn(move || {
+            for incoming in listener.incoming() {
+                let Ok(mut stream) = incoming else { return };
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut line = String::new();
+                while let Ok(read) = reader.read_line(&mut line) {
+                    if read == 0 || line == "\r\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn plain_http_endpoints_do_not_pass_the_proxy_handshake() {
+        let cases = [
+            (400, "<html>bad request</html>"),
+            (404, "<html>not found</html>"),
+            (405, "<html>method not allowed</html>"),
+            (501, "<html>not implemented</html>"),
+            (200, "<html>hello nvcontainer</html>"),
+        ];
+        for (status, body) in cases {
+            let port = serve_plain_http(status, body);
+            // The HTTP-kind handshake must reject every non-tunnel answer, including a 200 HTML page.
+            let http = handshake_kind(UpstreamKind::Http, "127.0.0.1", port, Duration::from_secs(2));
+            assert!(http.is_err(), "status {status} must not look like a proxy");
+            // Sweep level: neither SOCKS5 nor HTTP answers a real handshake, so the port is dropped.
+            assert!(
+                probe_kind("127.0.0.1", port, Duration::from_secs(2)).is_none(),
+                "plain HTTP port {port} must not become a follow candidate"
+            );
+        }
+    }
+
+    #[test]
+    fn a_connect_200_is_accepted_as_an_http_proxy() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        thread::spawn(move || {
+            for incoming in listener.incoming() {
+                let Ok(mut stream) = incoming else { return };
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut line = String::new();
+                while let Ok(read) = reader.read_line(&mut line) {
+                    if read == 0 || line == "\r\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                let response = "HTTP/1.1 200 Connection established\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        let answer = handshake_kind(UpstreamKind::Http, "127.0.0.1", port, Duration::from_secs(2))
+            .expect("200 tunnel is accepted");
+        assert_eq!(answer.kind, UpstreamKind::Http);
+        let swept = probe_kind("127.0.0.1", port, Duration::from_secs(2));
+        assert_eq!(swept.as_ref().map(|a| a.kind), Some(UpstreamKind::Http));
     }
 
     // ------------------------------------------------------------------ cache
