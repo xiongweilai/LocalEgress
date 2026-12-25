@@ -11,10 +11,16 @@ mod reload;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use le_core::diag::MANIFEST;
+use le_core::win::service::{self, ServiceState};
 use le_core::{version, AppPaths, Expectation, LocalEgressConfig, StatusSnapshot};
+
+/// The service registered under SCM; matches `le-service`'s `SERVICE_NAME`.
+const SERVICE_NAME: &str = "LocalEgress";
+/// How long `service start` waits for the service to report Running before giving up.
+const START_TIMEOUT: Duration = Duration::from_secs(15);
 
 const EXIT_OK: u8 = 0;
 const EXIT_FAILURE: u8 = 1;
@@ -31,6 +37,7 @@ fn main() -> ExitCode {
         "diag" => cmd_diag(rest),
         "reload" => cmd_reload(rest),
         "render" => cmd_render(rest),
+        "service" => cmd_service(rest),
         "help" | "--help" | "-h" => {
             usage();
             ExitCode::from(EXIT_OK)
@@ -52,7 +59,8 @@ fn usage() {
          LocalEgress status\n  \
          LocalEgress diag [--out <dir>] [--logs <n>] [--dry-run]\n  \
          LocalEgress reload [--dry-run] [--expect <field>=<json>]...\n  \
-         LocalEgress render [--dry-run] [--print] [--out <path>]\n\
+         LocalEgress render [--dry-run] [--print] [--out <path>]\n  \
+         LocalEgress service start\n\
          \n\
          diag masks the bundle before writing it; --dry-run creates nothing.\n\
          reload verifies the result with GET /configs and never restarts the service on failure.\n\
@@ -402,6 +410,60 @@ fn cmd_render(args: &[String]) -> ExitCode {
             eprintln!("{err}");
             ExitCode::from(EXIT_FAILURE)
         }
+    }
+}
+
+fn cmd_service(args: &[String]) -> ExitCode {
+    match args.first().map(String::as_str) {
+        Some("start") => cmd_service_start(),
+        other => {
+            eprintln!("usage: LocalEgress service start");
+            if let Some(got) = other {
+                eprintln!("unknown service subcommand: {got}");
+            }
+            ExitCode::from(EXIT_USAGE)
+        }
+    }
+}
+
+/// Start the SCM service and wait for it to report Running. Intended for an elevated helper: a plain
+/// integrity caller gets access denied from the SCM and reports it, instead of pretending the service is up.
+fn cmd_service_start() -> ExitCode {
+    match service::query(SERVICE_NAME) {
+        Ok(ServiceState::Running) => {
+            println!("service already running");
+            return ExitCode::from(EXIT_OK);
+        }
+        Ok(_) => {}
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(EXIT_FAILURE);
+        }
+    }
+
+    if let Err(err) = service::start(SERVICE_NAME) {
+        eprintln!("could not start service: {err}");
+        return ExitCode::from(EXIT_FAILURE);
+    }
+
+    let deadline = Instant::now() + START_TIMEOUT;
+    loop {
+        match service::query(SERVICE_NAME) {
+            Ok(ServiceState::Running) => {
+                println!("service is running");
+                return ExitCode::from(EXIT_OK);
+            }
+            Ok(_) => {}
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::from(EXIT_FAILURE);
+            }
+        }
+        if Instant::now() >= deadline {
+            eprintln!("service did not report Running within {}s", START_TIMEOUT.as_secs());
+            return ExitCode::from(EXIT_FAILURE);
+        }
+        std::thread::sleep(Duration::from_millis(500));
     }
 }
 

@@ -21,7 +21,13 @@ export function FeedbackBar({
   const { t } = useI18n();
   if (!feedback) return null;
   const dot =
-    feedback.tone === "ok" ? "bg-ok" : feedback.tone === "bad" ? "bg-bad" : "bg-warn";
+    feedback.tone === "ok"
+      ? "bg-ok"
+      : feedback.tone === "bad"
+        ? "bg-bad"
+        : feedback.tone === "idle"
+          ? "bg-[#D1D5DB]"
+          : "bg-warn";
   return (
     <div className="mt-3 flex items-start gap-2">
       <span className={`mt-[6px] inline-block h-[6px] w-[6px] shrink-0 rounded-full ${dot}`} />

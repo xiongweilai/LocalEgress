@@ -140,6 +140,10 @@ export function egressPath(
   preset: string,
   paused: boolean,
 ): "upstream" | "direct" {
+  // The service is the thing that owns the TUN. If it is not running (stopped, RELEASING, recovery-required,
+  // or a transitional state), nothing here can be carrying traffic through the upstream yet — the card must
+  // not call it "走代理" on a stale probe.
+  if (!serviceIsRunning(status.service)) return "direct";
   if (paused || preset === "direct") return "direct";
   const proxyPreset = preset === "global" || preset === "cn-direct";
   if (!proxyPreset) return "direct";
@@ -150,6 +154,11 @@ export function egressPath(
     return "upstream";
   }
   return "direct";
+}
+
+/** True only when the snapshot says the service is actively running; every other word is a transitional or stopped state. */
+export function serviceIsRunning(service: string): boolean {
+  return service.trim().toLowerCase() === "running";
 }
 
 /** `192.168.137.1:8899` from the snapshot, or the configured port when the listener is closed. */

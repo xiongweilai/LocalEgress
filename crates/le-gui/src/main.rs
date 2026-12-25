@@ -207,6 +207,7 @@ fn main() {
             commands::get_admin_autostart,
             commands::set_admin_autostart,
             commands::reload_configs,
+            commands::start_service,
             commands::export_diag,
             commands::request_recovery,
             commands::open_root,

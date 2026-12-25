@@ -397,6 +397,7 @@ export const saveSettings = (edit: SettingsEditDto) =>
 export const setPreset = (preset: string) => invoke<WriteReportDto>("set_preset", { preset });
 export const setPaused = (paused: boolean) => invoke<WriteReportDto>("set_paused", { paused });
 export const reloadConfigs = () => invoke<ReloadReportDto>("reload_configs");
+export const startService = () => invoke<void>("start_service");
 
 export const readRules = () => invoke<RulesDto>("read_rules");
 export const previewRules = (rules: RuleDto[], preset: string) =>

@@ -26,7 +26,7 @@ import { Settings } from "./views/Settings";
 import { Upstream } from "./views/Upstream";
 
 export interface Feedback {
-  tone: "ok" | "warn" | "bad";
+  tone: "ok" | "warn" | "bad" | "idle";
   text: string;
   /** Full untruncated detail, shown on hover. */
   detail?: string;
@@ -225,11 +225,11 @@ export default function App() {
           "preset",
           () => ipc.setPreset(preset),
           () => void refreshProbe(true),
-          // The switch failed, so there is nothing to probe: say so on the cards instead of a spinner that
-          // never ends.
-          (text) => {
+          // The switch failed, so there is nothing to probe: stop the spinner and keep the write error on the
+          // feedback bar only. Do not feed it into the IP tiles as a probe failure.
+          () => {
             setProbing(false);
-            setProbeError(text);
+            setProbeError("");
           },
         );
       },
@@ -297,6 +297,24 @@ export default function App() {
     }
   };
 
+  // Self-help: the service is stopped or the controller did not answer, and the user should not have to open
+  // an elevated shell. The command requests the start (elevating through the CLI helper if needed); the
+  // snapshot poller then picks up the Running transition, and the probe is refreshed once the controller is up.
+  const onStartService = async () => {
+    setBusyAction("service");
+    try {
+      await ipc.startService();
+      setEpoch((value) => value + 1);
+      await refreshProbe(true);
+      setFeedback({ tone: "idle", text: t("ov.startingService") });
+    } catch (err) {
+      setFeedback({ tone: "bad", text: ipc.errorText(err) });
+      setEpoch((value) => value + 1);
+    } finally {
+      setBusyAction("");
+    }
+  };
+
   const onOpenRoot = () => {
     void ipc.openRoot().catch(() => undefined);
   };
@@ -304,7 +322,7 @@ export default function App() {
   // A success notice clears itself; an error or a warning waits for the `×`. A failure that disappears on its
   // own is a failure nobody can act on.
   useEffect(() => {
-    if (!feedback || feedback.tone !== "ok") return;
+    if (!feedback || (feedback.tone !== "ok" && feedback.tone !== "idle")) return;
     const timer = window.setTimeout(() => setFeedback(null), 6000);
     return () => window.clearTimeout(timer);
   }, [feedback]);
@@ -326,6 +344,7 @@ export default function App() {
     onReload,
     onSwitchUpstream,
     switching: switchBusy,
+    onStartService,
     onDismissFeedback: () => setFeedback(null),
   };
 

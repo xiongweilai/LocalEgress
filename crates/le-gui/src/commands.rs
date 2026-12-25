@@ -266,6 +266,66 @@ pub fn read_checks(state: State<'_, AppState>) -> Vec<CheckDto> {
     checks
 }
 
+/// Start the LocalEgress service from the Overview self-help button.
+///
+/// The direct SCM call works when the GUI is already elevated. If the SCM denies access because this caller
+/// is not elevated, the action is handed to the on-disk CLI helper (`LocalEgress.exe service start`) through an
+/// elevated `runas` launch: UAC prompts once, and the CLI waits out the Running transition. The window polls
+/// the snapshot and refreshes once the controller answers; this command only proves the start was requested.
+#[tauri::command]
+pub fn start_service() -> Result<(), String> {
+    match service::query(SERVICE_NAME) {
+        Ok(service::ServiceState::Running) => return Ok(()),
+        Ok(service::ServiceState::NotInstalled) => return Err("service is not installed".to_string()),
+        Ok(_) => {}
+        Err(err) => return Err(err.to_string()),
+    }
+
+    match service::start(SERVICE_NAME) {
+        Ok(()) => Ok(()),
+        Err(err) if err.code() == service::ACCESS_DENIED => launch_elevated_cli_helper(),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+#[cfg(windows)]
+fn launch_elevated_cli_helper() -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let exe = std::env::current_exe()
+        .map_err(|err| err.to_string())?
+        .with_file_name("LocalEgress.exe");
+    if !exe.exists() {
+        return Err(format!("elevated helper {} not found", exe.display()));
+    }
+    let verb: Vec<u16> = "runas".encode_utf16().chain(std::iter::once(0)).collect();
+    let target: Vec<u16> = exe.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let params: Vec<u16> = "service start".encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: all strings are NUL-terminated and outlive the call; the null working directory inherits ours.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            params.as_ptr(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result as isize > 32 {
+        Ok(())
+    } else {
+        Err(format!("elevated launch was refused (ShellExecuteW {})", result as isize))
+    }
+}
+
+#[cfg(not(windows))]
+fn launch_elevated_cli_helper() -> Result<(), String> {
+    Err("starting the service is only supported on Windows".to_string())
+}
+
 #[tauri::command]
 pub fn read_log_tail(
     state: State<'_, AppState>,

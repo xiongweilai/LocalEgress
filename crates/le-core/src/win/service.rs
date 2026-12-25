@@ -9,14 +9,18 @@ use std::fmt;
 use windows_sys::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, SC_HANDLE,
     SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_CONTINUE_PENDING, SERVICE_PAUSED,
-    SERVICE_PAUSE_PENDING, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING,
-    SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_STATUS_PROCESS,
+    SERVICE_PAUSE_PENDING, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START,
+    SERVICE_START_PENDING, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_STATUS_PROCESS,
+    StartServiceW,
 };
 
 use super::{wide_str, WinError};
 
 /// `ERROR_SERVICE_DOES_NOT_EXIST`.
 const ERROR_SERVICE_DOES_NOT_EXIST: u32 = 1060;
+/// `ERROR_ACCESS_DENIED`: the caller is not elevated and cannot start the service. The caller decides
+/// whether to fall back to an elevated helper.
+const ERROR_ACCESS_DENIED: u32 = 5;
 
 /// The states the SCM reports, in the vocabulary of `Get-Service`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,6 +135,48 @@ pub fn query(name: &str) -> Result<ServiceState, WinError> {
     }
     Ok(ServiceState::from_current_state(status.dwCurrentState))
 }
+
+/// Start the named service through the SCM.
+///
+/// The direct call succeeds only when the caller is already elevated (or has the right to start the service).
+/// A denied call carries [`ERROR_ACCESS_DENIED`] in [`WinError::code`] so the GUI can hand the action to an
+/// elevated helper instead of failing the user with a raw SCM message. A missing service reports 1060 the
+/// same way [`query`] does, rather than crashing on the absent handle.
+pub fn start(name: &str) -> Result<(), WinError> {
+    let target = name.trim();
+    if target.is_empty() {
+        return Err(WinError::new(0, "service name is empty"));
+    }
+    let name_wide = wide_str(target);
+
+    // SAFETY: null machine/database names mean the local SCM; the returned handle is owned by `manager`.
+    let manager = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
+    if manager.is_null() {
+        return Err(WinError::last("OpenSCManagerW(local)"));
+    }
+    let manager = ScHandle(manager);
+
+    // SAFETY: `manager` is a live SCM handle and `name_wide` is NUL-terminated.
+    let service = unsafe { OpenServiceW(manager.0, name_wide.as_ptr(), SERVICE_START) };
+    if service.is_null() {
+        let err = WinError::last(format!("OpenServiceW({target})"));
+        if err.code() == ERROR_SERVICE_DOES_NOT_EXIST {
+            return Err(WinError::new(1060, format!("service {target} not installed")));
+        }
+        return Err(err);
+    }
+    let service = ScHandle(service);
+
+    // SAFETY: the service takes no start arguments; the null arg vector is valid for `StartServiceW`.
+    let started = unsafe { StartServiceW(service.0, 0, std::ptr::null()) };
+    if started == 0 {
+        return Err(WinError::last(format!("StartServiceW({target})")));
+    }
+    Ok(())
+}
+
+/// `ERROR_ACCESS_DENIED` code exposed so a caller can tell "need elevation" apart from a real failure.
+pub const ACCESS_DENIED: u32 = ERROR_ACCESS_DENIED;
 
 #[cfg(test)]
 mod tests {

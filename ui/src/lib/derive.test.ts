@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { egressPath } from "./derive.ts";
+import { egressPath, serviceIsRunning } from "./derive.ts";
 import type { ConfigDto, StatusSnapshot } from "./ipc";
 
 function snapshot(over: Partial<StatusSnapshot>): StatusSnapshot {
@@ -13,7 +13,7 @@ function snapshot(over: Partial<StatusSnapshot>): StatusSnapshot {
     proxyServer: "",
     mihomoPid: 0,
     preset: "",
-    service: "",
+    service: "running",
     lastError: "",
     activeUpstream: "",
     conflicts: [],
@@ -95,4 +95,18 @@ test("proxy preset with no live endpoint reads direct", () => {
 test("proxy preset keeps upstream on a healthy named tunnel the socket probe missed", () => {
   const s = snapshot({ health: true, adapter: true, activeUpstream: "socks5 127.0.0.1:11808" });
   assert.equal(egressPath(s, configuredUpstream, "global", false), "upstream");
+});
+
+test("a stopped service reads direct even with a live proxy preset and answering endpoint", () => {
+  for (const service of ["stopped", "recovery-required", "RELEASING", ""]) {
+    const s = snapshot({ service, upstream: true });
+    assert.equal(egressPath(s, noConfig, "global", false), "direct", `service=${service}`);
+  }
+});
+
+test("serviceIsRunning accepts only the running word", () => {
+  assert.ok(serviceIsRunning("running"));
+  assert.ok(!serviceIsRunning("Stopped"));
+  assert.ok(!serviceIsRunning(""));
+  assert.ok(!serviceIsRunning("recovery-required"));
 });

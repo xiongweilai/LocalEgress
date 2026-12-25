@@ -20,13 +20,14 @@ import {
   presetLabel,
   presetOptions,
   probeTone,
+  serviceIsRunning,
   shortLease,
   upstreamLabel,
 } from "../lib/derive";
 import { useI18n } from "../lib/i18n";
 import type { Translate } from "../lib/i18n";
 import { useRate } from "../lib/useRate";
-import { Dot, CodeTag, GhostButton, Metric, Segmented, Sparkline, Tag } from "../components/Primitives";
+import { Dot, CodeTag, GhostButton, Metric, PrimaryButton, Segmented, Sparkline, Tag } from "../components/Primitives";
 import { FeedbackBar } from "../components/FeedbackBar";
 import type { Feedback } from "../App";
 
@@ -36,6 +37,7 @@ interface Actions {
   onSetPreset: (preset: string) => void;
   onTogglePause: (paused: boolean) => void;
   onDismissFeedback: () => void;
+  onStartService: () => void;
 }
 
 export function Overview({
@@ -81,6 +83,14 @@ export function Overview({
   const endpoint = status ? hotspotEndpoint(status, config?.hotspotProxyPort ?? 8899) : "";
   const rate = useRate(connections);
 
+  // Self-help gate: show the start button only when the service is stopped (or transitional) and the controller
+  // is not answering. A `recovery-required` service keeps its own recovery entry, so the button does not
+  // compete with it. Once the snapshot reports Running, the button disappears.
+  const running = serviceIsRunning(status?.service ?? "");
+  const startingService = actions.busy === "service";
+  const serviceDown =
+    present && status?.service !== "recovery-required" && (!running || status?.controller === false);
+
   const copy = async () => {
     if (endpoint.length === 0) return;
     try {
@@ -94,10 +104,21 @@ export function Overview({
 
   return (
     <div className="max-w-[780px]">
-      <div className="flex items-center gap-2">
-        <Dot tone={head.tone} />
-        <span className="text-[13px] text-ink">{head.text}</span>
-        <span className="text-[11.5px] tabular-nums text-faint">{formatStamp(status?.time ?? "")}</span>
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <Dot tone={head.tone} />
+          <span className="text-[13px] text-ink">{head.text}</span>
+          <span className="text-[11.5px] tabular-nums text-faint">{formatStamp(status?.time ?? "")}</span>
+        </div>
+        {serviceDown ? (
+          <PrimaryButton
+            onClick={actions.onStartService}
+            disabled={startingService}
+            title={t("ov.startServiceTitle")}
+          >
+            {startingService ? t("ov.startingService") : t("ov.startService")}
+          </PrimaryButton>
+        ) : null}
       </div>
 
       {follow ? (
@@ -226,6 +247,15 @@ export function Overview({
         >
           {probing ? t("ov.probing") : t("ov.refreshIp")}
         </GhostButton>
+        {serviceDown ? (
+          <GhostButton
+            onClick={actions.onStartService}
+            disabled={startingService}
+            title={t("ov.startServiceTitle")}
+          >
+            {startingService ? t("ov.startingService") : t("ov.startService")}
+          </GhostButton>
+        ) : null}
         {paused ? <Tag tone="warn">{t("ov.paused")}</Tag> : null}
       </div>
 
@@ -304,12 +334,14 @@ function probeNote(
 ): string {
   if (probing && !probe) return t("ov.probing");
   if (!probe) {
-    return probeError ? t("ov.probeFailed", { reason: probeError }) : t("ov.notProbed");
+    // The long reason (a hot-reload rejection, a refused write) stays on the bottom feedback bar and the
+    // tooltip; the tile subtitle only carries the short reachable/unknown status, never that full message.
+    return probeError ? t("ov.unreachable") : t("ov.notProbed");
   }
   const ip = side === "proxy" ? probe.proxyIp : probe.directIp;
   if (!ip) {
     // Prefer the side's own reason (a timeout on one route, a dead controller on the other) and fall back to
-    // the aggregate detail so a failure is never mute.
+    // the aggregate detail so a failure is never mute. These are probe-side reasons, not write errors.
     const reason = (side === "proxy" ? probe.proxyError : probe.directError) || probe.detail;
     return reason ? t("ov.probeFailed", { reason }) : t("ov.probeFailedNoReply");
   }

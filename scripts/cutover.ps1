@@ -41,11 +41,11 @@
     Default for -Apply is <InstallRoot>\backup\cutover-<stamp>.
 
 .PARAMETER KeepVersion
-    Do not touch <InstallRoot>\VERSION. By default the switch writes the release version (2.2.2) into it,
+    Do not touch <InstallRoot>\VERSION. By default the switch writes the release version (2.2.3) into it,
     because the file is what the install reports and the C# build wrote 1.1.7 there.
 
 .PARAMETER Version
-    The version string written on -Apply. Default: 2.2.2.
+    The version string written on -Apply. Default: 2.2.3.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File scripts\cutover.ps1
@@ -67,7 +67,7 @@ param(
     [string]$InstallRoot = 'C:\ProgramData\LocalEgress',
     [string]$Backup,
     [switch]$KeepVersion,
-    [string]$Version = '2.2.2'
+    [string]$Version = '2.2.3'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -91,6 +91,10 @@ function Write-Head([string]$text) {
 
 function Write-Note([string]$text) {
     Write-Host "   $text"
+}
+
+function Write-Err([string]$text) {
+    Write-Host ("   " + $text) -ForegroundColor Red
 }
 
 function Test-Admin {
@@ -341,10 +345,26 @@ function Invoke-Apply([string]$releaseDir, [string]$appDir, [string]$backupDir) 
     }
 
     # 4. Start it again only if it was running: the switch must not change what is running.
+    # Wait explicitly for the SCM to report Running (15 s), and fail loudly with the log path if it does not
+    # come up — an empty success here would leave the upgraded service stopped without anyone noticing.
     if ($wasRunning) {
         Write-Head 'start service'
         Start-Service -Name $ServiceName
-        (Get-Service -Name $ServiceName).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+        $deadline = (Get-Date).AddSeconds(15)
+        $started = $false
+        while ((Get-Date) -lt $deadline) {
+            $service = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+            if ($service -and $service.Status -eq 'Running') { $started = $true; break }
+            Start-Sleep -Milliseconds 500
+        }
+        if (-not $started) {
+            $logDir = Join-Path $InstallRoot 'data\logs'
+            $watchLog = Join-Path $logDir 'watcher.log'
+            Write-Err ("service '" + $ServiceName + "' did not report Running within 15s after the upgrade.")
+            Write-Err ("logs dir  : " + $logDir)
+            Write-Err ("watch log : " + $watchLog)
+            throw ("service " + $ServiceName + " failed to come up after cutover; see " + $logDir)
+        }
         Write-Note 'started'
     }
 
