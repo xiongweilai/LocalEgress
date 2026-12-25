@@ -28,7 +28,13 @@ const THEME_OPTIONS: { id: ThemePref; labelKey: "theme.light" | "theme.dark" | "
   { id: "system", labelKey: "theme.system" },
 ];
 
-export function TitleBar({ subtitle, onToggleMenu }: { subtitle: string; onToggleMenu: () => void }) {
+export function TitleBar({
+  subtitle,
+  version,
+}: {
+  subtitle: string;
+  version: string | null;
+}) {
   const { t } = useI18n();
   const { theme, setTheme } = useTheme();
 
@@ -38,20 +44,29 @@ export function TitleBar({ subtitle, onToggleMenu }: { subtitle: string; onToggl
       onMouseDown={dragWindow}
       className="flex h-[52px] w-full shrink-0 select-none items-center justify-between pl-4 pr-1.5"
     >
-      <div className="flex min-w-0 items-center gap-3">
-        <button
-          type="button"
-          onClick={onToggleMenu}
-          className="inline-flex h-[34px] items-center gap-2 rounded-full px-3.5 text-[12.5px] text-onclay transition-transform duration-300 ease-out hover:-translate-y-0.5"
-          style={{ background: "var(--clay)", boxShadow: "0 4px 14px rgba(217,119,87,.28)" }}
+      <div className="flex min-w-0 items-center gap-2.5">
+        <div
+          className="flex h-[28px] shrink-0 items-center gap-1.5 rounded-full px-3 text-[12px] font-bold"
+          style={{ background: "var(--ink)", color: "var(--bg)" }}
         >
-          <span className="flex h-[18px] w-[18px] items-center justify-center rounded-md bg-white/20 text-[10px] font-semibold">
-            L
-          </span>
-          {t("shell.menu")}
-        </button>
-        <div className="pointer-events-none flex min-w-0 items-baseline gap-2.5">
-          <span className="truncate text-[11.5px] tabular-nums text-faint">{subtitle}</span>
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden>
+            <path
+              d="M9.5 1.5L4.5 8.5h3L6 14.5 11.5 7h-3l1-5.5z"
+              fill="currentColor"
+            />
+          </svg>
+          LE
+        </div>
+        <div className="flex min-w-0 flex-col leading-tight">
+          <div className="flex items-center gap-2">
+            <span className="truncate text-[13px] font-semibold tracking-[0.01em]">LocalEgress</span>
+            <span className="text-[10.5px] tabular-nums text-faint">
+              {version ? `v${version}` : t("nav.versionMissing")}
+            </span>
+          </div>
+          {subtitle ? (
+            <span className="truncate text-[11px] tabular-nums text-faint">{subtitle}</span>
+          ) : null}
         </div>
       </div>
 
@@ -69,13 +84,8 @@ export function TitleBar({ subtitle, onToggleMenu }: { subtitle: string; onToggl
                 onClick={() => setTheme(option.id)}
                 className={[
                   "h-[26px] rounded-full px-3 text-[12px] transition-colors duration-150 ease-out",
-                  active ? "font-semibold text-onclay" : "text-muted hover:text-ink",
+                  active ? "seg-active font-semibold" : "text-muted hover:text-ink",
                 ].join(" ")}
-                style={
-                  active
-                    ? { background: "var(--clay)", boxShadow: "0 4px 14px rgba(217,119,87,.28)" }
-                    : undefined
-                }
               >
                 {t(option.labelKey)}
               </button>

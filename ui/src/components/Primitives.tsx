@@ -238,10 +238,9 @@ export function Segmented<T extends string>({
             }}
             className={[
               "inline-flex h-7 items-center rounded-full px-3 text-[12px] transition-colors duration-150 ease-out",
-              active ? "font-semibold text-onclay" : "text-muted hover:text-ink",
+              active ? "seg-active font-semibold" : "text-muted hover:text-ink",
               disabled ? "cursor-default opacity-60" : "",
             ].join(" ")}
-            style={active ? { background: "var(--clay)" } : undefined}
           >
             {option.label}
           </button>
@@ -273,7 +272,7 @@ export function Toggle({
       onClick={() => onChange(!checked)}
       className={[
         "relative h-6 w-[42px] shrink-0 rounded-full transition-colors duration-150 ease-out",
-        checked ? "bg-clay" : "bg-[var(--stroke)]",
+        checked ? "toggle-on" : "bg-[var(--stroke)]",
         disabled ? "cursor-default opacity-60" : "",
       ].join(" ")}
     >

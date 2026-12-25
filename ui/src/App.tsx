@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { ConfirmDialog } from "./components/Confirm";
 import type { ConfirmRequest } from "./components/Confirm";
-import { Sidebar } from "./components/Sidebar";
-import type { ViewId } from "./components/Sidebar";
+import { TopNav, NAV_ITEMS } from "./components/TopNav";
+import type { ViewId } from "./components/TopNav";
 import { TitleBar } from "./components/TitleBar";
 import { AmbientCanvas } from "./components/AmbientCanvas";
 import { formatStamp, presetLabel } from "./lib/derive";
@@ -64,7 +64,6 @@ export function feedbackOf(report: WriteReportDto, t: Translate): Feedback {
 export default function App() {
   const { t } = useI18n();
   const [view, setView] = useState<ViewId>("overview");
-  const [navOpen, setNavOpen] = useState(false);
   const [diag, setDiag] = useState<DiagDto | null>(null);
   const [diagError, setDiagError] = useState("");
   const [exporting, setExporting] = useState(false);
@@ -330,6 +329,10 @@ export default function App() {
   }, [feedback]);
 
   const version = snapshot?.version ?? null;
+  const navLabels = Object.fromEntries(NAV_ITEMS.map((item) => [item.id, t(item.label)])) as Record<
+    ViewId,
+    string
+  >;
   const subtitle = snapshot?.status.time
     ? formatStamp(snapshot.status.time)
     : snapshotError
@@ -358,21 +361,15 @@ export default function App() {
         <i></i>
         <i></i>
       </div>
-      <TitleBar subtitle={subtitle} onToggleMenu={() => setNavOpen((value) => !value)} />
+      <div className="relative z-[1] shrink-0">
+        <TitleBar subtitle={subtitle} version={version} />
+        <TopNav active={view} onSelect={setView} labels={navLabels} />
+      </div>
       {confirm ? (
         <ConfirmDialog request={confirm} busy={switchBusy} onCancel={() => setConfirm(null)} />
       ) : null}
-      <div className="relative z-[1] flex min-h-0 flex-1">
-        <Sidebar
-          active={view}
-          onSelect={setView}
-          root={snapshot?.root ?? ""}
-          version={version}
-          open={navOpen}
-          onClose={() => setNavOpen(false)}
-        />
-        <main className="min-w-0 flex-1 overflow-y-auto">
-          <div className="px-9 py-7">
+      <main className="relative z-[1] min-h-0 flex-1 overflow-y-auto">
+        <div className="px-9 py-7">
             {view === "overview" ? (
               <Overview
                 snapshot={snapshot}
@@ -428,7 +425,6 @@ export default function App() {
             {view === "settings" ? <Settings config={config} actions={actions} /> : null}
           </div>
         </main>
-      </div>
     </div>
   );
 }

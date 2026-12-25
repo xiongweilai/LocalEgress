@@ -59,6 +59,40 @@ html[data-theme="dark"] {
   --clay-soft: rgba(217, 119, 87, 0.18);
 }
 
+/* ---- dark theme: buttons drop the Clay orange, gray text on black ---- */
+html[data-theme="dark"] .btn-primary {
+  background: #1b1b20;
+  color: #d4d4d8;
+  box-shadow: none;
+}
+html[data-theme="dark"] .btn-primary:hover:not(:disabled) {
+  background: #26262c;
+  color: #fafafa;
+}
+html[data-theme="dark"] .btn-ghost {
+  background: #1f1f25;
+  color: #a1a1aa;
+}
+html[data-theme="dark"] .btn-ghost:hover:not(:disabled) {
+  background: #26262c;
+  color: #d4d4d8;
+}
+html[data-theme="dark"] .btn-ghost.danger {
+  color: var(--bad);
+}
+html[data-theme="dark"] .seg-active {
+  background: #1b1b20;
+  color: #d4d4d8;
+  box-shadow: none;
+}
+html[data-theme="dark"] .nav-active {
+  background: #1f1f25;
+  color: #a1a1aa;
+}
+html[data-theme="dark"] .toggle-on {
+  background: #1b1b20;
+}
+
 @layer base {
   html,
   body,
@@ -273,6 +307,24 @@ html[data-theme="dark"] {
     background: rgba(239, 68, 68, 0.18);
   }
 
+  /* Active destination in the top navigation. */
+  .nav-active {
+    background: var(--clay-soft);
+    color: var(--clay);
+  }
+
+  /* Selected option in a segmented control (preset / theme). */
+  .seg-active {
+    background: var(--clay);
+    box-shadow: 0 4px 14px rgba(217, 119, 87, 0.28);
+    color: #ffffff;
+  }
+
+  /* Switch in the on position. */
+  .toggle-on {
+    background: var(--clay);
+  }
+
   /* A quiet list row with a gentle slide-in on hover. */
   .row {
     display: flex;
@@ -438,29 +490,6 @@ html[data-theme="dark"] {
       transform: translateY(-12px) rotate(30deg);
       opacity: 0;
     }
-  }
-}
-
-/* ============================== menu bubble entrance ============================== */
-.menu-backdrop {
-  opacity: 0;
-  animation: backdropIn 0.22s ease forwards;
-}
-.menu-bubble {
-  opacity: 0;
-  transform: translateY(-10px) scale(0.96);
-  transform-origin: top left;
-  animation: bubbleIn 0.34s cubic-bezier(0.34, 1.25, 0.64, 1) forwards;
-}
-@keyframes bubbleIn {
-  to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-}
-@keyframes backdropIn {
-  to {
-    opacity: 1;
   }
 }
 
