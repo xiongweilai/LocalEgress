@@ -27,13 +27,18 @@ import {
 import { useI18n } from "../lib/i18n";
 import type { Translate } from "../lib/i18n";
 import { useRate } from "../lib/useRate";
-import { Dot, CodeTag, GhostButton, Segmented, Sparkline, Tag } from "../components/Primitives";
+import { Dot, CodeTag, GhostButton, Segmented, Sparkline, Spinner, Tag } from "../components/Primitives";
 import { FeedbackBar } from "../components/FeedbackBar";
 import type { Feedback } from "../App";
 
 interface Actions {
   feedback: Feedback | null;
   busy: string;
+  /** First snapshot + config have landed; primary actions may be enabled. */
+  ready: boolean;
+  /** The first status load stalled past the 5 s boot timeout. */
+  bootStuck: boolean;
+  onRetryBoot: () => void;
   onSetPreset: (preset: string) => void;
   onTogglePause: (paused: boolean) => void;
   onDismissFeedback: () => void;
@@ -111,33 +116,61 @@ export function Overview({
     <div className="mx-auto max-w-[740px]">
       {/* Centered headline: crumb, state capsule, egress mode. */}
       <div className="pt-3 text-center">
-        <div className="flex items-center justify-center gap-2 text-[11.5px] tracking-[0.03em] text-faint">
-          <Dot tone={head.tone} size={6} />
-          <span>{head.text}</span>
-          {status?.time ? <span className="tabular-nums">{formatStamp(status.time)}</span> : null}
-        </div>
-
-        <div className="mt-[18px] flex justify-center">
-          <div className={`gilded-btn ${paused ? "paused" : ""}`}>
-            <div className="gilded-core">
-              <span className="rdot" />
-              <span className="gilded-text">{paused ? t("ov.paused") : t("ov.connected")}</span>
+        {!actions.ready ? (
+          <>
+            <div className="flex items-center justify-center gap-2 text-[11.5px] tracking-[0.03em] text-faint">
+              <Spinner size={10} />
+              <span>{t("ov.booting")}</span>
             </div>
-          </div>
-          <div className="frost-snow" aria-hidden>
-            <span className="f1">❄︎</span>
-            <span className="f2">❄︎</span>
-            <span className="f3">❄︎</span>
-            <span className="f4">❄︎</span>
-            <span className="f5">❄︎</span>
-            <span className="f6">❄︎</span>
-          </div>
-        </div>
+            <div className="mt-[18px] flex h-[64px] items-center justify-center">
+              <div className="gilded-btn" aria-hidden>
+                <div className="gilded-core">
+                  <span className="rdot" />
+                  <span className="gilded-text">{t("ov.booting")}</span>
+                </div>
+              </div>
+            </div>
+            {actions.bootStuck ? (
+              <div className="mt-4 flex flex-col items-center gap-2">
+                <div className="text-[11.5px] text-warn">{t("ov.bootStuck")}</div>
+                <div className="flex gap-2">
+                  <GhostButton onClick={actions.onRetryBoot}>{t("ov.bootRetry")}</GhostButton>
+                  <GhostButton onClick={actions.onStartService}>{t("ov.startService")}</GhostButton>
+                </div>
+              </div>
+            ) : null}
+          </>
+        ) : (
+          <>
+            <div className="flex items-center justify-center gap-2 text-[11.5px] tracking-[0.03em] text-faint">
+              <Dot tone={head.tone} size={6} />
+              <span>{head.text}</span>
+              {status?.time ? <span className="tabular-nums">{formatStamp(status.time)}</span> : null}
+            </div>
 
-        <div className="mt-3 text-[12.5px] text-muted">
-          {t("ov.egressMode")}：
-          <b className="font-semibold text-ink">{path === "upstream" ? t("ov.upstream") : t("ov.direct")}</b>
-        </div>
+            <div className="mt-[18px] flex justify-center">
+              <div className={`gilded-btn ${paused ? "paused" : ""}`}>
+                <div className="gilded-core">
+                  <span className="rdot" />
+                  <span className="gilded-text">{paused ? t("ov.paused") : t("ov.connected")}</span>
+                </div>
+              </div>
+              <div className="frost-snow" aria-hidden>
+                <span className="f1">❄︎</span>
+                <span className="f2">❄︎</span>
+                <span className="f3">❄︎</span>
+                <span className="f4">❄︎</span>
+                <span className="f5">❄︎</span>
+                <span className="f6">❄︎</span>
+              </div>
+            </div>
+
+            <div className="mt-3 text-[12.5px] text-muted">
+              {t("ov.egressMode")}：
+              <b className="font-semibold text-ink">{path === "upstream" ? t("ov.upstream") : t("ov.direct")}</b>
+            </div>
+          </>
+        )}
       </div>
 
       {follow ? (
@@ -178,11 +211,11 @@ export function Overview({
           value={preset}
           options={presetOptions(t)}
           onChange={(next) => actions.onSetPreset(next)}
-          disabled={actions.busy !== ""}
+          disabled={actions.busy !== "" || !actions.ready}
         />
         <GhostButton
           onClick={() => actions.onTogglePause(!paused)}
-          disabled={actions.busy !== ""}
+          disabled={actions.busy !== "" || !actions.ready}
           title={paused ? t("ov.resumeTitle") : t("ov.pauseTitle")}
         >
           {actions.busy === "pause"
@@ -191,7 +224,7 @@ export function Overview({
               ? t("ov.resume")
               : t("ov.pause")}
         </GhostButton>
-        <GhostButton onClick={onRefreshProbe} disabled={probing} title={t("ov.refreshIpTitle")}>
+        <GhostButton onClick={onRefreshProbe} disabled={probing || !actions.ready} title={t("ov.refreshIpTitle")}>
           {probing ? t("ov.probing") : t("ov.refreshIp")}
         </GhostButton>
         {serviceDown ? (

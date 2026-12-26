@@ -258,7 +258,7 @@ html[data-theme="dark"] .toggle-on {
   /* Frosted card, matching the preview surface. */
   .card {
     background: var(--card);
-    backdrop-filter: blur(16px);
+    backdrop-filter: blur(10px);
     border-radius: 20px;
     box-shadow: var(--shadow);
     padding: 22px;
@@ -386,7 +386,7 @@ html[data-theme="dark"] .toggle-on {
     padding: 0 56px;
     border-radius: 9999px;
     background: var(--card);
-    backdrop-filter: blur(16px);
+    backdrop-filter: blur(10px);
     color: var(--ink);
     font-size: 22px;
     font-weight: 600;
@@ -506,7 +506,7 @@ html[data-theme="dark"] .toggle-on {
   z-index: 0;
   pointer-events: none;
   overflow: hidden;
-  filter: blur(10px);
+  filter: blur(6px);
 }
 .ambient-glow i {
   position: absolute;

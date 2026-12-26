@@ -173,6 +173,25 @@ export function isFakeIpv4(ip: string): boolean {
   return nums[0] === 198 && (nums[1] === 18 || nums[1] === 19);
 }
 
+/**
+ * Pick the hostname the verify-resolution button looks up: the first non-empty compat-list entry, with the
+ * mihomo wildcard prefix (`+.` / `*.`), scheme, userinfo and port stripped. Falls back to claude.ai.
+ */
+export function compatTestDomain(domains: string[] | undefined): string {
+  const first = (domains ?? [])
+    .map((entry) => entry.trim().toLowerCase())
+    .filter(Boolean)
+    .map((host) => {
+      let h = host.replace(/^https?:\/\//, "");
+      h = h.replace(/^[+*]\./, "");
+      h = h.replace(/^.*@/, "");
+      h = h.replace(/:\d+$/, "");
+      return h.replace(/\/+$/, "");
+    })
+    .filter(Boolean)[0];
+  return first ?? "claude.ai";
+}
+
 /** `192.168.137.1:8899` from the snapshot, or the configured port when the listener is closed. */
 export function hotspotEndpoint(status: StatusSnapshot, fallbackPort: number): string {
   if (status.hotspotProxy.length > 0) return status.hotspotProxy;

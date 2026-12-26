@@ -41,6 +41,8 @@ export interface SwitchTarget {
 interface Actions {
   feedback: Feedback | null;
   busy: string;
+  /** First snapshot + config have landed; commit actions may be enabled. */
+  ready: boolean;
   onSaveUpstream: (edit: {
     kind: string;
     host: string;
@@ -274,11 +276,11 @@ export function Upstream({
           </div>
 
           <div className="mt-4 flex flex-wrap items-center gap-2.5">
-            <GhostButton onClick={() => void detect()} disabled={detecting} title={t("up.detectTitle")}>
+            <GhostButton onClick={() => void detect()} disabled={detecting || !actions.ready} title={t("up.detectTitle")}>
               {detecting ? <Spinner /> : null}
               {t("up.detect")}
             </GhostButton>
-            <GhostButton onClick={() => void runTest()} disabled={testing} title={t("up.testTitle")}>
+            <GhostButton onClick={() => void runTest()} disabled={testing || !actions.ready} title={t("up.testTitle")}>
               {testing ? <Spinner /> : null}
               {t("up.test")}
             </GhostButton>
@@ -294,7 +296,7 @@ export function Upstream({
                   autoFollow,
                 })
               }
-              disabled={actions.busy !== "" || actions.switching}
+              disabled={actions.busy !== "" || actions.switching || !actions.ready}
               title={t("up.saveTitle")}
             >
               {actions.busy === "upstream" ? t("common.saving") : t("common.save")}

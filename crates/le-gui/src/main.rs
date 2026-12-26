@@ -197,6 +197,7 @@ fn main() {
             commands::cached_exit_ips,
             commands::detect_local_proxies,
             commands::test_upstream,
+            commands::resolve_domain,
             commands::save_upstream,
             commands::switch_upstream,
             commands::read_upstream_history,

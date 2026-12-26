@@ -41,11 +41,11 @@
     Default for -Apply is <InstallRoot>\backup\cutover-<stamp>.
 
 .PARAMETER KeepVersion
-    Do not touch <InstallRoot>\VERSION. By default the switch writes the release version (2.2.7) into it,
+    Do not touch <InstallRoot>\VERSION. By default the switch writes the release version (2.2.8) into it,
     because the file is what the install reports and the C# build wrote 1.1.7 there.
 
 .PARAMETER Version
-    The version string written on -Apply. Default: 2.2.7.
+    The version string written on -Apply. Default: 2.2.8.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File scripts\cutover.ps1
@@ -67,7 +67,7 @@ param(
     [string]$InstallRoot = 'C:\ProgramData\LocalEgress',
     [string]$Backup,
     [switch]$KeepVersion,
-    [string]$Version = '2.2.7'
+    [string]$Version = '2.2.8'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -187,6 +187,48 @@ function Get-ServiceImagePath {
     $value = (Get-ItemProperty -LiteralPath $key -Name ImagePath -ErrorAction SilentlyContinue).ImagePath
     if ($null -eq $value) { return $null }
     return $value.Trim('"')
+}
+
+# Bring the installed service up after a cutover/rollback, and wait explicitly for Running.
+# Earlier releases only started it when it had been Running before the swap: a service that was already
+# stopped (or transitional) was left Stopped after the upgrade, so the GUI showed a dead controller until
+# the user started it by hand. Now: if the service exists and is not already Running/Starting, start it.
+# StartPending/StopPending keep waiting; a missing service or a timeout fails loudly with the log path.
+function Ensure-ServiceStarted {
+    $service = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    if (-not $service) {
+        Write-Note "service '$ServiceName' not registered; leaving it stopped"
+        return
+    }
+    if ($service.Status -eq 'Running' -or $service.Status -eq 'StartPending') {
+        Write-Note ("service already " + $service.Status)
+        return
+    }
+    Write-Head 'start service'
+    try {
+        Start-Service -Name $ServiceName -ErrorAction Stop
+    } catch {
+        $logDir = Join-Path $InstallRoot 'data\logs'
+        Write-Err ("service '" + $ServiceName + "' failed to start: " + $_.Exception.Message)
+        Write-Err ("logs dir : " + $logDir)
+        throw ("service " + $ServiceName + " could not start after cutover; see " + $logDir)
+    }
+    $deadline = (Get-Date).AddSeconds(20)
+    $started = $false
+    while ((Get-Date) -lt $deadline) {
+        $service = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+        if ($service -and $service.Status -eq 'Running') { $started = $true; break }
+        Start-Sleep -Milliseconds 500
+    }
+    if (-not $started) {
+        $logDir = Join-Path $InstallRoot 'data\logs'
+        $watchLog = Join-Path $logDir 'watcher.log'
+        Write-Err ("service '" + $ServiceName + "' did not report Running within 20s after the upgrade.")
+        Write-Err ("logs dir  : " + $logDir)
+        Write-Err ("watch log : " + $watchLog)
+        throw ("service " + $ServiceName + " failed to come up after cutover; see " + $logDir)
+    }
+    Write-Note 'started'
 }
 
 function Resolve-Release([string]$requested) {
@@ -392,12 +434,10 @@ function Invoke-Apply([string]$releaseDir, [string]$appDir, [string]$backupDir) 
 
     # 2. Stop the service, but only if it is there: a stopped or absent service is not a reason to abort.
     $service = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
-    $wasRunning = $false
     if ($service -and $service.Status -eq 'Running') {
         Write-Head 'stop service'
         Stop-Service -Name $ServiceName -Force
         (Get-Service -Name $ServiceName).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(20))
-        $wasRunning = $true
         Write-Note 'stopped'
     }
 
@@ -441,29 +481,10 @@ function Invoke-Apply([string]$releaseDir, [string]$appDir, [string]$backupDir) 
         Write-Note 'VERSION left alone (-KeepVersion)'
     }
 
-    # 4. Start it again only if it was running: the switch must not change what is running.
-    # Wait explicitly for the SCM to report Running (15 s), and fail loudly with the log path if it does not
-    # come up — an empty success here would leave the upgraded service stopped without anyone noticing.
-    if ($wasRunning) {
-        Write-Head 'start service'
-        Start-Service -Name $ServiceName
-        $deadline = (Get-Date).AddSeconds(15)
-        $started = $false
-        while ((Get-Date) -lt $deadline) {
-            $service = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
-            if ($service -and $service.Status -eq 'Running') { $started = $true; break }
-            Start-Sleep -Milliseconds 500
-        }
-        if (-not $started) {
-            $logDir = Join-Path $InstallRoot 'data\logs'
-            $watchLog = Join-Path $logDir 'watcher.log'
-            Write-Err ("service '" + $ServiceName + "' did not report Running within 15s after the upgrade.")
-            Write-Err ("logs dir  : " + $logDir)
-            Write-Err ("watch log : " + $watchLog)
-            throw ("service " + $ServiceName + " failed to come up after cutover; see " + $logDir)
-        }
-        Write-Note 'started'
-    }
+    # 4. Bring the service back up (see Ensure-ServiceStarted): start it if it exists and is not already
+    # Running/Starting, then poll explicitly for Running. A previously-stopped service is not left stopped
+    # after the upgrade, and a timeout fails loudly with the log path instead of an empty success.
+    Ensure-ServiceStarted
 
     Write-Head 'done'
     Write-Note ("backup   : " + $backupDir)
@@ -492,11 +513,9 @@ function Invoke-Rollback([string]$backupDir, [string]$appDir) {
     Write-Note ("switch  : " + $manifest.stamp + " -> " + $manifest.release)
 
     $service = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
-    $wasRunning = $false
     if ($service -and $service.Status -eq 'Running') {
         Stop-Service -Name $ServiceName -Force
         (Get-Service -Name $ServiceName).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(20))
-        $wasRunning = $true
         Write-Note 'service stopped'
     }
 
@@ -517,11 +536,7 @@ function Invoke-Rollback([string]$backupDir, [string]$appDir) {
         Write-Note 'restored VERSION'
     }
 
-    if ($wasRunning) {
-        Start-Service -Name $ServiceName
-        (Get-Service -Name $ServiceName).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
-        Write-Note 'service started'
-    }
+    Ensure-ServiceStarted
     Write-Head 'done'
     Write-Note 'the C# build is in place again; the backup folder is kept for the record.'
 }

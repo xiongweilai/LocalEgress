@@ -13,6 +13,7 @@ import { formatMillis, formatStamp, logLabel, probeTone } from "../lib/derive";
 import { useI18n } from "../lib/i18n";
 import type { Translate } from "../lib/i18n";
 import { Dot, GhostButton, SectionLabel } from "../components/Primitives";
+import { ResolveCheck } from "../components/ResolveCheck";
 
 const logNames = ["watcher.log", "guard.log", "upstream-switch.log"];
 
@@ -121,6 +122,11 @@ export function Checks({
             ) : null}
           </div>
         ))}
+        {checks.some((item) => item.id === "agent-compat") ? (
+          <div className="pl-[108px]">
+            <ResolveCheck domains={config?.agentCompatDomains ?? []} onOpenSettings={onOpenSettings} />
+          </div>
+        ) : null}
         {checks.length === 0 ? (
           <div className="px-2 py-3 text-[12px] text-faint">{checksError || t("ck.none")}</div>
         ) : null}

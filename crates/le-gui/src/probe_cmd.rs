@@ -7,6 +7,7 @@
 //! is listening".
 
 use std::collections::HashMap;
+use std::net::ToSocketAddrs;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -383,6 +384,86 @@ fn elapsed_millis(started: Instant) -> u64 {
     started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
 }
 
+// ---------------------------------------------------------------------------
+// agent-compat domain resolution (2.2.8)
+// ---------------------------------------------------------------------------
+
+/// Bounded DNS lookup behind the "verify resolution" button: the renderer shows whether the test domain
+/// comes back as a fake-ip (198.18.0.0/15) or a real public address.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolveDto {
+    /// Bare hostname actually looked up (after stripping scheme / wildcard prefix / port).
+    pub domain: String,
+    /// Resolved IP addresses; empty when the lookup failed.
+    pub ips: Vec<String>,
+    /// Human-readable reason when the lookup did not answer; empty on success.
+    pub error: String,
+}
+
+/// How long the system resolver gets before we call it unreachable.
+pub const RESOLVE_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Strip scheme, wildcard prefix (`+.` / `*.`), userinfo and a `:port` suffix from a compat-list entry,
+/// leaving a bare hostname. An entry with no usable host resolves to empty.
+pub fn normalize_resolve_host(input: &str) -> String {
+    let mut host = input.trim().to_string();
+    if let Some(idx) = host.find("://") {
+        host = host[idx + 3..].to_string();
+    }
+    host = host.trim_start_matches('/').to_string();
+    // mihomo wildcard syntax: `+.claude.ai` / `*.claude.ai` both mean the apex and its subdomains.
+    if let Some(rest) = host.strip_prefix("+.").or_else(|| host.strip_prefix("*.")) {
+        host = rest.to_string();
+    }
+    if let Some(at) = host.rfind('@') {
+        host = host[at + 1..].to_string();
+    }
+    // Bare IPv4/hostname: the colon suffix is a port. A bracketed IPv6 literal is left alone.
+    if let Some(colon) = host.rfind(':') {
+        if !host.starts_with('[') {
+            host = host[..colon].to_string();
+        }
+    }
+    host.trim_matches('/').to_ascii_lowercase()
+}
+
+/// Resolve the given compat-list entry through the system resolver (which, under the TUN, is mihomo's
+/// DNS). The renderer decides fake-ip vs public; this command only reports the raw addresses and an honest
+/// error. The lookup is bounded by [`RESOLVE_TIMEOUT`] so a hung resolver cannot stall the UI thread.
+pub fn resolve_domain(input: &str) -> ResolveDto {
+    let normalized = normalize_resolve_host(input);
+    let domain = if normalized.is_empty() { "claude.ai".to_string() } else { normalized };
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let lookup = domain.clone();
+    let worker = std::thread::spawn(move || match (lookup.as_str(), 443).to_socket_addrs() {
+        Ok(iter) => {
+            let ips: Vec<String> = iter.map(|addr| addr.ip().to_string()).collect();
+            let _ = tx.send(Ok(ips));
+        }
+        Err(err) => {
+            let _ = tx.send(Err(err.to_string()));
+        }
+    });
+
+    match rx.recv_timeout(RESOLVE_TIMEOUT) {
+        Ok(Ok(ips)) => {
+            worker.join().ok();
+            ResolveDto { domain, ips, error: String::new() }
+        }
+        Ok(Err(err)) => {
+            worker.join().ok();
+            ResolveDto { domain, ips: Vec::new(), error: err }
+        }
+        Err(_) => ResolveDto {
+            domain,
+            ips: Vec::new(),
+            error: "resolution timed out after 4s".to_string(),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -397,6 +478,24 @@ mod tests {
             pid,
             process: Some(process.to_string()),
         }
+    }
+
+    #[test]
+    fn normalizes_compat_hostnames() {
+        let cases = [
+            ("+.claude.ai", "claude.ai"),
+            ("*.anthropic.com", "anthropic.com"),
+            ("https://openai.com", "openai.com"),
+            ("http://chatgpt.com/", "chatgpt.com"),
+            ("localhost:8080", "localhost"),
+            ("user@example.com", "example.com"),
+        ];
+        for (raw, want) in cases {
+            assert_eq!(normalize_resolve_host(raw), want, "{raw}");
+        }
+        // An empty entry falls back to claude.ai at the resolve boundary.
+        assert_eq!(resolve_domain("").domain, "claude.ai");
+        assert_eq!(resolve_domain("   ").domain, "claude.ai");
     }
 
     #[test]

@@ -284,6 +284,28 @@ export function Toggle({
   );
 }
 
+/** A small rotating spinner for a real in-flight action; never paired with a timer-based "busy" label. */
+export function Spinner({ size = 12 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 12 12"
+      fill="none"
+      aria-hidden
+      className="animate-spin shrink-0"
+    >
+      <circle cx="6" cy="6" r="4.5" stroke="currentColor" strokeOpacity="0.25" strokeWidth="1.4" />
+      <path
+        d="M10.5 6a4.5 4.5 0 0 0-4.5-4.5"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
 export function SearchBox({
   value,
   onChange,

@@ -57,7 +57,10 @@ export function AmbientCanvas() {
     };
 
     const seed = () => {
-      const count = dark ? 90 : 70;
+      // Kept sparse on purpose: a full-screen rAF loop with dozens of arcs per frame competes with the
+      // WebView2 compositor for the first paint. The look (falling snow / twinkling stars) still reads
+      // at half the density, and the reduced-motion path already paints a single static frame.
+      const count = dark ? 56 : 40;
       particles = Array.from({ length: count }, () =>
         dark
           ? {
@@ -96,12 +99,32 @@ export function AmbientCanvas() {
       });
     };
 
+    const gold = "212,175,55";
+
+    // Pre-render the cursor halo once into a sprite instead of allocating a radial gradient every frame.
+    const makeHalo = (color: string) => {
+      const size = 40;
+      const off = document.createElement("canvas");
+      off.width = size;
+      off.height = size;
+      const octx = off.getContext("2d");
+      if (!octx) return null;
+      const g = octx.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+      g.addColorStop(0, color);
+      g.addColorStop(1, "rgba(0,0,0,0)");
+      octx.fillStyle = g;
+      octx.fillRect(0, 0, size, size);
+      return off;
+    };
+    const haloLight = makeHalo("rgba(59,130,246,.07)");
+    const haloDark = makeHalo(`rgba(${gold},.10)`);
+
     const onMove = (event: MouseEvent) => {
       mouse.x = event.clientX;
       mouse.y = event.clientY;
       mouse.active = true;
       trail.push({ x: event.clientX, y: event.clientY, life: 1 });
-      if (trail.length > 16) trail.shift();
+      if (trail.length > 10) trail.shift();
     };
     const onLeave = () => {
       mouse.active = false;
@@ -111,7 +134,6 @@ export function AmbientCanvas() {
       if (disposed) return;
       ctx.clearRect(0, 0, width, height);
       const base = dark ? "250,250,250" : "120,130,145";
-      const gold = "212,175,55";
 
       particles.forEach((p) => {
         if (p.kind === "star") {
@@ -144,13 +166,8 @@ export function AmbientCanvas() {
       });
 
       if (mouse.active) {
-        const halo = ctx.createRadialGradient(mouse.x, mouse.y, 0, mouse.x, mouse.y, 26);
-        halo.addColorStop(0, dark ? `rgba(${gold},.10)` : "rgba(59,130,246,.07)");
-        halo.addColorStop(1, "rgba(0,0,0,0)");
-        ctx.beginPath();
-        ctx.arc(mouse.x, mouse.y, 26, 0, Math.PI * 2);
-        ctx.fillStyle = halo;
-        ctx.fill();
+        const sprite = dark ? haloDark : haloLight;
+        if (sprite) ctx.drawImage(sprite, mouse.x - 20, mouse.y - 20, 40, 40);
       }
 
       trail.forEach((p) => {

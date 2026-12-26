@@ -97,6 +97,26 @@ export default function App() {
   const configReader = useCallback(() => ipc.readConfig(), [epoch]);
   const { value: config } = usePolled(configReader, 30000);
 
+  // Boot gate: the first snapshot and config are the two facts every view depends on. Until they land,
+  // primary actions are disabled so the user cannot click into an empty/half-loaded state. A 5 s stall is
+  // surfaced as an honest message with retry / start-service instead of an endless spinner.
+  const [bootStuck, setBootStuck] = useState(false);
+  const ready = snapshot !== null && config !== null;
+
+  useEffect(() => {
+    if (ready) {
+      setBootStuck(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setBootStuck(true), 5000);
+    return () => window.clearTimeout(timer);
+  }, [ready]);
+
+  const onRetryBoot = useCallback(() => {
+    setBootStuck(false);
+    setEpoch((value) => value + 1);
+  }, []);
+
   // The live lane: one controller round trip every two seconds, as the contract asks.
   const connectionsReader = useCallback(() => ipc.readConnections(), [epoch]);
   const { value: connections, error: connectionsError } = usePolled(connectionsReader, 2000);
@@ -356,6 +376,9 @@ export default function App() {
   const actions = {
     feedback,
     busy: busyAction,
+    ready,
+    bootStuck,
+    onRetryBoot,
     onSetPreset,
     onTogglePause,
     onSaveUpstream,

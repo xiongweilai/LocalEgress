@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { egressPath, isFakeIpv4, serviceIsRunning } from "./derive.ts";
+import { compatTestDomain, egressPath, isFakeIpv4, serviceIsRunning } from "./derive.ts";
 import type { ConfigDto, StatusSnapshot } from "./ipc";
 
 function snapshot(over: Partial<StatusSnapshot>): StatusSnapshot {
@@ -121,4 +121,12 @@ test("isFakeIpv4 matches the 198.18.0.0/15 fake-ip pool only", () => {
   for (const ip of ["198.17.255.255", "198.20.0.1", "127.0.0.1", "1.2.3.4", "10.0.0.1", "", "not-an-ip"]) {
     assert.ok(!isFakeIpv4(ip), ip);
   }
+});
+
+test("compatTestDomain strips wildcards, scheme and port and falls back to claude.ai", () => {
+  assert.equal(compatTestDomain(["+.claude.ai"]), "claude.ai");
+  assert.equal(compatTestDomain(["*.anthropic.com", "+.openai.com"]), "anthropic.com");
+  assert.equal(compatTestDomain(["https://chatgpt.com/", "localhost:8080"]), "chatgpt.com");
+  assert.equal(compatTestDomain(["  ", ""]), "claude.ai");
+  assert.equal(compatTestDomain(undefined), "claude.ai");
 });

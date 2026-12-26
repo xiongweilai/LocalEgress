@@ -26,7 +26,7 @@ use crate::dto::{
     AdapterDto, AdaptersDto, CheckDto, ConfigDto, ConnectionsDto, DiagDto, ListenerDto, LogTailDto,
     RecoveryDto, RouteDto, SnapshotDto, VersionDto,
 };
-use crate::probe_cmd::{self, EndpointTestDto, LocalProxyDto, ProbeDto, ProbeStore};
+use crate::probe_cmd::{self, EndpointTestDto, LocalProxyDto, ProbeDto, ProbeStore, ResolveDto};
 
 /// The service name the SCM knows, and the log files the tail view may read.
 pub const SERVICE_NAME: &str = "LocalEgress";
@@ -476,6 +476,12 @@ pub fn test_upstream(proto: String, host: String, port: i64) -> Result<EndpointT
         return Err(format!("port must be between 1 and 65535, got {port}"));
     }
     probe_cmd::test_endpoint(&proto, &host, port as u16)
+}
+
+/// Resolve one compat-list entry through the system resolver, for the agent-compat verify button.
+#[tauri::command]
+pub fn resolve_domain(domain: String) -> ResolveDto {
+    probe_cmd::resolve_domain(&domain)
 }
 
 // ---------------------------------------------------------------------------

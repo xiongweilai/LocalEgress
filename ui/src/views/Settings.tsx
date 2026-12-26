@@ -13,11 +13,14 @@ import {
   monoInputClass,
 } from "../components/Primitives";
 import { FeedbackBar } from "../components/FeedbackBar";
+import { ResolveCheck } from "../components/ResolveCheck";
 import type { Feedback } from "../App";
 
 interface Actions {
   feedback: Feedback | null;
   busy: string;
+  /** First snapshot + config have landed; commit actions may be enabled. */
+  ready: boolean;
   onSaveSettings: (edit: {
     preset: string;
     proxyMode: string;
@@ -177,6 +180,7 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
               title={t("set.autoClearProxy")}
               note={t("set.autoClearProxyNote")}
               checked={autoClearProxy}
+              disabled={!actions.ready}
               onChange={(next) => {
                 setAutoClearProxy(next);
                 touch();
@@ -193,6 +197,7 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
             title={t("set.agentCompatEnable")}
             note={t("set.agentCompatNote")}
             checked={agentCompat}
+            disabled={!actions.ready}
             onChange={(next) => {
               setAgentCompat(next);
               touch();
@@ -213,6 +218,9 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
               placeholder={t("set.agentCompatPlaceholder")}
             />
             <div className="mt-1 text-[11px] text-faint">{t("set.agentCompatHonestNote")}</div>
+            <ResolveCheck
+              domains={agentCompatText.split("\n").map((entry) => entry.trim()).filter(Boolean)}
+            />
           </div>
         </div>
       </section>
@@ -244,6 +252,7 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
             title={t("set.ipv6Mihomo")}
             note={t("set.ipv6MihomoNote")}
             checked={ipv6}
+            disabled={!actions.ready}
             onChange={(next) => {
               setIpv6(next);
               touch();
@@ -253,6 +262,7 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
             title={t("set.ipv6Tun")}
             note={t("set.ipv6TunNote")}
             checked={disableIpv6OnTun}
+            disabled={!actions.ready}
             onChange={(next) => {
               setDisableIpv6OnTun(next);
               touch();
@@ -268,6 +278,7 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
             title={t("set.hotspotEnable")}
             note={t("set.hotspotNote")}
             checked={hotspotCompat}
+            disabled={!actions.ready}
             onChange={(next) => {
               setHotspotCompat(next);
               touch();
@@ -337,12 +348,12 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
                 .filter((line) => line.length > 0),
             })
           }
-          disabled={actions.busy !== ""}
+          disabled={actions.busy !== "" || !actions.ready}
           title={t("set.saveTitle")}
         >
           {actions.busy === "settings" ? t("common.saving") : t("common.save")}
         </PrimaryButton>
-        <GhostButton onClick={actions.onReload} disabled={actions.busy !== ""} title={t("set.reloadTitle")}>
+        <GhostButton onClick={actions.onReload} disabled={actions.busy !== "" || !actions.ready} title={t("set.reloadTitle")}>
           {actions.busy === "reload" ? t("set.reloading") : t("set.reload")}
         </GhostButton>
         {dirty ? <span className="ml-1 text-[11px] text-warn">{t("common.unsaved")}</span> : null}
@@ -357,11 +368,13 @@ function Row({
   title,
   note,
   checked,
+  disabled,
   onChange,
 }: {
   title: string;
   note: string;
   checked: boolean;
+  disabled?: boolean;
   onChange: (next: boolean) => void;
 }) {
   return (
@@ -371,7 +384,7 @@ function Row({
         <div className="text-[11px] text-faint">{note}</div>
       </div>
       <div className="pt-1">
-        <Toggle checked={checked} onChange={onChange} label={title} />
+        <Toggle checked={checked} onChange={onChange} label={title} disabled={disabled} />
       </div>
     </div>
   );

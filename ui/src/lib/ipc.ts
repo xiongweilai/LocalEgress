@@ -430,6 +430,18 @@ export const setAdminAutostart = (enabled: boolean) =>
 
 export const readQuality = () => invoke<QualityDto>("read_quality");
 
+/** Result of the bounded DNS lookup behind the agent-compat "verify resolution" button. */
+export interface ResolveDto {
+  /** Bare hostname actually looked up. */
+  domain: string;
+  /** Resolved IP addresses; empty when the lookup failed. */
+  ips: string[];
+  /** Reason the lookup did not answer; empty on success. */
+  error: string;
+}
+
+export const resolveDomain = (domain: string) => invoke<ResolveDto>("resolve_domain", { domain });
+
 /** A Tauri command failure arrives as a plain string. Keep it printable, never swallow it. */
 export function errorText(error: unknown): string {
   if (typeof error === "string") return error;
