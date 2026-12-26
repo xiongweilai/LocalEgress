@@ -6,6 +6,7 @@ import {
   shouldSeedDraft,
   compatDomainList,
   parseCompatDomains,
+  filterCustomCompatDomains,
   BUILTIN_AGENT_COMPAT_DOMAINS,
 } from "../lib/derive";
 import {
@@ -58,6 +59,7 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
   const [keep, setKeep] = useState("3");
   const [dirty, setDirty] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [builtinOpen, setBuiltinOpen] = useState(false);
 
   const proxyPolicies = [
     { id: "managed", label: t("set.managed") },
@@ -75,7 +77,7 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
     setHotspotPort(String(config.hotspotProxyPort || 8899));
     setAutoClearProxy(config.autoClearResidualProxy);
     setAgentCompat(config.agentCompat);
-    setAgentCompatText((config.agentCompatDomains ?? []).join("\n"));
+    setAgentCompatText(filterCustomCompatDomains(config.agentCompatDomains).join("\n"));
     setRotateMb(String(config.logRotateMb ?? 10));
     setKeep(String(config.logKeep ?? 3));
   }, [config, dirty]);
@@ -86,8 +88,9 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
   const discard = () => setDirty(false);
 
   const savedAgentCompat = config?.agentCompat ?? false;
-  // Multi-separator paste: newlines, commas, semicolons or whitespace; normalized and de-duplicated.
-  const agentCompatDomains = parseCompatDomains(agentCompatText);
+  // Multi-separator paste: newlines, commas, semicolons or whitespace; normalized, de-duplicated, and
+  // built-ins stripped so the saved custom list never duplicates the fixed built-in set.
+  const agentCompatDomains = filterCustomCompatDomains(parseCompatDomains(agentCompatText));
 
   const onSave = async () => {
     const ok = await actions.onSaveSettings({
@@ -238,9 +241,29 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
           />
           <div className="mt-2">
             <ResolveCheck domains={compatDomainList(agentCompatDomains)} />
-            <div className="mt-2 text-[11.5px] text-faint">
-              {t("set.builtinSummary", { n: BUILTIN_AGENT_COMPAT_DOMAINS.length })}
-            </div>
+            <button
+              type="button"
+              onClick={() => setBuiltinOpen((v) => !v)}
+              aria-expanded={builtinOpen}
+              className="mt-2 flex w-full items-center justify-between gap-3 text-[11.5px] text-faint hover:text-ink"
+            >
+              <span>{t("set.builtinSummary", { n: BUILTIN_AGENT_COMPAT_DOMAINS.length })}</span>
+              <span className="shrink-0">
+                {builtinOpen ? t("set.builtinHide") : t("set.builtinView")} {builtinOpen ? "▾" : "▸"}
+              </span>
+            </button>
+            {builtinOpen ? (
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {BUILTIN_AGENT_COMPAT_DOMAINS.map((domain) => (
+                  <span
+                    key={domain}
+                    className="inline-flex items-center rounded-md bg-[var(--clay-soft)] px-2 py-1 font-mono text-[11px] text-ink"
+                  >
+                    {domain}
+                  </span>
+                ))}
+              </div>
+            ) : null}
             <div className="mt-1">
               <div className="text-[11px] text-faint">{t("set.agentCompatDomains")}</div>
               <textarea
@@ -252,10 +275,9 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
                   setAgentCompatText(event.target.value);
                   touch();
                 }}
-                className={`${monoInputClass} mt-1 w-full resize-y`}
+                className={`${monoInputClass} mt-1 w-full resize-y min-h-[96px] px-2 py-2 leading-5`}
                 placeholder={t("set.agentCompatPlaceholder")}
               />
-              <div className="mt-1 text-[11px] text-faint">{t("set.agentCompatHonestNote")}</div>
             </div>
           </div>
         </div>

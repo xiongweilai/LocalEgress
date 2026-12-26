@@ -4,6 +4,7 @@ import {
   compatTestDomain,
   compatDomainList,
   parseCompatDomains,
+  filterCustomCompatDomains,
   normalizeCompatDomain,
   BUILTIN_AGENT_COMPAT_DOMAINS,
   egressPath,
@@ -169,6 +170,21 @@ test("compatDomainList keeps built-ins and appends custom without dropping built
   }
   assert.ok(list.includes("+.extra-agent.example.com"));
   assert.equal(compatDomainList(undefined).length, BUILTIN_AGENT_COMPAT_DOMAINS.length);
+});
+
+test("filterCustomCompatDomains strips built-ins and keeps the custom extras de-duplicated", () => {
+  // Legacy installs echoed the old short built-in list back into the custom field; those must drop out.
+  const out = filterCustomCompatDomains([
+    "+.claude.ai",
+    "https://anthropic.com",
+    "*.openai.com",
+    "chatgpt.com",
+    "+.deepseek.com",
+    "+.deepseek.com",
+  ]);
+  assert.deepEqual(out, ["+.deepseek.com"]);
+  assert.deepEqual(filterCustomCompatDomains(undefined), []);
+  assert.deepEqual(filterCustomCompatDomains([]), []);
 });
 
 test("shouldSeedDraft keeps the local draft while unsaved edits are dirty", () => {

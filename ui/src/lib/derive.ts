@@ -243,6 +243,27 @@ export function parseCompatDomains(text: string): string[] {
   return out;
 }
 
+/** Built-in set as normalized wildcards, for membership checks against raw or parsed entries. */
+const BUILTIN_COMPAT_SET = new Set(BUILTIN_AGENT_COMPAT_DOMAINS);
+
+/**
+ * Drop entries that are already part of the fixed built-in set, and de-duplicate. The custom box must
+ * never echo built-ins back as if the user only configured a handful; built-ins live in their own row.
+ */
+export function filterCustomCompatDomains(custom: string[] | undefined): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of custom ?? []) {
+    const norm = normalizeCompatDomain(raw);
+    if (!norm || BUILTIN_COMPAT_SET.has(norm)) continue;
+    if (!seen.has(norm)) {
+      seen.add(norm);
+      out.push(norm);
+    }
+  }
+  return out;
+}
+
 /** Built-in set plus the user's custom additions, de-duplicated. The built-ins are never overridden. */
 export function compatDomainList(custom: string[] | undefined): string[] {
   const seen = new Set<string>();

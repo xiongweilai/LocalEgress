@@ -75,7 +75,7 @@ html[data-theme="dark"] .nav-active {
   color: #fafafa;
 }
 html[data-theme="dark"] .toggle-on {
-  background: #2e2e35;
+  background: var(--clay);
 }
 
 @layer base {

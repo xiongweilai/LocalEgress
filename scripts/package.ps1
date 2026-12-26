@@ -14,7 +14,7 @@
     fact without rebuilding anything.
 
 .PARAMETER Version
-    Version string for the release folder and its VERSION file. Default 2.2.11 (the workspace version).
+    Version string for the release folder and its VERSION file. Default 2.2.12 (the workspace version).
 
 .PARAMETER SkipBuild
     Assemble from the binaries already in target\release (useful when only the manifest changed).
@@ -24,7 +24,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = '2.2.11',
+    [string]$Version = '2.2.12',
     [switch]$SkipBuild
 )
 
