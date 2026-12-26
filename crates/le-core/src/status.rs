@@ -6,6 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::state_model::SnapshotProvenance;
+
 /// `leaseOwner` is always this string while the service holds the machine-wide lease.
 pub const LEASE_OWNER: &str = "LocalEgress service";
 
@@ -54,6 +56,10 @@ pub struct StatusSnapshot {
     pub follow_target: String,
     /// Human/error detail for the last follow attempt, empty when idle.
     pub follow_message: String,
+    /// Ownership markers for async results. Absent on legacy snapshots; defaults to a legacy
+    /// provenance so old files keep parsing and the UI is not blocked by a missing marker.
+    #[serde(default)]
+    pub provenance: SnapshotProvenance,
 }
 
 impl StatusSnapshot {
@@ -70,6 +76,11 @@ impl StatusSnapshot {
     /// `recovery_blocked_reason` verbatim instead of inventing one.
     pub fn recovery_is_blocked(&self) -> bool {
         self.recovery_blocked
+    }
+
+    /// Provenance ownership markers for this snapshot; legacy snapshots report an empty marker set.
+    pub fn provenance(&self) -> &SnapshotProvenance {
+        &self.provenance
     }
 
     /// `hotspotProxy` as `(ip, port)`, `None` when the phone listener is closed.
@@ -166,6 +177,23 @@ mod tests {
             assert!(text.contains(key), "missing {key} in {text}");
         }
         assert_eq!(StatusSnapshot::from_json(&text).expect("round trip"), s);
+    }
+
+    #[test]
+    fn legacy_snapshot_gets_empty_provenance() {
+        let s = StatusSnapshot::from_json(SAMPLE).expect("parse");
+        assert!(s.provenance().is_legacy());
+    }
+
+    #[test]
+    fn provenance_round_trips_with_defaults() {
+        let text = r#"{"provenance":{"generation":3,"attemptToken":"a7","targetId":"upstream","producedAt":"2026-12-27 05:00:00"}}"#;
+        let s = StatusSnapshot::from_json(text).expect("parse");
+        assert_eq!(s.provenance().generation, 3);
+        assert_eq!(s.provenance().attempt_token, "a7");
+        let back = serde_json::to_string(&s).expect("serialize");
+        assert!(back.contains("attemptToken"));
+        assert!(back.contains("targetId"));
     }
 
     #[test]
