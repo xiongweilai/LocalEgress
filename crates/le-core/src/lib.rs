@@ -33,6 +33,7 @@ pub mod render;
 pub mod rendered;
 pub mod rules;
 pub mod shutdown;
+pub mod state_model;
 pub mod status;
 pub mod version;
 pub mod win;
@@ -64,4 +65,7 @@ pub use render::{
 };
 pub use rules::{render_preview as render_rules_preview, CustomRule};
 pub use shutdown::{consume_clean, mark_clean, ExitKind};
+pub use state_model::{
+    CommandReceipt, ErrorSeverity, FollowState, ServiceState, SnapshotProvenance,
+};
 pub use status::StatusSnapshot;
