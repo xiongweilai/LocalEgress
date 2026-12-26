@@ -21,6 +21,7 @@ import {
   presetOptions,
   probeTone,
   serviceIsRunning,
+  capsuleState,
   shortLease,
   upstreamLabel,
 } from "../lib/derive";
@@ -100,8 +101,10 @@ export function Overview({
   // controller that is not answering all fall to the neutral gray idle state — never a gold "connected".
   const controllerUp = status?.controller ?? false;
   const healthy = present && running && controllerUp && head.tone === "ok";
-  const capsuleState = paused ? "paused" : healthy ? "connected" : "idle";
-  const capsuleText = paused ? t("ov.paused") : healthy ? t("ov.connected") : head.text;
+  const capsule = capsuleState({ present, service: status?.service ?? "", controllerUp, paused, healthy });
+  const capsuleText = capsule === "paused" ? t("ov.paused") : capsule === "connected" ? t("ov.connected") : head.text;
+  const capsuleAction = serviceDown ? actions.onStartService : () => actions.onTogglePause(!paused);
+  const capsuleTitle = serviceDown ? t("ov.startService") : paused ? t("ov.resumeTitle") : t("ov.pauseTitle");
 
   const copy = async () => {
     if (endpoint.length === 0) return;
@@ -155,14 +158,21 @@ export function Overview({
               {status?.time ? <span className="tabular-nums">{formatStamp(status.time)}</span> : null}
             </div>
 
-            <div className="relative mt-[18px] flex justify-center">
-              <div className={`gilded-btn ${capsuleState === "paused" ? "paused" : capsuleState === "idle" ? "idle" : ""}`}>
-                <div className="gilded-core">
+            <div className="mt-[18px] flex justify-center">
+              <div className="relative inline-block">
+              <button
+                type="button"
+                onClick={capsuleAction}
+                title={capsuleTitle}
+                aria-label={`${capsuleText} — ${capsuleTitle}`}
+                className={`gilded-btn ${capsule === "paused" ? "paused" : capsule === "idle" ? "idle" : ""}`}
+              >
+                <span className="gilded-core">
                   <span className="rdot" />
                   <span className="gilded-text">{capsuleText}</span>
-                </div>
-              </div>
-              {capsuleState === "paused" ? (
+                </span>
+              </button>
+              {capsule === "paused" ? (
                 <div className="frost-snow" aria-hidden>
                   <span className="f1">❄︎</span>
                   <span className="f2">❄︎</span>
@@ -172,6 +182,7 @@ export function Overview({
                   <span className="f6">❄︎</span>
                 </div>
               ) : null}
+              </div>
             </div>
 
             <div className="mt-3 text-[12.5px] text-muted">

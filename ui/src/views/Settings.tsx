@@ -1,11 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ConfigDto } from "../lib/ipc";
 import * as ipc from "../lib/ipc";
 import { useI18n } from "../lib/i18n";
 import {
   shouldSeedDraft,
-  compatDomainList,
-  parseCompatDomains,
+  validateCompatDomains,
+  saveClearsDirty,
   filterCustomCompatDomains,
   BUILTIN_AGENT_COMPAT_DOMAINS,
 } from "../lib/derive";
@@ -84,15 +84,28 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
 
   // Discard unsaved edits: drop the draft back to the latest config. The seed effect above re-seeds once
   // `dirty` goes back to false, so a polled config never overwrites an in-progress edit on its own.
-  const touch = () => setDirty(true);
+  // Draft transaction generation: each edit bumps it; a save only clears dirty for the exact
+  // generation it submitted, so typing during the save is never swallowed by the success callback.
+  const draftGeneration = useRef(0);
+  const touch = () => {
+    draftGeneration.current += 1;
+    setDirty(true);
+  };
   const discard = () => setDirty(false);
 
   const savedAgentCompat = config?.agentCompat ?? false;
   // Multi-separator paste: newlines, commas, semicolons or whitespace; normalized, de-duplicated, and
   // built-ins stripped so the saved custom list never duplicates the fixed built-in set.
-  const agentCompatDomains = filterCustomCompatDomains(parseCompatDomains(agentCompatText));
+  const compatValidation = validateCompatDomains(agentCompatText);
+  const agentCompatDomains = filterCustomCompatDomains(compatValidation.valid);
+  const invalidCompatDomains = compatValidation.invalid;
+  const savedCustomDomains = filterCustomCompatDomains(config?.agentCompatDomains);
+  const compatDomainsChanged =
+    agentCompatDomains.join("\n") !== savedCustomDomains.join("\n");
 
   const onSave = async () => {
+    if (invalidCompatDomains.length > 0) return;
+    const submittedGeneration = draftGeneration.current;
     const ok = await actions.onSaveSettings({
       preset,
       proxyMode,
@@ -107,11 +120,11 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
       agentCompatDomains,
     });
     if (!ok) return;
-    setDirty(false);
+    if (saveClearsDirty(submittedGeneration, draftGeneration.current)) setDirty(false);
     // A stale fake-ip for a compat domain can survive the config reload; clear the resolver cache so the
     // verify step reads the freshly rendered real public IP. Best-effort: a flush failure is non-fatal.
-    if (agentCompat !== savedAgentCompat) {
-      void ipc.flushDnsCache().catch(() => {});
+    if (agentCompat !== savedAgentCompat || compatDomainsChanged) {
+      await ipc.flushDnsCache().catch(() => {});
     }
   };
 
@@ -240,7 +253,7 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
             }}
           />
           <div className="mt-2">
-            <ResolveCheck domains={compatDomainList(agentCompatDomains)} />
+            <ResolveCheck domains={savedCustomDomains} />
             <button
               type="button"
               onClick={() => setBuiltinOpen((v) => !v)}
@@ -278,6 +291,11 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
                 className={`${monoInputClass} mt-1 w-full resize-y min-h-[96px] px-2 py-2 leading-5`}
                 placeholder={t("set.agentCompatPlaceholder")}
               />
+              {invalidCompatDomains.length > 0 ? (
+                <div className="mt-1 text-[11px] leading-5 text-bad" role="alert">
+                  {t("set.agentCompatInvalid", { list: invalidCompatDomains.join(", ") })}
+                </div>
+              ) : null}
             </div>
           </div>
         </div>
@@ -397,8 +415,8 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
           </GhostButton>
           <PrimaryButton
             onClick={() => void onSave()}
-            disabled={actions.busy !== "" || !actions.ready}
-            title={t("set.saveTitle")}
+            disabled={actions.busy !== "" || !actions.ready || invalidCompatDomains.length > 0}
+            title={invalidCompatDomains.length > 0 ? t("set.agentCompatInvalidTitle") : t("set.saveTitle")}
           >
             {actions.busy === "settings" ? t("common.saving") : t("set.saveApply")}
           </PrimaryButton>

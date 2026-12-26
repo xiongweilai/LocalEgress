@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   ConfigDto,
   EndpointTestDto,
@@ -14,7 +14,7 @@ import {
   removeUpstreamHistory,
   testUpstream,
 } from "../lib/ipc";
-import { followSentence, formatMillis, formatStamp, shouldSeedDraft } from "../lib/derive";
+import { followSentence, formatMillis, formatStamp, shouldSeedDraft, saveClearsDirty } from "../lib/derive";
 import { useI18n } from "../lib/i18n";
 import {
   Dot,
@@ -135,9 +135,14 @@ export function Upstream({
     [fallbackText],
   );
 
-  const touch = () => setDirty(true);
+  const draftGeneration = useRef(0);
+  const touch = () => {
+    draftGeneration.current += 1;
+    setDirty(true);
+  };
 
   const onSave = async () => {
+    const submittedGeneration = draftGeneration.current;
     const ok = await actions.onSaveUpstream({
       kind,
       host: host.trim(),
@@ -146,7 +151,7 @@ export function Upstream({
       autoDetect,
       autoFollow,
     });
-    if (ok) setDirty(false);
+    if (ok && saveClearsDirty(submittedGeneration, draftGeneration.current)) setDirty(false);
   };
 
   // The ports this product pins are configuration, not constants: the upstream row follows

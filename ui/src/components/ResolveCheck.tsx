@@ -77,7 +77,7 @@ export function ResolveCheck({
     setResult(null);
     setFailReason("");
     try {
-      setResult(await ipc.resolveDomain(compatTestDomain(domains)));
+      setResult(await ipc.resolveDomain(target));
     } catch (err) {
       setFailReason(ipc.errorText(err));
     } finally {
@@ -86,13 +86,14 @@ export function ResolveCheck({
   };
 
   const verdict = classify(result, failReason);
+  const target = compatTestDomain(domains);
 
   return (
     <div className="mt-2">
       <div className="flex flex-wrap items-center gap-2">
         <GhostButton onClick={() => void run()} disabled={running} title={t("ck.verifyResolveTitle")}>
           {running ? <Spinner /> : null}
-          {running ? t("ck.verifying") : t("ck.verifyResolve")}
+          {running ? t("ck.verifying") : `${t("ck.verifyResolve")} ${target}`}
         </GhostButton>
         {verdict.kind === "fake" && onOpenSettings && showEnable ? (
           <GhostButton onClick={onOpenSettings} title={t("set.agentCompat")}>

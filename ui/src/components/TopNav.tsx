@@ -18,8 +18,8 @@ export const NAV_ITEMS: { id: ViewId; label: MessageKey; icon: string }[] = [
   { id: "overview", label: "nav.overview", icon: "M4 11l6-6 6 6M6 10v7h8v-7" },
   { id: "upstream", label: "nav.upstream", icon: "M4 8h10M4 12h6M4 16h10" },
   { id: "connections", label: "nav.connections", icon: "M5 7l6 5-6 5M12 7l6 5-6 5" },
-  { id: "rules", label: "nav.rules", icon: "M4 6h16M4 12h10M4 18h16" },
-  { id: "quality", label: "nav.quality", icon: "M4 16l4-6 4 4 4-8 4 6" },
+  { id: "rules", label: "nav.rules", icon: "M4 6h12M4 12h8M4 18h12" },
+  { id: "quality", label: "nav.quality", icon: "M3 16l3.5-6 3.5 4 3.5-8 3.5 6" },
   { id: "adapters", label: "nav.adapters", icon: "M7 10h10v7H7zM10 7h4" },
   { id: "checks", label: "nav.checks", icon: "M6 11a3 3 0 1 1 6 0M7 15h4M8.5 18.5 11 16" },
   { id: "settings", label: "nav.settings", icon: "M6 6h12v12H6zM9 10h6M9 14h6" },
@@ -173,10 +173,11 @@ export function TopNav({
               <button
                 key={activeRest.id}
                 type="button"
-                onClick={() => onSelect(activeRest.id)}
+                onClick={() => setOpen(true)}
                 aria-label={labels[activeRest.id]}
+                title={labels[activeRest.id]}
                 aria-current="page"
-                className="nav-active inline-flex h-[32px] min-w-[32px] shrink-0 items-center justify-center rounded-[10px] px-2"
+                className="nav-active inline-flex h-[32px] min-w-[32px] shrink-0 items-center justify-center gap-1.5 rounded-[10px] px-2.5 text-[12.5px]"
               >
                 <svg
                   width="15"
@@ -194,6 +195,7 @@ export function TopNav({
                     strokeLinejoin="round"
                   />
                 </svg>
+                <span>{labels[activeRest.id]}</span>
               </button>
             )
           : null}

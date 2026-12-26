@@ -360,6 +360,102 @@ pub const BUILTIN_AGENT_COMPAT_DOMAINS: [&str; 17] = [
     "+.poe.com",
 ];
 
+/// Two-label public suffixes a compat entry must never widen onto (`+.co.uk` would exempt a whole
+/// national second-level space from fake-ip). Kept in step with the TypeScript set in `derive.ts`.
+pub const AGENT_COMPAT_PUBLIC_SUFFIXES: [&str; 33] = [
+    "ac.uk", "co.uk", "gov.uk", "me.uk", "net.uk", "org.uk", "com.cn", "net.cn", "org.cn",
+    "gov.cn", "com.tw", "org.tw", "net.tw", "com.hk", "org.hk", "net.hk", "com.au", "net.au",
+    "org.au", "co.jp", "or.jp", "ne.jp", "co.kr", "or.kr", "com.br", "com.mx", "com.sg",
+    "com.my", "co.in", "com.in", "co.nz", "com.ar", "com.co",
+];
+
+/// Strict label-level host validation: ASCII labels of letters/digits/hyphens, no empty label, no
+/// leading/trailing hyphen, an alphabetic TLD, no IP literal, no bare public suffix.
+pub fn is_valid_agent_compat_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || AGENT_COMPAT_PUBLIC_SUFFIXES.contains(&host) {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    for label in &labels {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return false;
+        }
+        if !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return false;
+        }
+    }
+    let tld = labels[labels.len() - 1];
+    tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic())
+}
+
+/// Normalize one compat entry into the mihomo suffix wildcard `+.host`. Accepts a bare host,
+/// `*.host`, `+.host`, or a full URL (scheme, userinfo, port and path stripped). A query or
+/// fragment without a scheme (`claude.ai?x=1`) is a typo, not a URL, and is rejected. Returns
+/// `None` for anything failing strict host validation — callers must reject and name it, never
+/// persist it where it can poison every later reload.
+pub fn normalize_agent_compat_domain(raw: &str) -> Option<String> {
+    let lowered = raw.trim().to_lowercase();
+    if lowered.is_empty() {
+        return None;
+    }
+    let (is_url, rest) = match lowered.split_once("://") {
+        Some((_, rest)) => (true, rest.to_string()),
+        None => (false, lowered),
+    };
+    if !is_url && rest.chars().any(|c| c == '?' || c == '#') {
+        return None;
+    }
+    let host = rest.split('/').next().unwrap_or_default();
+    let host = host.split('?').next().unwrap_or_default();
+    let host = host.split('#').next().unwrap_or_default();
+    let host = match host.rsplit_once('@') {
+        Some((_, after)) => after,
+        None => host,
+    };
+    let host = host.split(':').next().unwrap_or_default();
+    let host = host.trim_end_matches('.');
+    let host = host
+        .strip_prefix("+.")
+        .or_else(|| host.strip_prefix("*."))
+        .unwrap_or(host);
+    if !is_valid_agent_compat_host(host) {
+        return None;
+    }
+    Some(format!("+.{host}"))
+}
+
+/// Validate a custom compat list: normalized, de-duplicated entries, or the rejected raw pieces.
+/// The save path rejects the whole edit when this errs, so a malformed entry never reaches disk.
+pub fn validate_agent_compat_domains(raw: &[String]) -> Result<Vec<String>, Vec<String>> {
+    let mut valid: Vec<String> = Vec::new();
+    let mut invalid: Vec<String> = Vec::new();
+    for item in raw {
+        let piece = item.trim();
+        if piece.is_empty() {
+            continue;
+        }
+        match normalize_agent_compat_domain(piece) {
+            Some(norm) => {
+                if !valid.contains(&norm) {
+                    valid.push(norm);
+                }
+            }
+            None => invalid.push(piece.to_string()),
+        }
+    }
+    if invalid.is_empty() {
+        Ok(valid)
+    } else {
+        Err(invalid)
+    }
+}
+
 impl AgentCompatConfig {
     /// Effective domain list: the fixed built-in set plus the user's custom additions, de-duplicated.
     /// The built-ins are never overridden or cleared by the stored list; the stored list only appends.

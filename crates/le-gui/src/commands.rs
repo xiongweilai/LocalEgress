@@ -305,12 +305,17 @@ pub fn read_checks(state: State<'_, AppState>) -> Vec<CheckDto> {
     checks
 }
 
-/// The first compat domain as a bare host for the check message, with `+.` / `*.` stripped; falls back to
-/// `claude.ai` when the list is empty.
+/// The compat domain the check message names: the user's first valid custom entry when one exists
+/// (that is the domain they added and want proven), otherwise `claude.ai` from the built-ins.
 fn compat_test_domain(cfg: &LocalEgressConfig) -> String {
-    let first = cfg.dns.agent_compat.effective_domains().into_iter().next().unwrap_or("claude.ai");
-    let stripped = first.strip_prefix("+.").or_else(|| first.strip_prefix("*.")).unwrap_or(first);
-    if stripped.is_empty() { "claude.ai".to_string() } else { stripped.to_string() }
+    for raw in &cfg.dns.agent_compat.domains {
+        if let Some(norm) = le_core::config::normalize_agent_compat_domain(raw) {
+            if !le_core::config::BUILTIN_AGENT_COMPAT_DOMAINS.contains(&norm.as_str()) {
+                return norm.trim_start_matches("+.").to_string();
+            }
+        }
+    }
+    "claude.ai".to_string()
 }
 
 /// Start the LocalEgress service from the Overview self-help button.

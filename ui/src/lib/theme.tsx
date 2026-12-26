@@ -51,6 +51,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   const [systemDark, setSystemDark] = useState(() => systemIsDark());
 
   const setTheme = useCallback((next: ThemePref) => {
+    if (next === "system") setSystemDark(systemIsDark());
     setThemeState(next);
     storeTheme(next);
   }, []);
@@ -63,12 +64,12 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
 
   // Re-resolve while on `system` if the OS flips between light and dark.
   useEffect(() => {
-    if (theme !== "system") return;
     const media = window.matchMedia("(prefers-color-scheme: dark)");
+    setSystemDark(media.matches);
     const onChange = () => setSystemDark(media.matches);
     media.addEventListener("change", onChange);
     return () => media.removeEventListener("change", onChange);
-  }, [theme]);
+  }, []);
 
   const value = useMemo<ThemeValue>(() => ({ theme, resolved, setTheme }), [theme, resolved, setTheme]);
   return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;

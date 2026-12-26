@@ -260,6 +260,15 @@ fn main() {
             sys_proxy::spawn(app.handle().clone(), app.state::<AppState>().paths.clone());
             // A second double-click rings this event; the window may be hidden in the tray by then.
             watch_for_second_launch(app.handle().clone(), show_event);
+            // The window starts hidden so the native surface never flashes the wrong theme before the
+            // WebView paints; show it once the first frame has had time to land. This delayed show is
+            // also the fallback: even if the front end dies, the window appears instead of vanishing.
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                let inner = handle.clone();
+                let _ = handle.run_on_main_thread(move || show_main(&inner));
+            });
             Ok(())
         })
         .on_window_event(|window, event| {

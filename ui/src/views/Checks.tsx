@@ -14,7 +14,7 @@ import { useI18n } from "../lib/i18n";
 import type { MessageKey, Translate } from "../lib/i18n";
 import { Dot, GhostButton, SectionLabel } from "../components/Primitives";
 import { ResolveCheck } from "../components/ResolveCheck";
-import { compatDomainList } from "../lib/derive";
+import { filterCustomCompatDomains } from "../lib/derive";
 
 const logNames = ["watcher.log", "guard.log", "upstream-switch.log"];
 
@@ -167,7 +167,7 @@ export function Checks({
         {checks.some((item) => item.id === "agent-compat") ? (
           <div className="pl-[108px]">
             <ResolveCheck
-              domains={compatDomainList(config?.agentCompatDomains)}
+              domains={filterCustomCompatDomains(config?.agentCompatDomains)}
               onOpenSettings={onOpenSettings}
               showEnable={false}
             />

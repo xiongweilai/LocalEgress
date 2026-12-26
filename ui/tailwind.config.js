@@ -8,7 +8,6 @@ export default {
         // `data-theme` attribute on <html>, so the whole existing UI re-themes
         // without per-view dark classes.
         sheet: "var(--bg)",
-        rail: "var(--nav-bg)",
         hover: "var(--row-hover)",
         line: "var(--stroke)",
         panel: "var(--card)",

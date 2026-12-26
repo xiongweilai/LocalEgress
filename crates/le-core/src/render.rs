@@ -65,22 +65,10 @@ pub const AGENT_COMPAT_DOH: [&str; 2] = [
     "https://8.8.8.8/dns-query#PROXY",
 ];
 
-/// Normalize a user-entered compat domain into the mihomo suffix wildcard `+.host`. Accepts `host`,
-/// `*.host`, `+.host`; strips a scheme, trailing slash, port or path. Returns `None` for an empty or
-/// malformed entry so a typo can never widen the filter onto the whole public suffix space.
+/// Normalize a user-entered compat domain. The strict rules live in `config` so the render path and
+/// the save path can never disagree about what a legal entry is.
 fn normalize_agent_domain(raw: &str) -> Option<String> {
-    let mut s = raw.trim().to_lowercase();
-    if let Some((_, rest)) = s.split_once("://") {
-        s = rest.to_string();
-    }
-    s = s.trim_matches('/').to_string();
-    let host = s.split('/').next().unwrap_or_default();
-    let host = host.split(':').next().unwrap_or_default().trim_matches('.');
-    let host = host.strip_prefix("+.").or_else(|| host.strip_prefix("*.")).unwrap_or(host);
-    if host.is_empty() || !host.contains('.') || host.chars().any(|c| c.is_whitespace()) {
-        return None;
-    }
-    Some(format!("+.{host}"))
+    crate::config::normalize_agent_compat_domain(raw)
 }
 
 /// The controller the rendered file points at. `Debug` never prints the secret.
@@ -253,10 +241,17 @@ pub fn render(input: &RenderInput<'_>) -> Rendered {
     let compat_domains: Vec<String> = if cfg.dns.agent_compat.enabled {
         let mut seen: Vec<String> = Vec::new();
         for raw in cfg.dns.agent_compat.effective_domains() {
-            if let Some(norm) = normalize_agent_domain(raw) {
-                if !seen.contains(&norm) {
-                    seen.push(norm);
+            match normalize_agent_domain(raw) {
+                Some(norm) => {
+                    if !seen.contains(&norm) {
+                        seen.push(norm);
+                    }
                 }
+                // Legacy stored entries that fail strict validation are dropped from the render and
+                // named in warnings, never silently kept or silently vanished.
+                None => warnings.push(format!(
+                    "dns.agent_compat.domains entry {raw:?} is not a valid domain and was left out of the rendered config"
+                )),
             }
         }
         seen
@@ -1609,6 +1604,9 @@ mod tests {
         assert!(normalize_agent_domain("").is_none());
         assert!(normalize_agent_domain("not-a-domain").is_none());
         assert!(normalize_agent_domain("example .com").is_none());
+        for bad in ["claude..ai", "foo_bar.com", "claude.ai?x=1", "+.co.uk", "1.2.3.4", "-bad.com", ".claude.ai"] {
+            assert!(normalize_agent_domain(bad).is_none(), "{bad}");
+        }
     }
 
     #[test]

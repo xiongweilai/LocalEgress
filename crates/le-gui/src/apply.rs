@@ -940,12 +940,16 @@ pub fn save_settings(paths: &AppPaths, edit: &SettingsEdit) -> Result<WriteRepor
 
     // Agent compat is a rendered-DNS field: it reaches the core through the same render + force-reload +
     // read-back path the preset uses, not a controller patch.
-    let compat_domains: Vec<String> = edit
-        .agent_compat_domains
-        .iter()
-        .map(|item| item.trim().to_string())
-        .filter(|item| !item.is_empty())
-        .collect();
+    // Strict validation before anything is committed: a malformed entry rejects the whole edit and
+    // is named in the error, so it can never be persisted and poison every later reload. The stored
+    // form is the normalized wildcard, identical to what the renderer emits.
+    let compat_domains: Vec<String> =
+        le_core::config::validate_agent_compat_domains(&edit.agent_compat_domains).map_err(|invalid| {
+            format!(
+                "invalid agent compat domain(s): {}; nothing was saved",
+                invalid.join(", ")
+            )
+        })?;
     let compat_changed = before_compat != edit.agent_compat || before_compat_domains != compat_domains;
     if before_compat != edit.agent_compat {
         changed.push("dns.agent_compat.enabled".to_string());

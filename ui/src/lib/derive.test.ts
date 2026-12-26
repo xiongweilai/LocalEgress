@@ -11,6 +11,9 @@ import {
   isFakeIpv4,
   serviceIsRunning,
   shouldSeedDraft,
+  validateCompatDomains,
+  saveClearsDirty,
+  capsuleState,
 } from "./derive.ts";
 import type { ConfigDto, StatusSnapshot } from "./ipc";
 
@@ -134,10 +137,10 @@ test("isFakeIpv4 matches the 198.18.0.0/15 fake-ip pool only", () => {
   }
 });
 
-test("compatTestDomain strips wildcards, scheme and port and falls back to claude.ai", () => {
+test("compatTestDomain verifies the user's first custom domain, else claude.ai", () => {
+  assert.equal(compatTestDomain(["+.deepseek.com"]), "deepseek.com");
+  assert.equal(compatTestDomain(["+.claude.ai", "*.my-agent.example.com"]), "my-agent.example.com");
   assert.equal(compatTestDomain(["+.claude.ai"]), "claude.ai");
-  assert.equal(compatTestDomain(["*.anthropic.com", "+.openai.com"]), "anthropic.com");
-  assert.equal(compatTestDomain(["https://chatgpt.com/", "localhost:8080"]), "chatgpt.com");
   assert.equal(compatTestDomain(["  ", ""]), "claude.ai");
   assert.equal(compatTestDomain(undefined), "claude.ai");
 });
@@ -195,4 +198,48 @@ test("shouldSeedDraft keeps the local draft while unsaved edits are dirty", () =
   // No snapshot yet: never seed.
   assert.ok(!shouldSeedDraft(noConfig, false));
   assert.ok(!shouldSeedDraft(noConfig, true));
+});
+
+test("normalizeCompatDomain rejects malformed hosts instead of persisting them", () => {
+  for (const bad of [
+    "claude..ai",
+    "foo_bar.com",
+    "claude.ai?x=1",
+    "claude.ai#frag",
+    "+.co.uk",
+    "co.uk",
+    "1.2.3.4",
+    "-bad.com",
+    "bad-.com",
+    ".claude.ai",
+    "claude.ai-",
+    "claude.123",
+    "*.claude..ai",
+    "claude.ai:abc:def".replace(":abc:def", "?"),
+  ]) {
+    assert.equal(normalizeCompatDomain(bad), null, bad);
+  }
+  assert.equal(normalizeCompatDomain("https://claude.ai/path?q=1"), "+.claude.ai");
+  assert.equal(normalizeCompatDomain("sub.deepseek.com."), "+.sub.deepseek.com");
+});
+
+test("validateCompatDomains names the rejected pieces", () => {
+  const out = validateCompatDomains("deepseek.com, claude..ai\nfoo_bar.com openai.com");
+  assert.deepEqual(out.valid, ["+.deepseek.com", "+.openai.com"]);
+  assert.deepEqual(out.invalid, ["claude..ai", "foo_bar.com"]);
+});
+
+test("saveClearsDirty only when no edit arrived during the save", () => {
+  assert.ok(saveClearsDirty(3, 3));
+  assert.ok(!saveClearsDirty(3, 4));
+});
+
+test("capsuleState: service down outranks paused, gold only when healthy", () => {
+  const base = { present: true, service: "running", controllerUp: true, paused: false, healthy: true };
+  assert.equal(capsuleState(base), "connected");
+  assert.equal(capsuleState({ ...base, paused: true }), "paused");
+  assert.equal(capsuleState({ ...base, paused: true, service: "stopped" }), "idle");
+  assert.equal(capsuleState({ ...base, paused: true, controllerUp: false }), "idle");
+  assert.equal(capsuleState({ ...base, present: false }), "idle");
+  assert.equal(capsuleState({ ...base, healthy: false }), "idle");
 });

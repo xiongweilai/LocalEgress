@@ -209,38 +209,82 @@ export const BUILTIN_AGENT_COMPAT_DOMAINS: string[] = [
 ];
 
 /**
- * Normalize one compat entry into the mihomo suffix wildcard `+.host`. Accepts a bare host, `*.host`, or
- * `+.host`; strips scheme, path, userinfo, port and trailing dots. Returns `null` for an empty or malformed
- * entry so a typo can never widen the filter onto the whole public suffix space.
+ * Two-label public suffixes a compat entry must never widen onto: `+.co.uk` would exempt every
+ * British second-level domain from fake-ip, which is never what "append my agent domain" means.
+ * Kept in step with the Rust set in `le-core::render`.
+ */
+const PUBLIC_SUFFIXES = new Set([
+  "ac.uk", "co.uk", "gov.uk", "me.uk", "net.uk", "org.uk",
+  "com.cn", "net.cn", "org.cn", "gov.cn", "com.tw", "org.tw", "net.tw",
+  "com.hk", "org.hk", "net.hk", "com.au", "net.au", "org.au",
+  "co.jp", "or.jp", "ne.jp", "co.kr", "or.kr", "com.br", "com.mx",
+  "com.sg", "com.my", "co.in", "com.in", "co.nz", "com.ar", "com.co",
+]);
+
+/**
+ * Strict label-level host validation, shared semantics with the Rust side: ASCII labels of
+ * letters/digits/hyphens, no empty label, no leading/trailing hyphen, an alphabetic TLD, no IP
+ * literal, no bare public suffix. Anything else is rejected and named, never silently dropped
+ * or persisted where it can poison every later reload.
+ */
+export function isValidCompatHost(host: string): boolean {
+  if (!host || host.length > 253) return false;
+  if (PUBLIC_SUFFIXES.has(host)) return false;
+  const labels = host.split(".");
+  if (labels.length < 2) return false;
+  for (const label of labels) {
+    if (!label || label.length > 63) return false;
+    if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label)) return false;
+  }
+  const tld = labels[labels.length - 1];
+  if (!/^[a-z]{2,}$/.test(tld)) return false;
+  return true;
+}
+
+/**
+ * Normalize one compat entry into the mihomo suffix wildcard `+.host`. Accepts a bare host, `*.host`,
+ * `+.host`, or a full URL (scheme, userinfo, port and path stripped). A query or fragment without a
+ * scheme (`claude.ai?x=1`) is a typo, not a URL, and is rejected. Returns `null` for anything that
+ * fails strict host validation.
  */
 export function normalizeCompatDomain(raw: string): string | null {
   let host = raw.trim().toLowerCase();
   if (!host) return null;
   const scheme = host.indexOf("://");
-  if (scheme >= 0) host = host.slice(scheme + 3);
-  host = host.replace(/^\/+/, "").replace(/\/+$/, "");
-  host = host.split("/")[0];
+  const isUrl = scheme >= 0;
+  if (isUrl) host = host.slice(scheme + 3);
+  if (!isUrl && /[?#]/.test(host)) return null;
+  host = host.split("/")[0].split("?")[0].split("#")[0];
   const at = host.lastIndexOf("@");
   if (at >= 0) host = host.slice(at + 1);
   host = host.split(":")[0];
   host = host.replace(/\.+$/, "");
   host = host.replace(/^[+*]\./, "");
-  if (!host || !host.includes(".") || /\s/.test(host)) return null;
+  if (!isValidCompatHost(host)) return null;
   return `+.${host}`;
+}
+
+/** Split a pasted block and report both sides: valid normalized entries and the rejected raw pieces. */
+export function validateCompatDomains(text: string): { valid: string[]; invalid: string[] } {
+  const seen = new Set<string>();
+  const valid: string[] = [];
+  const invalid: string[] = [];
+  for (const piece of text.split(/[\s,;]+/)) {
+    if (!piece) continue;
+    const norm = normalizeCompatDomain(piece);
+    if (!norm) {
+      invalid.push(piece);
+    } else if (!seen.has(norm)) {
+      seen.add(norm);
+      valid.push(norm);
+    }
+  }
+  return { valid, invalid };
 }
 
 /** Split a pasted block across newlines, commas, semicolons or whitespace, normalize each, de-duplicate. */
 export function parseCompatDomains(text: string): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const piece of text.split(/[\s,;]+/)) {
-    const norm = normalizeCompatDomain(piece);
-    if (norm && !seen.has(norm)) {
-      seen.add(norm);
-      out.push(norm);
-    }
-  }
-  return out;
+  return validateCompatDomains(text).valid;
 }
 
 /** Built-in set as normalized wildcards, for membership checks against raw or parsed entries. */
@@ -269,7 +313,8 @@ export function compatDomainList(custom: string[] | undefined): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const raw of [...BUILTIN_AGENT_COMPAT_DOMAINS, ...(custom ?? [])]) {
-    const norm = normalizeCompatDomain(raw) ?? raw;
+    const norm = normalizeCompatDomain(raw);
+    if (!norm) continue;
     if (!seen.has(norm)) {
       seen.add(norm);
       out.push(norm);
@@ -279,12 +324,25 @@ export function compatDomainList(custom: string[] | undefined): string[] {
 }
 
 /**
- * Pick the hostname the verify-resolution button looks up: the first entry of the effective list, with the
- * wildcard prefix, scheme, userinfo and port stripped. Falls back to claude.ai.
+ * Pick the hostname the verify-resolution button looks up: the user's first custom entry when one
+ * exists (that is the domain they just added and want proven), otherwise claude.ai from the built-ins.
+ * Verifying a built-in while the user is checking their own addition proves nothing about their entry.
  */
-export function compatTestDomain(domains: string[] | undefined): string {
-  const first = normalizeCompatDomain((domains ?? [])[0] ?? "");
-  return first ? first.replace(/^[+*]\./, "") : "claude.ai";
+export function compatTestDomain(custom: string[] | undefined): string {
+  for (const raw of custom ?? []) {
+    const norm = normalizeCompatDomain(raw);
+    if (norm && !BUILTIN_COMPAT_SET.has(norm)) return norm.replace(/^\+\./, "");
+  }
+  return "claude.ai";
+}
+
+/**
+ * Draft transaction guard (4.0): every edit bumps a generation. A save captures the generation it
+ * submitted; on success it may only clear `dirty` when no newer edit arrived while saving. Edits made
+ * during the save stay dirty instead of being swallowed by the success callback.
+ */
+export function saveClearsDirty(submittedGeneration: number, currentGeneration: number): boolean {
+  return submittedGeneration === currentGeneration;
 }
 
 /** `192.168.137.1:8899` from the snapshot, or the configured port when the listener is closed. */
@@ -415,3 +473,20 @@ export function probeTone(state: string): Tone {
   return "idle";
 }
 
+
+/**
+ * Status capsule state (4.0): one derivation, truth first. A stopped service, a missing snapshot or a
+ * dead controller outranks "paused" — the capsule must never show the iced paused face while the
+ * service is actually down. Paused only exists while the service runs; gold only when healthy.
+ */
+export function capsuleState(input: {
+  present: boolean;
+  service: string;
+  controllerUp: boolean;
+  paused: boolean;
+  healthy: boolean;
+}): "connected" | "paused" | "idle" {
+  if (!input.present || !serviceIsRunning(input.service) || !input.controllerUp) return "idle";
+  if (input.paused) return "paused";
+  return input.healthy ? "connected" : "idle";
+}
