@@ -55,6 +55,9 @@ export function TopNav({
   const [open, setOpen] = useState(true);
   const [overview, ...rest] = NAV_ITEMS;
   const overviewActive = active === overview.id;
+  // When the banner is collapsed, the active non-overview item still shows as an icon-only chip so the
+  // current page cannot vanish from view.
+  const activeRest = rest.find((item) => item.id === active);
 
   const toggle = () => setOpen((value) => !value);
 
@@ -71,6 +74,8 @@ export function TopNav({
     }
   };
 
+  const houseLabel = overviewActive ? (open ? t("nav.collapse") : t("nav.expand")) : labels[overview.id];
+
   return (
     <nav
       data-tauri-drag-region
@@ -81,7 +86,8 @@ export function TopNav({
         <button
           type="button"
           onClick={onHouse}
-          aria-label={labels[overview.id]}
+          aria-label={houseLabel}
+          title={houseLabel}
           aria-current={overviewActive ? "page" : undefined}
           className={[
             "inline-flex h-[38px] min-w-[38px] items-center justify-center rounded-full px-2.5 transition-colors duration-150 ease-out",
@@ -162,7 +168,35 @@ export function TopNav({
               </button>
             );
           })
-        : null}
+        : activeRest
+          ? (
+              <button
+                key={activeRest.id}
+                type="button"
+                onClick={() => onSelect(activeRest.id)}
+                aria-label={labels[activeRest.id]}
+                aria-current="page"
+                className="nav-active inline-flex h-[32px] min-w-[32px] shrink-0 items-center justify-center rounded-[10px] px-2"
+              >
+                <svg
+                  width="15"
+                  height="15"
+                  viewBox="0 0 20 20"
+                  fill="none"
+                  aria-hidden
+                  className="shrink-0 opacity-90"
+                >
+                  <path
+                    d={activeRest.icon}
+                    stroke="currentColor"
+                    strokeWidth="1.3"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              </button>
+            )
+          : null}
     </nav>
   );
 }

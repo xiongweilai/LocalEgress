@@ -81,6 +81,7 @@ export function TitleBar({
               <button
                 key={option.id}
                 type="button"
+                aria-pressed={active}
                 onClick={() => setTheme(option.id)}
                 className={[
                   "h-[26px] rounded-full px-3 text-[12px] transition-colors duration-150 ease-out",

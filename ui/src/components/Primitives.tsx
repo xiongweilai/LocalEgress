@@ -233,6 +233,7 @@ export function Segmented<T extends string>({
             key={option.id}
             type="button"
             disabled={disabled}
+            aria-pressed={active}
             onClick={() => {
               if (!active) onChange(option.id);
             }}

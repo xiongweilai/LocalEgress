@@ -32,7 +32,7 @@ export function FeedbackBar({
     <div className="mt-3 flex items-start gap-2">
       <span className={`mt-[6px] inline-block h-[6px] w-[6px] shrink-0 rounded-full ${dot}`} />
       <span
-        className="min-w-0 flex-1 text-[11.5px] leading-5 text-muted"
+        className="min-w-0 flex-1 select-text text-[11.5px] leading-5 text-muted"
         title={feedback.detail ?? feedback.text}
       >
         {feedback.text}

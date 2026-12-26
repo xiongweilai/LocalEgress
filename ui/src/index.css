@@ -7,14 +7,9 @@
   --bg: #fafafb;
   --ink: #18181b;
   --body: #3f3f46;
-  --muted: #71717a;
-  --faint: #a1a1aa;
+  --muted: #63636c;
+  --faint: #8a8a93;
   --card: rgba(255, 255, 255, 0.8);
-  --card-hover: rgba(255, 255, 255, 0.93);
-  --input: rgba(242, 243, 245, 0.86);
-  --input-hover: rgba(236, 238, 241, 0.95);
-  --input-focus: #ffffff;
-  --input-border: rgba(24, 24, 27, 0.16);
   --shadow: 0 18px 50px -14px rgba(24, 24, 27, 0.075), 0 4px 12px -2px rgba(24, 24, 27, 0.028);
   --shadow-hover: 0 26px 60px -14px rgba(24, 24, 27, 0.115), 0 6px 16px -2px rgba(24, 24, 27, 0.04);
   --ok: #10b981;
@@ -22,16 +17,12 @@
   --warn: #f59e0b;
   --bad: #ef4444;
   --gold: #d4af37;
-  --gold-soft: #f7e39c;
-  --gold-deep: #9f7512;
   --clay: #d97757;
   --clay-hover: #c6613f;
   --clay-soft: rgba(217, 119, 87, 0.12);
   --on-clay: #ffffff;
   --ice: #7ab6e8;
-  --ice-deep: #3e7fb8;
   --nav-bg: rgba(255, 255, 255, 0.86);
-  --nav-border: rgba(24, 24, 27, 0.06);
   --row-hover: #f3f4f6;
   --backdrop: rgba(24, 24, 27, 0.18);
   --stroke: #e5e7eb;
@@ -41,18 +32,12 @@ html[data-theme="dark"] {
   --bg: #070709;
   --ink: #fafafa;
   --body: #d4d4d8;
-  --muted: #a1a1aa;
-  --faint: #71717a;
+  --muted: #b6b6bf;
+  --faint: #8b8b93;
   --card: rgba(22, 22, 26, 0.7);
-  --card-hover: rgba(22, 22, 26, 0.82);
-  --input: rgba(38, 38, 44, 0.6);
-  --input-hover: rgba(48, 48, 56, 0.7);
-  --input-focus: #18181b;
-  --input-border: rgba(250, 250, 250, 0.16);
   --shadow: 0 18px 50px -14px rgba(0, 0, 0, 0.55), 0 4px 12px -2px rgba(0, 0, 0, 0.35);
   --shadow-hover: 0 26px 60px -14px rgba(0, 0, 0, 0.6), 0 6px 16px -2px rgba(0, 0, 0, 0.4);
   --nav-bg: rgba(20, 20, 24, 0.86);
-  --nav-border: rgba(250, 250, 250, 0.08);
   --row-hover: rgba(250, 250, 250, 0.06);
   --backdrop: rgba(0, 0, 0, 0.42);
   --stroke: #26262c;
@@ -61,36 +46,36 @@ html[data-theme="dark"] {
 
 /* ---- dark theme: buttons drop the Clay orange, gray text on black ---- */
 html[data-theme="dark"] .btn-primary {
-  background: #1b1b20;
-  color: #d4d4d8;
+  background: #232329;
+  color: #f4f4f5;
   box-shadow: none;
 }
 html[data-theme="dark"] .btn-primary:hover:not(:disabled) {
-  background: #26262c;
+  background: #2e2e35;
   color: #fafafa;
 }
 html[data-theme="dark"] .btn-ghost {
   background: #1f1f25;
-  color: #a1a1aa;
+  color: #b6b6bf;
 }
 html[data-theme="dark"] .btn-ghost:hover:not(:disabled) {
-  background: #26262c;
-  color: #d4d4d8;
+  background: #2a2a31;
+  color: #f4f4f5;
 }
 html[data-theme="dark"] .btn-ghost.danger {
   color: var(--bad);
 }
 html[data-theme="dark"] .seg-active {
-  background: #1b1b20;
-  color: #d4d4d8;
+  background: #2a2a31;
+  color: #fafafa;
   box-shadow: none;
 }
 html[data-theme="dark"] .nav-active {
-  background: #1f1f25;
-  color: #a1a1aa;
+  background: #2a2a31;
+  color: #fafafa;
 }
 html[data-theme="dark"] .toggle-on {
-  background: #1b1b20;
+  background: #2e2e35;
 }
 
 @layer base {
@@ -98,6 +83,10 @@ html[data-theme="dark"] .toggle-on {
   body,
   #root {
     height: 100%;
+  }
+
+  html {
+    background: var(--bg);
   }
 
   body {
@@ -111,6 +100,15 @@ html[data-theme="dark"] .toggle-on {
     text-rendering: optimizeLegibility;
     overflow: hidden;
     transition: background 0.35s ease, color 0.35s ease;
+  }
+
+  /* Key diagnostic text (IPs, logs, addresses, error lines) stays selectable even though the app chrome is not. */
+  pre,
+  code,
+  .font-mono,
+  .select-text {
+    user-select: text;
+    -webkit-user-select: text;
   }
 
   ::placeholder {
@@ -428,6 +426,28 @@ html[data-theme="dark"] .toggle-on {
   }
   html[data-theme="dark"] .frost-snow span {
     color: #c8e6f5;
+  }
+
+  /* Idle / down: neutral gray capsule, no gold spin. Stopped service, missing snapshot, or a controller
+     that is not answering all land here — the capsule must never read as "connected". */
+  .gilded-btn.idle::before {
+    animation: none;
+    opacity: 0.7;
+    background: conic-gradient(
+      from 0deg,
+      rgba(113, 113, 122, 0.1) 0deg,
+      rgba(161, 161, 170, 0.28) 60deg,
+      rgba(228, 228, 231, 0.9) 115deg,
+      rgba(161, 161, 170, 0.28) 245deg,
+      rgba(113, 113, 122, 0.1) 360deg
+    );
+  }
+  .gilded-btn.idle .gilded-core {
+    background: var(--card);
+    color: var(--muted);
+  }
+  .gilded-btn.idle .rdot {
+    background: var(--faint);
   }
 
   .frost-snow {

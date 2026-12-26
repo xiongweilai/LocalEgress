@@ -36,11 +36,6 @@ function systemIsDark(): boolean {
   return window.matchMedia("(prefers-color-scheme: dark)").matches;
 }
 
-export function resolveTheme(pref: ThemePref): ResolvedTheme {
-  if (pref === "system") return systemIsDark() ? "dark" : "light";
-  return pref;
-}
-
 interface ThemeValue {
   theme: ThemePref;
   resolved: ResolvedTheme;
@@ -51,12 +46,16 @@ const ThemeContext = createContext<ThemeValue | null>(null);
 
 export function ThemeProvider({ children }: { children: ReactNode }) {
   const [theme, setThemeState] = useState<ThemePref>(() => readStoredTheme());
-  const resolved = resolveTheme(theme);
+  // Mirror the OS light/dark preference so a `system` choice re-renders when the OS flips; otherwise the
+  // canvas background (snow vs stars) and the token layer would stay stuck on the old resolved theme.
+  const [systemDark, setSystemDark] = useState(() => systemIsDark());
 
   const setTheme = useCallback((next: ThemePref) => {
     setThemeState(next);
     storeTheme(next);
   }, []);
+
+  const resolved: ResolvedTheme = theme === "system" ? (systemDark ? "dark" : "light") : theme;
 
   useEffect(() => {
     document.documentElement.dataset.theme = resolved;
@@ -66,9 +65,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (theme !== "system") return;
     const media = window.matchMedia("(prefers-color-scheme: dark)");
-    const onChange = () => {
-      document.documentElement.dataset.theme = resolveTheme("system");
-    };
+    const onChange = () => setSystemDark(media.matches);
     media.addEventListener("change", onChange);
     return () => media.removeEventListener("change", onChange);
   }, [theme]);

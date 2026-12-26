@@ -41,11 +41,11 @@
     Default for -Apply is <InstallRoot>\backup\cutover-<stamp>.
 
 .PARAMETER KeepVersion
-    Do not touch <InstallRoot>\VERSION. By default the switch writes the release version (2.2.8) into it,
+    Do not touch <InstallRoot>\VERSION. By default the switch writes the release version (2.2.9) into it,
     because the file is what the install reports and the C# build wrote 1.1.7 there.
 
 .PARAMETER Version
-    The version string written on -Apply. Default: 2.2.8.
+    The version string written on -Apply. Default: 2.2.9.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File scripts\cutover.ps1
@@ -67,7 +67,7 @@ param(
     [string]$InstallRoot = 'C:\ProgramData\LocalEgress',
     [string]$Backup,
     [switch]$KeepVersion,
-    [string]$Version = '2.2.8'
+    [string]$Version = '2.2.9'
 )
 
 $ErrorActionPreference = 'Stop'

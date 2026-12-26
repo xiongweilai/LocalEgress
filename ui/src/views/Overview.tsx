@@ -96,6 +96,13 @@ export function Overview({
   const serviceDown =
     present && status?.service !== "recovery-required" && (!running || status?.controller === false);
 
+  // Capsule third state: gold "connected" only when genuinely healthy. Stopped, missing snapshot, or a
+  // controller that is not answering all fall to the neutral gray idle state — never a gold "connected".
+  const controllerUp = status?.controller ?? false;
+  const healthy = present && running && controllerUp && head.tone === "ok";
+  const capsuleState = paused ? "paused" : healthy ? "connected" : "idle";
+  const capsuleText = paused ? t("ov.paused") : healthy ? t("ov.connected") : head.text;
+
   const copy = async () => {
     if (endpoint.length === 0) return;
     try {
@@ -148,21 +155,23 @@ export function Overview({
               {status?.time ? <span className="tabular-nums">{formatStamp(status.time)}</span> : null}
             </div>
 
-            <div className="mt-[18px] flex justify-center">
-              <div className={`gilded-btn ${paused ? "paused" : ""}`}>
+            <div className="relative mt-[18px] flex justify-center">
+              <div className={`gilded-btn ${capsuleState === "paused" ? "paused" : capsuleState === "idle" ? "idle" : ""}`}>
                 <div className="gilded-core">
                   <span className="rdot" />
-                  <span className="gilded-text">{paused ? t("ov.paused") : t("ov.connected")}</span>
+                  <span className="gilded-text">{capsuleText}</span>
                 </div>
               </div>
-              <div className="frost-snow" aria-hidden>
-                <span className="f1">❄︎</span>
-                <span className="f2">❄︎</span>
-                <span className="f3">❄︎</span>
-                <span className="f4">❄︎</span>
-                <span className="f5">❄︎</span>
-                <span className="f6">❄︎</span>
-              </div>
+              {capsuleState === "paused" ? (
+                <div className="frost-snow" aria-hidden>
+                  <span className="f1">❄︎</span>
+                  <span className="f2">❄︎</span>
+                  <span className="f3">❄︎</span>
+                  <span className="f4">❄︎</span>
+                  <span className="f5">❄︎</span>
+                  <span className="f6">❄︎</span>
+                </div>
+              ) : null}
             </div>
 
             <div className="mt-3 text-[12.5px] text-muted">
