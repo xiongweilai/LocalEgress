@@ -59,6 +59,7 @@ const configuredUpstream: ConfigDto = {
   findProcess: false,
   hotspotCompat: false,
   hotspotProxyPort: 8899,
+  autoClearResidualProxy: true,
   logRotateMb: 1,
   logKeep: 1,
   controllerEnabled: false,

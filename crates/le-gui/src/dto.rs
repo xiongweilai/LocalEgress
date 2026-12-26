@@ -178,6 +178,8 @@ pub struct ConfigDto {
     pub find_process: bool,
     pub hotspot_compat: bool,
     pub hotspot_proxy_port: u16,
+    /// GUI watchdog: close a leftover loopback system proxy while the service is Running.
+    pub auto_clear_residual_proxy: bool,
     pub log_rotate_mb: u32,
     pub log_keep: u32,
     pub controller_enabled: bool,
@@ -221,6 +223,7 @@ impl ConfigDto {
             find_process: cfg.controller.find_process,
             hotspot_compat: cfg.hotspot_compat_enabled(),
             hotspot_proxy_port: cfg.supervisor.hotspot_proxy_port,
+            auto_clear_residual_proxy: cfg.auto_clear_residual_proxy_enabled(),
             log_rotate_mb: cfg.supervisor.log_rotate_mb,
             log_keep: cfg.effective_log_copies(),
             controller_enabled: cfg.controller.enabled,

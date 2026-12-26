@@ -112,6 +112,8 @@ export interface ConfigDto {
   findProcess: boolean;
   hotspotCompat: boolean;
   hotspotProxyPort: number;
+  /** GUI watchdog: close a leftover loopback system proxy while the service is Running. */
+  autoClearResidualProxy: boolean;
   logRotateMb: number;
   logKeep: number;
   controllerEnabled: boolean;
@@ -277,6 +279,7 @@ export interface SettingsEditDto {
   disableIpv6OnTun: boolean;
   hotspotCompat: boolean;
   hotspotProxyPort: number;
+  autoClearResidualProxy: boolean;
   logRotateMb: number;
   logKeep: number;
 }

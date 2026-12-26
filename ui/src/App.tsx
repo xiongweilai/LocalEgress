@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { ConfirmDialog } from "./components/Confirm";
 import type { ConfirmRequest } from "./components/Confirm";
 import { TopNav, NAV_ITEMS } from "./components/TopNav";
@@ -117,6 +118,19 @@ export default function App() {
       alive = false;
     };
   }, []);
+
+  // The watchdog closes a leftover loopback system proxy on the GUI side; announce it on the shared bar.
+  useEffect(() => {
+    let unlisten: UnlistenFn | undefined;
+    void listen<{ endpoint: string }>("residual-proxy-cleared", (event) => {
+      setFeedback({ tone: "ok", text: t("proxy.cleared", { endpoint: event.payload.endpoint }) });
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, [t]);
 
   const refreshProbe = useCallback(async (force: boolean) => {
     setProbing(true);

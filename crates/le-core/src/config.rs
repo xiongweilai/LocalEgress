@@ -102,6 +102,11 @@ impl LocalEgressConfig {
         self.upstream.auto_follow.unwrap_or(true)
     }
 
+    /// `auto_clear_residual_proxy` is `bool?`: absent means enabled (GUI watchdog only).
+    pub fn auto_clear_residual_proxy_enabled(&self) -> bool {
+        self.supervisor.auto_clear_residual_proxy.unwrap_or(true)
+    }
+
     /// Contract §11: `log_keep` lives in 1-20 regardless of what the file says.
     pub fn effective_log_copies(&self) -> u32 {
         self.supervisor.log_keep.clamp(1, 20)
@@ -479,6 +484,9 @@ pub struct SupervisorConfig {
     pub hotspot_proxy_port: u16,
     /// `bool?`: `None` = enabled (contract §6).
     pub interface_rewire: Option<bool>,
+    /// `bool?`: `None` = enabled. GUI-only: when the window is up and the service is running, close a
+    /// leftover loopback system proxy that another VPN left behind. The service itself never reads this.
+    pub auto_clear_residual_proxy: Option<bool>,
 }
 
 impl Default for SupervisorConfig {
@@ -498,6 +506,7 @@ impl Default for SupervisorConfig {
             hotspot_compat: None,
             hotspot_proxy_port: 8899,
             interface_rewire: None,
+            auto_clear_residual_proxy: None,
         }
     }
 }
@@ -591,6 +600,7 @@ mod tests {
         assert!(cfg.hotspot_compat_enabled());
         assert!(cfg.interface_rewire_enabled());
         assert!(cfg.auto_follow_enabled());
+        assert!(cfg.auto_clear_residual_proxy_enabled());
     }
 
     #[test]

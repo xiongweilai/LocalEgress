@@ -95,6 +95,7 @@ pub struct SettingsEdit {
     pub disable_ipv6_on_tun: bool,
     pub hotspot_compat: bool,
     pub hotspot_proxy_port: i64,
+    pub auto_clear_residual_proxy: bool,
     pub log_rotate_mb: i64,
     pub log_keep: i64,
 }
@@ -872,6 +873,10 @@ pub fn save_settings(paths: &AppPaths, edit: &SettingsEdit) -> Result<WriteRepor
         .pointer("/supervisor/hotspot_proxy_port")
         .and_then(Value::as_u64)
         .unwrap_or(8899) as u16;
+    let before_clear_proxy = value
+        .pointer("/supervisor/auto_clear_residual_proxy")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
     let before_rotate = value
         .pointer("/supervisor/log_rotate_mb")
         .and_then(Value::as_u64)
@@ -904,6 +909,12 @@ pub fn save_settings(paths: &AppPaths, edit: &SettingsEdit) -> Result<WriteRepor
     if before_port != hotspot_port {
         changed.push("supervisor.hotspot_proxy_port".to_string());
         set_number(&mut value, "supervisor.hotspot_proxy_port", hotspot_port as i64);
+    }
+    // GUI-only preference: the watchdog reads this file itself, so it never reaches the controller and
+    // must not be listed as pending service apply.
+    if before_clear_proxy != edit.auto_clear_residual_proxy {
+        changed.push("supervisor.auto_clear_residual_proxy".to_string());
+        set_bool(&mut value, "supervisor.auto_clear_residual_proxy", edit.auto_clear_residual_proxy);
     }
     if before_rotate != log_rotate {
         changed.push("supervisor.log_rotate_mb".to_string());
@@ -1437,6 +1448,7 @@ mod tests {
             disable_ipv6_on_tun: true,
             hotspot_compat: true,
             hotspot_proxy_port: 8899,
+            auto_clear_residual_proxy: true,
             log_rotate_mb: 10,
             log_keep: 3,
         }

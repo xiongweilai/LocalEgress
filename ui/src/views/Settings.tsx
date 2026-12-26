@@ -25,6 +25,7 @@ interface Actions {
     disableIpv6OnTun: boolean;
     hotspotCompat: boolean;
     hotspotProxyPort: number;
+    autoClearResidualProxy: boolean;
     logRotateMb: number;
     logKeep: number;
   }) => void;
@@ -40,6 +41,7 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
   const [disableIpv6OnTun, setDisableIpv6OnTun] = useState(true);
   const [hotspotCompat, setHotspotCompat] = useState(false);
   const [hotspotPort, setHotspotPort] = useState("8899");
+  const [autoClearProxy, setAutoClearProxy] = useState(true);
   const [rotateMb, setRotateMb] = useState("10");
   const [keep, setKeep] = useState("3");
   const [dirty, setDirty] = useState(false);
@@ -57,6 +59,7 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
     setDisableIpv6OnTun(config.disableIpv6OnTun);
     setHotspotCompat(config.hotspotCompat);
     setHotspotPort(String(config.hotspotProxyPort || 8899));
+    setAutoClearProxy(config.autoClearResidualProxy);
     setRotateMb(String(config.logRotateMb ?? 10));
     setKeep(String(config.logKeep ?? 3));
   }, [config, dirty]);
@@ -162,6 +165,17 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
               }}
             />
             <span className="text-[11.5px] text-faint">{t("set.systemProxyNote")}</span>
+          </div>
+          <div className="mt-2">
+            <Row
+              title={t("set.autoClearProxy")}
+              note={t("set.autoClearProxyNote")}
+              checked={autoClearProxy}
+              onChange={(next) => {
+                setAutoClearProxy(next);
+                touch();
+              }}
+            />
           </div>
         </div>
       </section>
@@ -276,6 +290,7 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
               disableIpv6OnTun,
               hotspotCompat,
               hotspotProxyPort: Number(hotspotPort),
+              autoClearResidualProxy: autoClearProxy,
               logRotateMb: Number(rotateMb),
               logKeep: Number(keep),
             })

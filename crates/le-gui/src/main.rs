@@ -27,6 +27,7 @@ mod diag_export;
 mod dto;
 mod metrics_cmd;
 mod probe_cmd;
+mod sys_proxy;
 mod tray;
 
 #[cfg(test)]
@@ -251,6 +252,9 @@ fn main() {
                 .build(app)?;
             // The tray ring is a status light: poll `status.json` and repaint only when the look changes.
             tray::spawn(app.handle().clone(), app.state::<AppState>().paths.clone());
+            // Watchdog: close a leftover loopback system proxy only while the service is Running. It
+            // writes HKCU from this session — no elevation, and the SYSTEM service never touches it.
+            sys_proxy::spawn(app.handle().clone(), app.state::<AppState>().paths.clone());
             // A second double-click rings this event; the window may be hidden in the tray by then.
             watch_for_second_launch(app.handle().clone(), show_event);
             Ok(())
