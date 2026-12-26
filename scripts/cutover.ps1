@@ -41,11 +41,11 @@
     Default for -Apply is <InstallRoot>\backup\cutover-<stamp>.
 
 .PARAMETER KeepVersion
-    Do not touch <InstallRoot>\VERSION. By default the switch writes the release version (2.2.5) into it,
+    Do not touch <InstallRoot>\VERSION. By default the switch writes the release version (2.2.6) into it,
     because the file is what the install reports and the C# build wrote 1.1.7 there.
 
 .PARAMETER Version
-    The version string written on -Apply. Default: 2.2.5.
+    The version string written on -Apply. Default: 2.2.6.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File scripts\cutover.ps1
@@ -67,7 +67,7 @@ param(
     [string]$InstallRoot = 'C:\ProgramData\LocalEgress',
     [string]$Backup,
     [switch]$KeepVersion,
-    [string]$Version = '2.2.5'
+    [string]$Version = '2.2.6'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -107,6 +107,78 @@ function Get-SizeText([long]$bytes) {
     if ($bytes -ge 1MB) { return ('{0:N2} MB' -f ($bytes / 1MB)) }
     if ($bytes -ge 1KB) { return ('{0:N1} KB' -f ($bytes / 1KB)) }
     return "$bytes B"
+}
+
+# ---------------------------------------------------------------------------
+# Permissions and shortcuts (2.2.6: a default UAC box must open the GUI cleanly)
+# ---------------------------------------------------------------------------
+
+# Sensitive tree stays locked to SYSTEM + Administrators only. The only ACEs we add are read/traverse
+# for BUILTIN\Users on the paths an unelevated Explorer has to walk to resolve a shortcut, read its
+# icon and launch the elevated exe:
+#   * install root: traverse only, (NP) so the read right does not propagate to children;
+#   * bin\ and bin\app\: inherited read/execute for objects and containers.
+# data\, config\, backup\, logs\ and the secret files under them are deliberately never touched.
+function Grant-UserRead {
+    param([string]$Path, [string]$Flags)
+    if (-not (Test-Path -LiteralPath $Path)) {
+        Write-Note "skip (absent): $Path"
+        return
+    }
+    icacls $Path /grant:r ("BUILTIN\Users:" + $Flags) | Out-Null
+    Write-Note ("granted BUILTIN\Users " + $Flags + " -> " + $Path)
+}
+
+# Overwrite a shortcut so it points straight at the installed GUI exe (not at a scheduled task), and
+# set the RunAsAdministrator bit. The bit lives in the second LinkFlags byte (offset 0x15); the
+# RunAsUser/RunAsAdmin flag is 0x2000, which is 0x20 in that high byte.
+function Repair-Shortcut {
+    param([string]$LinkPath, [string]$Target, [string]$WorkDir, [string]$Icon, [string]$Description)
+    if (-not (Test-Path -LiteralPath $LinkPath)) {
+        Write-Note "shortcut absent, will create: $LinkPath"
+    }
+    $sh = New-Object -ComObject WScript.Shell
+    $lnk = $sh.CreateShortcut($LinkPath)
+    $lnk.TargetPath = $Target
+    $lnk.Arguments = ""
+    $lnk.WorkingDirectory = $WorkDir
+    $lnk.IconLocation = $Icon
+    $lnk.Description = $Description
+    $lnk.Save()
+
+    $bytes = [System.IO.File]::ReadAllBytes($LinkPath)
+    if ($bytes.Length -gt 0x15) {
+        $bytes[0x15] = $bytes[0x15] -bor 0x20
+        [System.IO.File]::WriteAllBytes($LinkPath, $bytes)
+    }
+    Write-Note ("shortcut repaired: " + $LinkPath)
+}
+
+function Repair-InstallShortcuts {
+    param([string]$AppDir)
+    $target = Join-Path $AppDir 'LocalEgress.Gui.exe'
+    $icon = $target + ',0'
+    $description = 'LocalEgress 全机出口管理'
+
+    # Common Start Menu (all users).
+    $startMenu = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\LocalEgress.lnk'
+    Repair-Shortcut -LinkPath $startMenu -Target $target -WorkDir $AppDir -Icon $icon -Description $description
+
+    # Every interactive desktop that already carries a LocalEgress shortcut: the stale desktop link
+    # used to run a (disabled) scheduled task; it is replaced with the exe directly.
+    $desktops = @()
+    $userProfiles = Join-Path $env:SystemDrive 'Users'
+    if (Test-Path -LiteralPath $userProfiles) {
+        $desktops += Get-ChildItem -LiteralPath $userProfiles -Directory -ErrorAction SilentlyContinue |
+            ForEach-Object { Join-Path $_.FullName 'Desktop' }
+    }
+    $desktops += (Join-Path $env:Public 'Desktop')
+    foreach ($desktop in $desktops) {
+        $link = Join-Path $desktop 'LocalEgress.lnk'
+        if (Test-Path -LiteralPath $link) {
+            Repair-Shortcut -LinkPath $link -Target $target -WorkDir $AppDir -Icon $icon -Description $description
+        }
+    }
 }
 
 function Get-ServiceImagePath {
@@ -244,6 +316,12 @@ function Show-Plan([string]$releaseDir, [string]$appDir, [string]$backupDir, [bo
     Write-Note ("manifest    : " + (Join-Path $backupDir 'cutover-manifest.json'))
     Write-Note ("rollback    : " + 'powershell -ExecutionPolicy Bypass -File ' + $PSCommandPath + ' -Rollback' + " -Backup `"$backupDir`"")
 
+    Write-Head 'permissions & shortcuts (on Apply)'
+    Write-Note ("grant RX : " + $InstallRoot + "  (Users: traverse only, NP)")
+    Write-Note ("grant RX : " + (Join-Path $InstallRoot 'bin') + ", " + $appDir + "  (Users: OI)(CI)(RX)")
+    Write-Note "locked   : data\, config\, backup\, logs\ and secret files keep SYSTEM + Administrators only"
+    Write-Note ("shortcuts: common Start Menu + existing desktop LocalEgress.lnk -> GUI exe, RunAsAdmin")
+
     Write-Head 'after switching, verify'
     $verify = Join-Path $InstallRoot 'scripts\verify.ps1'
     if (Test-Path -LiteralPath $verify) {
@@ -334,6 +412,17 @@ function Invoke-Apply([string]$releaseDir, [string]$appDir, [string]$backupDir) 
         Write-Note ("retired " + $name + " (still in the backup)")
         Remove-Item -LiteralPath (Join-Path $appDir $name) -Force
     }
+
+    # 3b. Add read/traverse ACEs for BUILTIN\Users on the paths an unelevated Explorer walks to
+    # resolve the shortcut and read the icon. data\, config\, backup\, logs\ and the secret files
+    # under them are deliberately left on the locked SYSTEM + Administrators only DACL.
+    Grant-UserRead $InstallRoot '(NP)(RX)'
+    Grant-UserRead (Join-Path $InstallRoot 'bin') '(OI)(CI)(RX)'
+    Grant-UserRead $appDir '(OI)(CI)(RX)'
+
+    # 3c. Repair the Start Menu and desktop shortcuts: direct to the GUI exe, RunAsAdmin, dropping the
+    # stale link that ran the disabled scheduled task.
+    Repair-InstallShortcuts -AppDir $appDir
 
     if (-not $KeepVersion) {
         $newVersion = $Version
