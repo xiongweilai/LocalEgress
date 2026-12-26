@@ -173,6 +173,10 @@ pub struct ConfigDto {
     pub ipv6: bool,
     pub disable_ipv6_on_tun: bool,
     pub dns_mode: String,
+    /// Agent compatibility: keep the listed AI/agent domains out of fake-ip so their real public IP is
+    /// returned; resolution rides proxy-bound DoH, traffic still follows the existing rules.
+    pub agent_compat: bool,
+    pub agent_compat_domains: Vec<String>,
     pub rules_preset: String,
     pub proxy_mode: String,
     pub find_process: bool,
@@ -218,6 +222,8 @@ impl ConfigDto {
             ipv6: cfg.ip.ipv6,
             disable_ipv6_on_tun: cfg.ip.disable_ipv6_on_tun,
             dns_mode: cfg.dns.mode.as_str().to_string(),
+            agent_compat: cfg.dns.agent_compat.enabled,
+            agent_compat_domains: cfg.dns.agent_compat.domains.clone(),
             rules_preset: cfg.rules.preset.as_str().to_string(),
             proxy_mode: cfg.proxy_policy.mode.as_str().to_string(),
             find_process: cfg.controller.find_process,

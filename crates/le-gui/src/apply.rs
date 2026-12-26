@@ -98,6 +98,10 @@ pub struct SettingsEdit {
     pub auto_clear_residual_proxy: bool,
     pub log_rotate_mb: i64,
     pub log_keep: i64,
+    /// Agent compatibility: keep the listed AI/agent domains out of fake-ip.
+    pub agent_compat: bool,
+    /// One raw domain per line, as the textarea holds them; normalization happens on render.
+    pub agent_compat_domains: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -885,6 +889,15 @@ pub fn save_settings(paths: &AppPaths, edit: &SettingsEdit) -> Result<WriteRepor
         .pointer("/supervisor/log_keep")
         .and_then(Value::as_u64)
         .unwrap_or(3) as u32;
+    let before_compat = value
+        .pointer("/dns/agent_compat/enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let before_compat_domains: Vec<String> = value
+        .pointer("/dns/agent_compat/domains")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(|item| item.as_str().map(String::from)).collect())
+        .unwrap_or_default();
 
     if before_preset != preset.as_str() {
         changed.push("rules.preset".to_string());
@@ -925,12 +938,41 @@ pub fn save_settings(paths: &AppPaths, edit: &SettingsEdit) -> Result<WriteRepor
         set_number(&mut value, "supervisor.log_keep", log_keep as i64);
     }
 
+    // Agent compat is a rendered-DNS field: it reaches the core through the same render + force-reload +
+    // read-back path the preset uses, not a controller patch.
+    let compat_domains: Vec<String> = edit
+        .agent_compat_domains
+        .iter()
+        .map(|item| item.trim().to_string())
+        .filter(|item| !item.is_empty())
+        .collect();
+    let compat_changed = before_compat != edit.agent_compat || before_compat_domains != compat_domains;
+    if before_compat != edit.agent_compat {
+        changed.push("dns.agent_compat.enabled".to_string());
+        set_bool(&mut value, "dns.agent_compat.enabled", edit.agent_compat);
+    }
+    if before_compat_domains != compat_domains {
+        changed.push("dns.agent_compat.domains".to_string());
+        set_value(
+            &mut value,
+            "dns.agent_compat.domains",
+            Value::Array(compat_domains.iter().map(|item| Value::String(item.clone())).collect()),
+        );
+    }
+
     let path = commit(paths, value)?;
 
     // A preset is a rule set, not a mode: go through the same render + force-reload path the overview uses,
     // or this page would reproduce exactly the bug the overview had (the button says global, the rules still say direct).
     let preset_report = if before_preset != preset.as_str() {
         Some(set_preset(paths, preset.as_str())?)
+    } else {
+        None
+    };
+
+    // The compat toggle rewrites the DNS block, so it also needs a re-render, hot reload and read-back.
+    let compat_report = if compat_changed {
+        Some(render_reload_verify(paths, &path, "dns.agent_compat")?)
     } else {
         None
     };
@@ -958,15 +1000,27 @@ pub fn save_settings(paths: &AppPaths, edit: &SettingsEdit) -> Result<WriteRepor
     }
 
     if patch.is_empty() {
-        // The preset (if it moved) has already been rendered, reloaded and read back by `set_preset`.
-        let (live_state, live_detail, verified) = match &preset_report {
-            Some(report) => (report.live_state.clone(), report.live_detail.clone(), report.verified.clone()),
-            None => (
-                LIVE_UNCHANGED.to_string(),
-                "Settings written; nothing in this change needs to reach the controller right away.".to_string(),
-                Vec::new(),
-            ),
-        };
+        // The preset and compat toggle (if either moved) have already been rendered, reloaded and read back.
+        let mut verified: Vec<String> = Vec::new();
+        let mut live_state = LIVE_UNCHANGED.to_string();
+        let mut live_detail =
+            "Settings written; nothing in this change needs to reach the controller right away.".to_string();
+        let mut merged = false;
+        if let Some(report) = &preset_report {
+            verified.extend(report.verified.iter().cloned());
+            live_state = report.live_state.clone();
+            live_detail = report.live_detail.clone();
+            merged = true;
+        }
+        if let Some((compat_verified, compat_detail)) = &compat_report {
+            verified.extend(compat_verified.iter().cloned());
+            if !merged {
+                live_state = LIVE_VERIFIED.to_string();
+                live_detail = compat_detail.clone();
+            } else {
+                live_detail = format!("{live_detail} · {compat_detail}");
+            }
+        }
         return Ok(WriteReport {
             config_path: path,
             changed,
@@ -1003,6 +1057,10 @@ pub fn save_settings(paths: &AppPaths, edit: &SettingsEdit) -> Result<WriteRepor
     if let Some(report) = &preset_report {
         verified.extend(report.verified.iter().cloned());
         live_detail = format!("{} · preset: {}", live_detail, report.live_detail);
+    }
+    if let Some((compat_verified, compat_detail)) = &compat_report {
+        verified.extend(compat_verified.iter().cloned());
+        live_detail = format!("{} · agent-compat: {}", live_detail, compat_detail);
     }
 
     Ok(WriteReport {
@@ -1451,6 +1509,8 @@ mod tests {
             auto_clear_residual_proxy: true,
             log_rotate_mb: 10,
             log_keep: 3,
+            agent_compat: false,
+            agent_compat_domains: Vec::new(),
         }
     }
 

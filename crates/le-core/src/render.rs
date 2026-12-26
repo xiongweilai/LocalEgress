@@ -57,6 +57,32 @@ pub const SECRET_MASK: &str = "<secret>";
 /// as "no DNS configured".
 pub const DEFAULT_NAMESERVERS: [&str; 2] = ["223.5.5.5", "119.29.29.29"];
 
+/// Encrypted resolvers for the compat domains, each dialed through the `PROXY` group (`#PROXY`), so a
+/// mainland network never falls back to plaintext local DNS or a polluted answer. The traffic these names
+/// resolve for still leaves through the existing PROXY rules; only the DNS lookup itself rides the group.
+pub const AGENT_COMPAT_DOH: [&str; 2] = [
+    "https://1.1.1.1/dns-query#PROXY",
+    "https://8.8.8.8/dns-query#PROXY",
+];
+
+/// Normalize a user-entered compat domain into the mihomo suffix wildcard `+.host`. Accepts `host`,
+/// `*.host`, `+.host`; strips a scheme, trailing slash, port or path. Returns `None` for an empty or
+/// malformed entry so a typo can never widen the filter onto the whole public suffix space.
+fn normalize_agent_domain(raw: &str) -> Option<String> {
+    let mut s = raw.trim().to_lowercase();
+    if let Some((_, rest)) = s.split_once("://") {
+        s = rest.to_string();
+    }
+    s = s.trim_matches('/').to_string();
+    let host = s.split('/').next().unwrap_or_default();
+    let host = host.split(':').next().unwrap_or_default().trim_matches('.');
+    let host = host.strip_prefix("+.").or_else(|| host.strip_prefix("*.")).unwrap_or(host);
+    if host.is_empty() || !host.contains('.') || host.chars().any(|c| c.is_whitespace()) {
+        return None;
+    }
+    Some(format!("+.{host}"))
+}
+
 /// The controller the rendered file points at. `Debug` never prints the secret.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ControllerBinding {
@@ -220,9 +246,30 @@ pub fn render(input: &RenderInput<'_>) -> Rendered {
     out.push_str(&format!("  fake-ip-range: {}\n", cfg.dns.fake_ip_range));
     out.push_str("  use-hosts: false\n");
     out.push_str("  respect-rules: false\n");
+    // Agent compatibility: keep the listed AI/agent domains out of fake-ip, so an agent's SSRF guard does
+    // not read the 198.18.x.x fake address as an internal target and block it. These names still resolve
+    // through encrypted DoH bound to PROXY (no plaintext local DNS, no polluted answer), and the traffic
+    // follows the existing rules unchanged.
+    let compat_domains: Vec<String> = if cfg.dns.agent_compat.enabled {
+        let mut seen: Vec<String> = Vec::new();
+        for raw in cfg.dns.agent_compat.effective_domains() {
+            if let Some(norm) = normalize_agent_domain(raw) {
+                if !seen.contains(&norm) {
+                    seen.push(norm);
+                }
+            }
+        }
+        seen
+    } else {
+        Vec::new()
+    };
+
     out.push_str("  fake-ip-filter:\n");
     for entry in &cfg.dns.fake_ip_filter {
         out.push_str(&format!("    - \"{}\"\n", yaml_escape(entry)));
+    }
+    for domain in &compat_domains {
+        out.push_str(&format!("    - \"{}\"\n", yaml_escape(domain)));
     }
     out.push_str("  nameserver:\n");
     // mihomo refuses the whole file when `enable: true` and `nameserver` is empty ("if DNS configuration is
@@ -241,6 +288,15 @@ pub fn render(input: &RenderInput<'_>) -> Rendered {
     };
     for entry in nameservers {
         out.push_str(&format!("    - \"{}\"\n", yaml_escape(entry)));
+    }
+    if !compat_domains.is_empty() {
+        out.push_str("  nameserver-policy:\n");
+        for domain in &compat_domains {
+            out.push_str(&format!("    \"{}\":\n", yaml_escape(domain)));
+            for doh in AGENT_COMPAT_DOH {
+                out.push_str(&format!("      - \"{}\"\n", doh));
+            }
+        }
     }
     out.push('\n');
 
@@ -638,6 +694,21 @@ pub fn check(yaml: &str) -> Vec<String> {
             .count();
         if entries == 0 {
             violations.push("nameserver must list at least one resolver".to_string());
+        }
+    }
+
+    // Agent compat policy: every DoH entry under `nameserver-policy` must be bound to the PROXY group, so a
+    // mainland network never reaches the encrypted resolver over plaintext local DNS or a polluted answer.
+    if let Some(at) = lines.iter().position(|line| line.trim() == "nameserver-policy:") {
+        let policy_entries = lines[at + 1..]
+            .iter()
+            .take_while(|line| line.trim().is_empty() || line.starts_with("    "))
+            .filter(|line| line.trim_start().starts_with("- "))
+            .map(|line| line.trim_matches('"'));
+        for entry in policy_entries {
+            if !entry.contains("#PROXY") {
+                violations.push(format!("compat DoH resolver {entry} must be bound to the PROXY group (#PROXY)"));
+            }
         }
     }
 
@@ -1520,5 +1591,63 @@ mod tests {
         ];
         assert!(render_checked(&RenderInput::new(&cfg)).is_ok());
         assert_eq!(rendered_custom_rules(&cfg), (1, 1));
+    }
+
+    #[test]
+    fn normalize_agent_domain_strips_prefixes_scheme_port_and_rejects_garbage() {
+        assert_eq!(normalize_agent_domain("claude.ai").as_deref(), Some("+.claude.ai"));
+        assert_eq!(normalize_agent_domain("*.anthropic.com").as_deref(), Some("+.anthropic.com"));
+        assert_eq!(normalize_agent_domain("+.openai.com").as_deref(), Some("+.openai.com"));
+        assert_eq!(
+            normalize_agent_domain("https://chatgpt.com:443/path").as_deref(),
+            Some("+.chatgpt.com")
+        );
+        assert_eq!(normalize_agent_domain("  *.Anthropic.COM ").as_deref(), Some("+.anthropic.com"));
+        assert!(normalize_agent_domain("").is_none());
+        assert!(normalize_agent_domain("not-a-domain").is_none());
+        assert!(normalize_agent_domain("example .com").is_none());
+    }
+
+    #[test]
+    fn compat_off_keeps_the_default_dns_block_without_a_policy() {
+        let cfg = sample_cfg();
+        let rendered = render_with(&cfg, None);
+        assert!(!rendered.yaml.contains("nameserver-policy:"));
+        assert!(!rendered.yaml.contains("+.claude.ai"));
+        assert!(check(&rendered.yaml).is_empty(), "{:?}", check(&rendered.yaml));
+    }
+
+    #[test]
+    fn compat_on_filters_the_domains_and_resolves_them_via_proxy_bound_doh() {
+        let mut cfg = sample_cfg();
+        cfg.dns.agent_compat.enabled = true;
+        let rendered = render_with(&cfg, None);
+        let yaml = &rendered.yaml;
+
+        for domain in ["+.claude.ai", "+.anthropic.com", "+.openai.com", "+.chatgpt.com"] {
+            assert!(yaml.contains(&format!("    - \"{domain}\"")), "filter missing {domain}");
+            assert!(yaml.contains(&format!("    \"{domain}\":")), "policy missing {domain}");
+        }
+        assert!(yaml.contains("https://1.1.1.1/dns-query#PROXY"));
+        assert!(yaml.contains("https://8.8.8.8/dns-query#PROXY"));
+        assert!(check(yaml).is_empty(), "{:?}", check(yaml));
+    }
+
+    #[test]
+    fn compat_on_with_custom_domains_normalises_and_deduplicates() {
+        let mut cfg = sample_cfg();
+        cfg.dns.agent_compat.enabled = true;
+        cfg.dns.agent_compat.domains = vec![
+            "*.claude.ai".to_string(),
+            "claude.ai".to_string(),
+            "https://perplexity.ai:8443".to_string(),
+        ];
+        let rendered = render_with(&cfg, None);
+        let yaml = &rendered.yaml;
+        assert!(yaml.contains("    - \"+.claude.ai\""));
+        assert!(yaml.contains("    - \"+.perplexity.ai\""));
+        // claude.ai and *.claude.ai collapse to one entry.
+        assert_eq!(yaml.matches("+.claude.ai").count(), 2, "one filter entry + one policy entry");
+        assert!(check(yaml).is_empty(), "{:?}", check(yaml));
     }
 }

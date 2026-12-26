@@ -40,6 +40,7 @@ export function Checks({
   diag,
   diagError,
   onOpenRoot,
+  onOpenSettings,
 }: {
   checks: CheckDto[];
   checksError: string;
@@ -50,6 +51,7 @@ export function Checks({
   diag: DiagDto | null;
   diagError: string;
   onOpenRoot: () => void;
+  onOpenSettings: () => void;
 }) {
   const { t } = useI18n();
   const [active, setActive] = useState<ActiveResult | null>(null);
@@ -112,6 +114,11 @@ export function Checks({
             <span className="truncate text-muted" title={check.detail}>
               {check.detail || "—"}
             </span>
+            {check.id === "agent-compat" && check.state === "warn" ? (
+              <GhostButton onClick={onOpenSettings} title={t("set.agentCompat")}>
+                {t("set.agentCompatEnable")}
+              </GhostButton>
+            ) : null}
           </div>
         ))}
         {checks.length === 0 ? (

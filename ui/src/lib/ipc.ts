@@ -107,6 +107,9 @@ export interface ConfigDto {
   ipv6: boolean;
   disableIpv6OnTun: boolean;
   dnsMode: string;
+  /** Agent compatibility: keep the listed AI/agent domains out of fake-ip. */
+  agentCompat: boolean;
+  agentCompatDomains: string[];
   rulesPreset: string;
   proxyMode: string;
   findProcess: boolean;
@@ -282,6 +285,8 @@ export interface SettingsEditDto {
   autoClearResidualProxy: boolean;
   logRotateMb: number;
   logKeep: number;
+  agentCompat: boolean;
+  agentCompatDomains: string[];
 }
 
 // ---------------------------------------------------------------------------

@@ -161,6 +161,18 @@ export function serviceIsRunning(service: string): boolean {
   return service.trim().toLowerCase() === "running";
 }
 
+/**
+ * Whether an IPv4 address sits in the mihomo fake-ip pool `198.18.0.0/15`
+ * (198.18.0.0 – 198.19.255.255). An agent SSRF guard often treats these as internal targets and blocks them.
+ */
+export function isFakeIpv4(ip: string): boolean {
+  const parts = ip.trim().split(".");
+  if (parts.length !== 4) return false;
+  const nums = parts.map((part) => Number(part));
+  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  return nums[0] === 198 && (nums[1] === 18 || nums[1] === 19);
+}
+
 /** `192.168.137.1:8899` from the snapshot, or the configured port when the listener is closed. */
 export function hotspotEndpoint(status: StatusSnapshot, fallbackPort: number): string {
   if (status.hotspotProxy.length > 0) return status.hotspotProxy;

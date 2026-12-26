@@ -41,11 +41,11 @@
     Default for -Apply is <InstallRoot>\backup\cutover-<stamp>.
 
 .PARAMETER KeepVersion
-    Do not touch <InstallRoot>\VERSION. By default the switch writes the release version (2.2.6) into it,
+    Do not touch <InstallRoot>\VERSION. By default the switch writes the release version (2.2.7) into it,
     because the file is what the install reports and the C# build wrote 1.1.7 there.
 
 .PARAMETER Version
-    The version string written on -Apply. Default: 2.2.6.
+    The version string written on -Apply. Default: 2.2.7.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File scripts\cutover.ps1
@@ -67,7 +67,7 @@ param(
     [string]$InstallRoot = 'C:\ProgramData\LocalEgress',
     [string]$Backup,
     [switch]$KeepVersion,
-    [string]$Version = '2.2.6'
+    [string]$Version = '2.2.7'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -419,6 +419,14 @@ function Invoke-Apply([string]$releaseDir, [string]$appDir, [string]$backupDir) 
     Grant-UserRead $InstallRoot '(NP)(RX)'
     Grant-UserRead (Join-Path $InstallRoot 'bin') '(OI)(CI)(RX)'
     Grant-UserRead $appDir '(OI)(CI)(RX)'
+
+    # The three exes themselves must carry RX: a directory's (OI)(CI) inheritance does not reach a file that
+    # was already copied in (or whose DACL was locked). The 2.2.6 cutover granted the directory but not the
+    # exes, so the GUI still opened with "cannot access the specified device, path or file". Grant each exe
+    # directly. data\, config\, backup\, logs\ and the secret files under them stay locked to SYSTEM + Admins.
+    foreach ($binary in $Binaries) {
+        Grant-UserRead (Join-Path $appDir $binary.Target) '(RX)'
+    }
 
     # 3c. Repair the Start Menu and desktop shortcuts: direct to the GUI exe, RunAsAdmin, dropping the
     # stale link that ran the disabled scheduled task.

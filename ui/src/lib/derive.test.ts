@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { egressPath, serviceIsRunning } from "./derive.ts";
+import { egressPath, isFakeIpv4, serviceIsRunning } from "./derive.ts";
 import type { ConfigDto, StatusSnapshot } from "./ipc";
 
 function snapshot(over: Partial<StatusSnapshot>): StatusSnapshot {
@@ -54,6 +54,8 @@ const configuredUpstream: ConfigDto = {
   ipv6: false,
   disableIpv6OnTun: false,
   dnsMode: "",
+  agentCompat: false,
+  agentCompatDomains: [],
   rulesPreset: "global",
   proxyMode: "",
   findProcess: false,
@@ -110,4 +112,13 @@ test("serviceIsRunning accepts only the running word", () => {
   assert.ok(!serviceIsRunning("Stopped"));
   assert.ok(!serviceIsRunning(""));
   assert.ok(!serviceIsRunning("recovery-required"));
+});
+
+test("isFakeIpv4 matches the 198.18.0.0/15 fake-ip pool only", () => {
+  for (const ip of ["198.18.0.1", "198.18.255.255", "198.19.0.1", "198.19.255.255"]) {
+    assert.ok(isFakeIpv4(ip), ip);
+  }
+  for (const ip of ["198.17.255.255", "198.20.0.1", "127.0.0.1", "1.2.3.4", "10.0.0.1", "", "not-an-ip"]) {
+    assert.ok(!isFakeIpv4(ip), ip);
+  }
 });

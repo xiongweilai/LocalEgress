@@ -28,6 +28,8 @@ interface Actions {
     autoClearResidualProxy: boolean;
     logRotateMb: number;
     logKeep: number;
+    agentCompat: boolean;
+    agentCompatDomains: string[];
   }) => void;
   onReload: () => void;
   onDismissFeedback: () => void;
@@ -42,6 +44,8 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
   const [hotspotCompat, setHotspotCompat] = useState(false);
   const [hotspotPort, setHotspotPort] = useState("8899");
   const [autoClearProxy, setAutoClearProxy] = useState(true);
+  const [agentCompat, setAgentCompat] = useState(false);
+  const [agentCompatText, setAgentCompatText] = useState("");
   const [rotateMb, setRotateMb] = useState("10");
   const [keep, setKeep] = useState("3");
   const [dirty, setDirty] = useState(false);
@@ -60,6 +64,8 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
     setHotspotCompat(config.hotspotCompat);
     setHotspotPort(String(config.hotspotProxyPort || 8899));
     setAutoClearProxy(config.autoClearResidualProxy);
+    setAgentCompat(config.agentCompat);
+    setAgentCompatText((config.agentCompatDomains ?? []).join("\n"));
     setRotateMb(String(config.logRotateMb ?? 10));
     setKeep(String(config.logKeep ?? 3));
   }, [config, dirty]);
@@ -181,6 +187,37 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
       </section>
 
       <section className="card mb-5">
+        <SectionLabel>{t("set.agentCompat")}</SectionLabel>
+        <div className="mt-1">
+          <Row
+            title={t("set.agentCompatEnable")}
+            note={t("set.agentCompatNote")}
+            checked={agentCompat}
+            onChange={(next) => {
+              setAgentCompat(next);
+              touch();
+            }}
+          />
+          <div className="mt-2">
+            <div className="text-[11px] text-faint">{t("set.agentCompatDomains")}</div>
+            <textarea
+              value={agentCompatText}
+              disabled={!agentCompat}
+              rows={4}
+              spellCheck={false}
+              onChange={(event) => {
+                setAgentCompatText(event.target.value);
+                touch();
+              }}
+              className={`${monoInputClass} mt-1 w-full resize-y`}
+              placeholder={t("set.agentCompatPlaceholder")}
+            />
+            <div className="mt-1 text-[11px] text-faint">{t("set.agentCompatHonestNote")}</div>
+          </div>
+        </div>
+      </section>
+
+      <section className="card mb-5">
         <SectionLabel>{t("set.startup")}</SectionLabel>
         <div className="kv-row mt-1">
           <div className="min-w-0">
@@ -293,6 +330,11 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
               autoClearResidualProxy: autoClearProxy,
               logRotateMb: Number(rotateMb),
               logKeep: Number(keep),
+              agentCompat,
+              agentCompatDomains: agentCompatText
+                .split("\n")
+                .map((line) => line.trim())
+                .filter((line) => line.length > 0),
             })
           }
           disabled={actions.busy !== ""}

@@ -325,6 +325,39 @@ impl DnsMode {
     }
 }
 
+/// Domains an AI agent / browser tool checks against an SSRF guard: under fake-ip those names resolve to
+/// a `198.18.x.x` address, which the guard reads as an internal target and blocks. The compat mode keeps
+/// these names out of fake-ip so they resolve to a real public IP; resolution still goes through encrypted
+/// DoH bound to the PROXY group, and the traffic still follows the existing rules unchanged.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentCompatConfig {
+    pub enabled: bool,
+    /// mihomo suffix wildcards (`+.example.com`). Normalized on render; the stored form is kept verbatim.
+    pub domains: Vec<String>,
+}
+
+/// The shipped compat domains, seeded on a first install and when the stored list is empty.
+pub const DEFAULT_AGENT_COMPAT_DOMAINS: [&str; 4] =
+    ["+.claude.ai", "+.anthropic.com", "+.openai.com", "+.chatgpt.com"];
+
+impl Default for AgentCompatConfig {
+    fn default() -> Self {
+        Self { enabled: false, domains: DEFAULT_AGENT_COMPAT_DOMAINS.map(str::to_string).into() }
+    }
+}
+
+impl AgentCompatConfig {
+    /// Effective domain list: the stored list, falling back to the defaults when the user cleared it.
+    pub fn effective_domains(&self) -> Vec<&str> {
+        if self.domains.is_empty() {
+            DEFAULT_AGENT_COMPAT_DOMAINS.to_vec()
+        } else {
+            self.domains.iter().map(String::as_str).collect()
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DnsConfig {
@@ -333,6 +366,7 @@ pub struct DnsConfig {
     pub direct_dns: Vec<String>,
     pub gateway_route: String,
     pub fake_ip_filter: Vec<String>,
+    pub agent_compat: AgentCompatConfig,
 }
 
 impl Default for DnsConfig {
@@ -343,6 +377,7 @@ impl Default for DnsConfig {
             direct_dns: Vec::new(),
             gateway_route: AUTO.into(),
             fake_ip_filter: Vec::new(),
+            agent_compat: AgentCompatConfig::default(),
         }
     }
 }

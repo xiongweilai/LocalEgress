@@ -434,6 +434,7 @@ export default function App() {
                 diag={diag}
                 diagError={diagError}
                 onOpenRoot={onOpenRoot}
+                onOpenSettings={() => setView("settings")}
               />
             ) : null}
             {view === "settings" ? <Settings config={config} actions={actions} /> : null}

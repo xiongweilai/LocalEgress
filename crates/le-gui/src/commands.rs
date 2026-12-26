@@ -263,7 +263,54 @@ pub fn read_checks(state: State<'_, AppState>) -> Vec<CheckDto> {
         },
     ));
 
+    // Agent compatibility: under fake-ip the listed AI/agent domains get a 198.18.x.x fake address, which
+    // an AI agent's SSRF guard can read as an internal target and block. The check reads the rendered config
+    // intent; it does not issue a blocking DNS lookup.
+    match std::fs::read_to_string(paths.config_file()) {
+        Ok(text) => match LocalEgressConfig::from_json(&text) {
+            Ok(cfg) => {
+                let test_domain = compat_test_domain(&cfg);
+                if cfg.dns.agent_compat.enabled {
+                    checks.push(CheckDto::new(
+                        "agent-compat",
+                        "Agent compat",
+                        "ok",
+                        format!("compat on: {}", cfg.dns.agent_compat.effective_domains().join(", ")),
+                    ));
+                } else if cfg.dns.mode.as_str() == "fake-ip" {
+                    checks.push(CheckDto::new(
+                        "agent-compat",
+                        "Agent compat",
+                        "warn",
+                        format!(
+                            "fake-ip active: {test_domain} may resolve to a 198.18.x.x fake address and be blocked by an agent SSRF check; enable Agent compat in Settings"
+                        ),
+                    ));
+                } else {
+                    checks.push(CheckDto::new(
+                        "agent-compat",
+                        "Agent compat",
+                        "unknown",
+                        "redir-host mode, no fake-ip address to flag".to_string(),
+                    ));
+                }
+            }
+            Err(err) => {
+                checks.push(CheckDto::new("agent-compat", "Agent compat", "unknown", err.to_string()));
+            }
+        },
+        Err(err) => checks.push(CheckDto::new("agent-compat", "Agent compat", "unknown", err.to_string())),
+    }
+
     checks
+}
+
+/// The first compat domain as a bare host for the check message, with `+.` / `*.` stripped; falls back to
+/// `claude.ai` when the list is empty.
+fn compat_test_domain(cfg: &LocalEgressConfig) -> String {
+    let first = cfg.dns.agent_compat.effective_domains().into_iter().next().unwrap_or("claude.ai");
+    let stripped = first.strip_prefix("+.").or_else(|| first.strip_prefix("*.")).unwrap_or(first);
+    if stripped.is_empty() { "claude.ai".to_string() } else { stripped.to_string() }
 }
 
 /// Start the LocalEgress service from the Overview self-help button.
