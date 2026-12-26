@@ -1,6 +1,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { compatTestDomain, egressPath, isFakeIpv4, serviceIsRunning, shouldSeedDraft } from "./derive.ts";
+import {
+  compatTestDomain,
+  compatDomainList,
+  parseCompatDomains,
+  normalizeCompatDomain,
+  BUILTIN_AGENT_COMPAT_DOMAINS,
+  egressPath,
+  isFakeIpv4,
+  serviceIsRunning,
+  shouldSeedDraft,
+} from "./derive.ts";
 import type { ConfigDto, StatusSnapshot } from "./ipc";
 
 function snapshot(over: Partial<StatusSnapshot>): StatusSnapshot {
@@ -129,6 +139,36 @@ test("compatTestDomain strips wildcards, scheme and port and falls back to claud
   assert.equal(compatTestDomain(["https://chatgpt.com/", "localhost:8080"]), "chatgpt.com");
   assert.equal(compatTestDomain(["  ", ""]), "claude.ai");
   assert.equal(compatTestDomain(undefined), "claude.ai");
+});
+
+test("normalizeCompatDomain strips scheme, path, port and wildcard prefix", () => {
+  assert.equal(normalizeCompatDomain("claude.ai"), "+.claude.ai");
+  assert.equal(normalizeCompatDomain("*.anthropic.com"), "+.anthropic.com");
+  assert.equal(normalizeCompatDomain("https://openai.com/path?q=1"), "+.openai.com");
+  assert.equal(normalizeCompatDomain("chatgpt.com:8443"), "+.chatgpt.com");
+  assert.equal(normalizeCompatDomain("user@grok.com"), "+.grok.com");
+  assert.equal(normalizeCompatDomain("localhost"), null);
+  assert.equal(normalizeCompatDomain("not a domain"), null);
+  assert.equal(normalizeCompatDomain(""), null);
+});
+
+test("parseCompatDomains splits on newline, comma, semicolon and space, de-duplicates", () => {
+  const parsed = parseCompatDomains(
+    "claude.ai, *.anthropic.com; openai.com\n  chatgpt.com claude.ai  ",
+  );
+  assert.deepEqual(parsed, ["+.claude.ai", "+.anthropic.com", "+.openai.com", "+.chatgpt.com"]);
+  assert.equal(parseCompatDomains("").length, 0);
+});
+
+test("compatDomainList keeps built-ins and appends custom without dropping built-ins", () => {
+  const list = compatDomainList(["+.claude.ai", "extra-agent.example.com"]);
+  // The duplicate built-in counts once; every built-in survives; the custom extra is appended.
+  assert.equal(list.filter((d) => d === "+.claude.ai").length, 1);
+  for (const builtin of BUILTIN_AGENT_COMPAT_DOMAINS) {
+    assert.ok(list.includes(builtin), `missing built-in ${builtin}`);
+  }
+  assert.ok(list.includes("+.extra-agent.example.com"));
+  assert.equal(compatDomainList(undefined).length, BUILTIN_AGENT_COMPAT_DOMAINS.length);
 });
 
 test("shouldSeedDraft keeps the local draft while unsaved edits are dirty", () => {

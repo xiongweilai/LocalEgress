@@ -264,6 +264,9 @@ pub fn render(input: &RenderInput<'_>) -> Rendered {
         Vec::new()
     };
 
+    // Explicitly pin blacklist mode: listed names keep real public IPs and everything else still gets a
+    // fake-ip. Stating it keeps the filter's meaning stable even if the core's default mode ever drifts.
+    out.push_str("  fake-ip-filter-mode: blacklist\n");
     out.push_str("  fake-ip-filter:\n");
     for entry in &cfg.dns.fake_ip_filter {
         out.push_str(&format!("    - \"{}\"\n", yaml_escape(entry)));
@@ -1624,12 +1627,34 @@ mod tests {
         let rendered = render_with(&cfg, None);
         let yaml = &rendered.yaml;
 
-        for domain in ["+.claude.ai", "+.anthropic.com", "+.openai.com", "+.chatgpt.com"] {
+        for domain in crate::config::BUILTIN_AGENT_COMPAT_DOMAINS {
             assert!(yaml.contains(&format!("    - \"{domain}\"")), "filter missing {domain}");
             assert!(yaml.contains(&format!("    \"{domain}\":")), "policy missing {domain}");
         }
+        assert!(yaml.contains("  fake-ip-filter-mode: blacklist\n"));
         assert!(yaml.contains("https://1.1.1.1/dns-query#PROXY"));
         assert!(yaml.contains("https://8.8.8.8/dns-query#PROXY"));
+        assert!(check(yaml).is_empty(), "{:?}", check(yaml));
+    }
+
+    #[test]
+    fn old_stored_short_list_keeps_the_builtin_set_and_appends_custom() {
+        let mut cfg = sample_cfg();
+        cfg.dns.agent_compat.enabled = true;
+        // Legacy installs stored the old four as the whole list; that must not drop the newer built-ins.
+        cfg.dns.agent_compat.domains = vec![
+            "+.claude.ai".to_string(),
+            "https://custom.example.com/path".to_string(),
+        ];
+        let effective = cfg.dns.agent_compat.effective_domains();
+        assert!(effective.contains(&"+.x.ai"));
+        assert!(effective.contains(&"+.poe.com"));
+        assert!(effective.contains(&"https://custom.example.com/path"));
+
+        let rendered = render_with(&cfg, None);
+        let yaml = &rendered.yaml;
+        assert!(yaml.contains("    - \"+.custom.example.com\""));
+        assert!(yaml.contains("    - \"+.x.ai\""));
         assert!(check(yaml).is_empty(), "{:?}", check(yaml));
     }
 

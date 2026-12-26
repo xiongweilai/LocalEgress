@@ -1402,8 +1402,16 @@ fn render_reload_verify(
         ),
     };
 
+    // Drop stale fake-ip mappings so a newly listed compat domain re-resolves to a real public IP right
+    // away, instead of reusing a cached 198.18.x.x until the mapping expires. Best-effort: an older core
+    // without the endpoint or a dropped controller blocks it, and that is a warning, not a failed switch.
+    let fakeip = match client.flush_fakeip_cache() {
+        Ok(()) => "fake-ip cache flushed".to_string(),
+        Err(err) => format!("fake-ip cache flush skipped ({err})"),
+    };
+
     let mut detail = format!(
-        "rendered and hot-reloaded in rule mode · {cleared} · controller verified {}",
+        "rendered and hot-reloaded in rule mode · {cleared} · {fakeip} · controller verified {}",
         describe_live(&snapshot)
     );
     if !setup.rendered.warnings.is_empty() {

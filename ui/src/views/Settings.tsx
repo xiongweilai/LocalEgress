@@ -2,7 +2,12 @@ import { useEffect, useState } from "react";
 import type { ConfigDto } from "../lib/ipc";
 import * as ipc from "../lib/ipc";
 import { useI18n } from "../lib/i18n";
-import { shouldSeedDraft } from "../lib/derive";
+import {
+  shouldSeedDraft,
+  compatDomainList,
+  parseCompatDomains,
+  BUILTIN_AGENT_COMPAT_DOMAINS,
+} from "../lib/derive";
 import {
   Field,
   GhostButton,
@@ -53,7 +58,6 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
   const [keep, setKeep] = useState("3");
   const [dirty, setDirty] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [domainsOpen, setDomainsOpen] = useState(false);
 
   const proxyPolicies = [
     { id: "managed", label: t("set.managed") },
@@ -82,10 +86,8 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
   const discard = () => setDirty(false);
 
   const savedAgentCompat = config?.agentCompat ?? false;
-  const agentCompatDomains = agentCompatText
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
+  // Multi-separator paste: newlines, commas, semicolons or whitespace; normalized and de-duplicated.
+  const agentCompatDomains = parseCompatDomains(agentCompatText);
 
   const onSave = async () => {
     const ok = await actions.onSaveSettings({
@@ -235,34 +237,26 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
             }}
           />
           <div className="mt-2">
-            <ResolveCheck domains={agentCompatDomains} />
-            <button
-              type="button"
-              onClick={() => setDomainsOpen((value) => !value)}
-              aria-expanded={domainsOpen}
-              className="mt-2 flex items-center gap-1.5 text-[11.5px] text-faint hover:text-ink"
-            >
-              <span>{domainsOpen ? "▾" : "▸"}</span>
-              {t("set.domainsCollapsed", { n: agentCompatDomains.length })}
-            </button>
-            {domainsOpen ? (
-              <div className="mt-1">
-                <div className="text-[11px] text-faint">{t("set.agentCompatDomains")}</div>
-                <textarea
-                  value={agentCompatText}
-                  disabled={!agentCompat}
-                  rows={4}
-                  spellCheck={false}
-                  onChange={(event) => {
-                    setAgentCompatText(event.target.value);
-                    touch();
-                  }}
-                  className={`${monoInputClass} mt-1 w-full resize-y`}
-                  placeholder={t("set.agentCompatPlaceholder")}
-                />
-                <div className="mt-1 text-[11px] text-faint">{t("set.agentCompatHonestNote")}</div>
-              </div>
-            ) : null}
+            <ResolveCheck domains={compatDomainList(agentCompatDomains)} />
+            <div className="mt-2 text-[11.5px] text-faint">
+              {t("set.builtinSummary", { n: BUILTIN_AGENT_COMPAT_DOMAINS.length })}
+            </div>
+            <div className="mt-1">
+              <div className="text-[11px] text-faint">{t("set.agentCompatDomains")}</div>
+              <textarea
+                value={agentCompatText}
+                disabled={!agentCompat}
+                rows={4}
+                spellCheck={false}
+                onChange={(event) => {
+                  setAgentCompatText(event.target.value);
+                  touch();
+                }}
+                className={`${monoInputClass} mt-1 w-full resize-y`}
+                placeholder={t("set.agentCompatPlaceholder")}
+              />
+              <div className="mt-1 text-[11px] text-faint">{t("set.agentCompatHonestNote")}</div>
+            </div>
           </div>
         </div>
       </section>

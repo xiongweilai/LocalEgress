@@ -184,22 +184,86 @@ export function isFakeIpv4(ip: string): boolean {
 }
 
 /**
- * Pick the hostname the verify-resolution button looks up: the first non-empty compat-list entry, with the
- * mihomo wildcard prefix (`+.` / `*.`), scheme, userinfo and port stripped. Falls back to claude.ai.
+ * Built-in AI / agent tool domains shipped with the client. Fixed and read-only: the user can only append
+ * extra domains, and these stay active while compat mode is on. Kept in step with the Rust built-in set in
+ * `le-core::config`.
+ */
+export const BUILTIN_AGENT_COMPAT_DOMAINS: string[] = [
+  "+.claude.ai",
+  "+.anthropic.com",
+  "+.openai.com",
+  "+.chatgpt.com",
+  "+.oaistatic.com",
+  "+.oaiusercontent.com",
+  "+.gemini.google.com",
+  "+.aistudio.google.com",
+  "+.generativelanguage.googleapis.com",
+  "+.perplexity.ai",
+  "+.cursor.com",
+  "+.cursor.sh",
+  "+.grok.com",
+  "+.x.ai",
+  "+.githubcopilot.com",
+  "+.huggingface.co",
+  "+.poe.com",
+];
+
+/**
+ * Normalize one compat entry into the mihomo suffix wildcard `+.host`. Accepts a bare host, `*.host`, or
+ * `+.host`; strips scheme, path, userinfo, port and trailing dots. Returns `null` for an empty or malformed
+ * entry so a typo can never widen the filter onto the whole public suffix space.
+ */
+export function normalizeCompatDomain(raw: string): string | null {
+  let host = raw.trim().toLowerCase();
+  if (!host) return null;
+  const scheme = host.indexOf("://");
+  if (scheme >= 0) host = host.slice(scheme + 3);
+  host = host.replace(/^\/+/, "").replace(/\/+$/, "");
+  host = host.split("/")[0];
+  const at = host.lastIndexOf("@");
+  if (at >= 0) host = host.slice(at + 1);
+  host = host.split(":")[0];
+  host = host.replace(/\.+$/, "");
+  host = host.replace(/^[+*]\./, "");
+  if (!host || !host.includes(".") || /\s/.test(host)) return null;
+  return `+.${host}`;
+}
+
+/** Split a pasted block across newlines, commas, semicolons or whitespace, normalize each, de-duplicate. */
+export function parseCompatDomains(text: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const piece of text.split(/[\s,;]+/)) {
+    const norm = normalizeCompatDomain(piece);
+    if (norm && !seen.has(norm)) {
+      seen.add(norm);
+      out.push(norm);
+    }
+  }
+  return out;
+}
+
+/** Built-in set plus the user's custom additions, de-duplicated. The built-ins are never overridden. */
+export function compatDomainList(custom: string[] | undefined): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of [...BUILTIN_AGENT_COMPAT_DOMAINS, ...(custom ?? [])]) {
+    const norm = normalizeCompatDomain(raw) ?? raw;
+    if (!seen.has(norm)) {
+      seen.add(norm);
+      out.push(norm);
+    }
+  }
+  return out;
+}
+
+/**
+ * Pick the hostname the verify-resolution button looks up: the first entry of the effective list, with the
+ * wildcard prefix, scheme, userinfo and port stripped. Falls back to claude.ai.
  */
 export function compatTestDomain(domains: string[] | undefined): string {
-  const first = (domains ?? [])
-    .map((entry) => entry.trim().toLowerCase())
-    .filter(Boolean)
-    .map((host) => {
-      let h = host.replace(/^https?:\/\//, "");
-      h = h.replace(/^[+*]\./, "");
-      h = h.replace(/^.*@/, "");
-      h = h.replace(/:\d+$/, "");
-      return h.replace(/\/+$/, "");
-    })
-    .filter(Boolean)[0];
-  return first ?? "claude.ai";
+  const first = normalizeCompatDomain((domains ?? [])[0] ?? "");
+  return first ? first.replace(/^[+*]\./, "") : "claude.ai";
 }
 
 /** `192.168.137.1:8899` from the snapshot, or the configured port when the listener is closed. */

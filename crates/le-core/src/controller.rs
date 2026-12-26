@@ -405,6 +405,7 @@ enum Method {
     Patch,
     Put,
     Delete,
+    Post,
 }
 
 /// Loopback-only client for the mihomo controller.
@@ -541,6 +542,17 @@ impl ControllerClient {
         Ok(closed)
     }
 
+    /// `POST /cache/fakeip/flush` — drop the core's in-memory fake-ip mappings.
+    ///
+    /// Enabling compat keeps a newly listed domain out of fake-ip, but a fake-ip already cached for that name
+    /// lingers until the mapping expires; flushing lets the next lookup re-resolve to a real public IP right
+    /// away. Best-effort: an older core without the endpoint or a dropped controller returns a non-fatal
+    /// error the caller logs and moves on.
+    pub fn flush_fakeip_cache(&self) -> Result<(), ControllerError> {
+        let (code, text) = self.send(Method::Post, "/cache/fakeip/flush", None)?;
+        self.expect_success(code, &text, "POST /cache/fakeip/flush")
+    }
+
     fn endpoint(&self, suffix: &str) -> String {
         format!("{}{}", self.cfg.url.trim_end_matches('/'), suffix)
     }
@@ -570,6 +582,13 @@ impl ControllerClient {
                 .header("Connection", "close")
                 .header("Accept", "application/json")
                 .call(),
+            Method::Post => self
+                .agent
+                .post(&url)
+                .header("Authorization", &authorization)
+                .header("Connection", "close")
+                .header("Accept", "application/json")
+                .send(""),
             Method::Patch | Method::Put => {
                 let value = body.ok_or(ControllerError::Json {
                     detail: "missing request body".to_string(),

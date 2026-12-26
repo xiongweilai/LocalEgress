@@ -329,7 +329,7 @@ impl DnsMode {
 /// a `198.18.x.x` address, which the guard reads as an internal target and blocks. The compat mode keeps
 /// these names out of fake-ip so they resolve to a real public IP; resolution still goes through encrypted
 /// DoH bound to the PROXY group, and the traffic still follows the existing rules unchanged.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentCompatConfig {
     pub enabled: bool,
@@ -337,24 +337,40 @@ pub struct AgentCompatConfig {
     pub domains: Vec<String>,
 }
 
-/// The shipped compat domains, seeded on a first install and when the stored list is empty.
-pub const DEFAULT_AGENT_COMPAT_DOMAINS: [&str; 4] =
-    ["+.claude.ai", "+.anthropic.com", "+.openai.com", "+.chatgpt.com"];
-
-impl Default for AgentCompatConfig {
-    fn default() -> Self {
-        Self { enabled: false, domains: DEFAULT_AGENT_COMPAT_DOMAINS.map(str::to_string).into() }
-    }
-}
+/// Built-in AI / agent tool domains that ship with the client. They are fixed and read-only: the user can
+/// only append extra domains in `domains`, and these are always active while compat mode is on. Keeping
+/// them out of `domains` means an old short stored list can never silently drop a shipped domain.
+pub const BUILTIN_AGENT_COMPAT_DOMAINS: [&str; 17] = [
+    "+.claude.ai",
+    "+.anthropic.com",
+    "+.openai.com",
+    "+.chatgpt.com",
+    "+.oaistatic.com",
+    "+.oaiusercontent.com",
+    "+.gemini.google.com",
+    "+.aistudio.google.com",
+    "+.generativelanguage.googleapis.com",
+    "+.perplexity.ai",
+    "+.cursor.com",
+    "+.cursor.sh",
+    "+.grok.com",
+    "+.x.ai",
+    "+.githubcopilot.com",
+    "+.huggingface.co",
+    "+.poe.com",
+];
 
 impl AgentCompatConfig {
-    /// Effective domain list: the stored list, falling back to the defaults when the user cleared it.
+    /// Effective domain list: the fixed built-in set plus the user's custom additions, de-duplicated.
+    /// The built-ins are never overridden or cleared by the stored list; the stored list only appends.
     pub fn effective_domains(&self) -> Vec<&str> {
-        if self.domains.is_empty() {
-            DEFAULT_AGENT_COMPAT_DOMAINS.to_vec()
-        } else {
-            self.domains.iter().map(String::as_str).collect()
+        let mut seen: Vec<&str> = Vec::new();
+        for raw in BUILTIN_AGENT_COMPAT_DOMAINS.iter().copied().chain(self.domains.iter().map(String::as_str)) {
+            if !seen.contains(&raw) {
+                seen.push(raw);
+            }
         }
+        seen
     }
 }
 
@@ -636,6 +652,24 @@ mod tests {
         assert!(cfg.interface_rewire_enabled());
         assert!(cfg.auto_follow_enabled());
         assert!(cfg.auto_clear_residual_proxy_enabled());
+    }
+
+    #[test]
+    fn effective_compat_domains_are_builtins_plus_custom_without_dupes() {
+        let cfg = LocalEgressConfig::default();
+        // Default: only the fixed built-in set; nothing is stored as a custom addition.
+        assert_eq!(cfg.dns.agent_compat.domains.len(), 0);
+        assert_eq!(cfg.dns.agent_compat.effective_domains().len(), BUILTIN_AGENT_COMPAT_DOMAINS.len());
+
+        let mut with_custom = cfg.clone();
+        with_custom.dns.agent_compat.domains = vec![
+            "+.claude.ai".to_string(), // duplicates a built-in
+            "*.extra-agent.com".to_string(),
+        ];
+        let effective = with_custom.dns.agent_compat.effective_domains();
+        assert!(effective.contains(&"+.x.ai"));
+        assert!(effective.contains(&"*.extra-agent.com"));
+        assert_eq!(effective.iter().filter(|d| **d == "+.claude.ai").count(), 1);
     }
 
     #[test]
