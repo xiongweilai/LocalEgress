@@ -335,6 +335,16 @@ pub fn start_service() -> Result<(), String> {
     }
 }
 
+/// Flush the OS DNS resolver cache after agent-compat settings are applied.
+///
+/// A stale fake-ip for a compat domain can survive the config reload; clearing the resolver cache lets the
+/// verify step read the freshly rendered real public IP. Failure to start `ipconfig.exe` is reported, but a
+/// non-zero exit from the flush itself is not fatal — the cache is advisory only.
+#[tauri::command]
+pub fn flush_dns_cache() -> Result<(), String> {
+    crate::dns::flush_cache()
+}
+
 #[cfg(windows)]
 fn launch_elevated_cli_helper() -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;

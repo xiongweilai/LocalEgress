@@ -14,7 +14,7 @@ import {
   removeUpstreamHistory,
   testUpstream,
 } from "../lib/ipc";
-import { followSentence, formatMillis, formatStamp } from "../lib/derive";
+import { followSentence, formatMillis, formatStamp, shouldSeedDraft } from "../lib/derive";
 import { useI18n } from "../lib/i18n";
 import {
   Dot,
@@ -50,7 +50,7 @@ interface Actions {
     fallbacks: string[];
     autoDetect: boolean;
     autoFollow: boolean;
-  }) => void;
+  }) => Promise<boolean>;
   /** Opens the confirm card for one endpoint; the switch itself is the App's command. */
   onSwitchUpstream: (target: SwitchTarget) => void;
   /** True while `switch_upstream` is pending. */
@@ -96,10 +96,12 @@ export function Upstream({
   const [testing, setTesting] = useState(false);
   const [history, setHistory] = useState<UpstreamHistoryDto | null>(null);
   const [historyError, setHistoryError] = useState("");
+  const [listenersOpen, setListenersOpen] = useState(false);
 
   // The form follows the file until the user types; after that it is theirs until a save re-seeds it.
   useEffect(() => {
-    if (!config || dirty) return;
+    if (!shouldSeedDraft(config, dirty)) return;
+    if (!config) return;
     setKind(config.upstreamKind || "socks5");
     setHost(config.upstreamHost || "127.0.0.1");
     setPort(String(config.upstreamPort || 11808));
@@ -107,10 +109,6 @@ export function Upstream({
     setAutoDetect(config.autoDetect);
     setAutoFollow(config.autoFollow);
   }, [config, dirty]);
-
-  useEffect(() => {
-    if (actions.busy === "") setDirty(false);
-  }, [actions.busy, config]);
 
   useEffect(() => {
     let alive = true;
@@ -138,6 +136,18 @@ export function Upstream({
   );
 
   const touch = () => setDirty(true);
+
+  const onSave = async () => {
+    const ok = await actions.onSaveUpstream({
+      kind,
+      host: host.trim(),
+      port: Number(port),
+      fallbacks,
+      autoDetect,
+      autoFollow,
+    });
+    if (ok) setDirty(false);
+  };
 
   // The ports this product pins are configuration, not constants: the upstream row follows
   // `upstream.port` so a moved endpoint is still labelled "upstream" instead of an unlabelled port.
@@ -286,16 +296,7 @@ export function Upstream({
             </GhostButton>
             <span style={{ flex: 1 }} />
             <PrimaryButton
-              onClick={() =>
-                actions.onSaveUpstream({
-                  kind,
-                  host: host.trim(),
-                  port: Number(port),
-                  fallbacks,
-                  autoDetect,
-                  autoFollow,
-                })
-              }
+              onClick={() => void onSave()}
               disabled={actions.busy !== "" || actions.switching || !actions.ready}
               title={t("up.saveTitle")}
             >
@@ -357,7 +358,8 @@ export function Upstream({
 
       <FeedbackBar feedback={actions.feedback} onDismiss={actions.onDismissFeedback} />
 
-      {/* Detected local proxies */}
+      {/* Detected local proxies: only shown once a probe has run; an empty first paint must not leave a blank card. */}
+      {(proxies !== null || proxyError) ? (
       <section className="card mt-5">
         <div className="section-title">{t("up.localProxy")}</div>
         {proxyError ? (
@@ -421,6 +423,7 @@ export function Upstream({
           )
         ) : null}
       </section>
+      ) : null}
 
       {/* History */}
       <section className="card mt-5">
@@ -496,12 +499,18 @@ export function Upstream({
 
       {/* Listeners */}
       <section className="card mt-5">
-        <div className="flex items-baseline justify-between">
+        <button
+          type="button"
+          onClick={() => setListenersOpen((value) => !value)}
+          aria-expanded={listenersOpen}
+          className="flex w-full items-baseline justify-between"
+        >
           <SectionLabel>{t("up.listeners", { list: pinnedList || "—" })}</SectionLabel>
           <span className="text-[11px] tabular-nums text-faint">
-            {t("common.entries", { n: listeners.length })}
+            {listenersOpen ? "▾" : "▸"} {t("common.entries", { n: listeners.length })}
           </span>
-        </div>
+        </button>
+        {listenersOpen ? (
         <div className="mt-2">
           <div className="grid grid-cols-[64px_1fr_64px_170px_84px] gap-3 px-2 pb-1.5 text-[11px] tracking-[0.04em] text-faint">
             <span>{t("up.colPort")}</span>
@@ -542,6 +551,7 @@ export function Upstream({
             </div>
           ) : null}
         </div>
+        ) : null}
       </section>
     </div>
   );

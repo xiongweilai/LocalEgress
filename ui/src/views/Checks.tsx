@@ -11,11 +11,50 @@ import type {
 } from "../lib/ipc";
 import { formatMillis, formatStamp, logLabel, probeTone } from "../lib/derive";
 import { useI18n } from "../lib/i18n";
-import type { Translate } from "../lib/i18n";
+import type { MessageKey, Translate } from "../lib/i18n";
 import { Dot, GhostButton, SectionLabel } from "../components/Primitives";
 import { ResolveCheck } from "../components/ResolveCheck";
 
 const logNames = ["watcher.log", "guard.log", "upstream-switch.log"];
+
+const LABEL_KEY: Record<string, MessageKey> = {
+  service: "ck.label.service",
+  controller: "ck.label.controller",
+  core: "ck.label.core",
+  tun: "ck.label.tun",
+  upstream: "ck.label.upstream",
+  lease: "ck.label.lease",
+  recovery: "ck.label.recovery",
+  hotspot: "ck.label.hotspot",
+  "agent-compat": "ck.label.agentCompat",
+};
+
+/**
+ * Localize the static status sentence; machine tails (process image, PID, endpoint, lease phase) come
+ * from the machine and are printed as-is.
+ */
+function detailFor(check: CheckDto, t: Translate): string {
+  const raw = check.detail;
+  switch (check.id) {
+    case "controller":
+      return check.state === "ok" ? t("ck.detail.controllerOk") : t("ck.detail.controllerBad");
+    case "core":
+      return raw === "no core process" ? t("ck.detail.coreNone") : raw;
+    case "tun":
+      if (raw === "TUN adapter present") return t("ck.detail.tunOk");
+      if (raw.startsWith("hotspot compatibility")) return t("ck.detail.tunHotspot");
+      if (raw === "TUN adapter missing") return t("ck.detail.tunBad");
+      return raw;
+    case "upstream":
+      return raw === "no active upstream recorded" ? t("ck.detail.upstreamNone") : raw;
+    case "recovery":
+      return raw === "not blocked" ? t("ck.detail.recoveryOk") : raw;
+    case "hotspot":
+      return raw === "off" ? t("ck.detail.hotspotOff") : raw;
+    default:
+      return raw;
+  }
+}
 
 interface ActiveLine {
   label: string;
@@ -111,12 +150,14 @@ export function Checks({
         {checks.map((check) => (
           <div key={check.id} className="reveal flex items-center gap-3 px-2 py-1.5 text-[12.5px]">
             <Dot tone={check.state} size={6} />
-            <span className="w-[92px] shrink-0 text-ink">{check.label}</span>
+            <span className="w-[92px] shrink-0 text-ink">
+              {LABEL_KEY[check.id] ? t(LABEL_KEY[check.id]) : check.label}
+            </span>
             <span className="truncate text-muted" title={check.detail}>
-              {check.detail || "—"}
+              {detailFor(check, t) || "—"}
             </span>
             {check.id === "agent-compat" && check.state === "warn" ? (
-              <GhostButton onClick={onOpenSettings} title={t("set.agentCompat")}>
+              <GhostButton onClick={onOpenSettings} title={t("set.agentCompat")} className="whitespace-nowrap">
                 {t("set.agentCompatEnable")}
               </GhostButton>
             ) : null}
@@ -124,7 +165,11 @@ export function Checks({
         ))}
         {checks.some((item) => item.id === "agent-compat") ? (
           <div className="pl-[108px]">
-            <ResolveCheck domains={config?.agentCompatDomains ?? []} onOpenSettings={onOpenSettings} />
+            <ResolveCheck
+              domains={config?.agentCompatDomains ?? []}
+              onOpenSettings={onOpenSettings}
+              showEnable={false}
+            />
           </div>
         ) : null}
         {checks.length === 0 ? (
@@ -134,7 +179,7 @@ export function Checks({
       </section>
 
       <section className="card mb-5">
-        <div className="flex flex-wrap items-center gap-1">
+        <div className="flex flex-wrap items-center gap-1 whitespace-nowrap">
         <GhostButton onClick={onExport} disabled={exporting} title={t("ck.exportTitle")}>
           {exporting ? t("ck.exporting") : t("ck.export")}
         </GhostButton>
@@ -278,7 +323,7 @@ function LogTail() {
   }, [open, name, load]);
 
   return (
-    <div className="mt-10">
+    <section className="card mt-5">
       <div className="flex items-center gap-1">
         <button
           type="button"
@@ -329,6 +374,6 @@ function LogTail() {
           )}
         </div>
       ) : null}
-    </div>
+    </section>
   );
 }

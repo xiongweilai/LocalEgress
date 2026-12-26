@@ -24,6 +24,7 @@ mod autostart;
 mod clipboard;
 mod commands;
 mod diag_export;
+mod dns;
 mod dto;
 mod metrics_cmd;
 mod probe_cmd;
@@ -210,6 +211,7 @@ fn main() {
             commands::set_admin_autostart,
             commands::reload_configs,
             commands::start_service,
+            commands::flush_dns_cache,
             commands::export_diag,
             commands::request_recovery,
             commands::open_root,

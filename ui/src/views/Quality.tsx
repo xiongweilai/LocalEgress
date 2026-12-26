@@ -73,7 +73,9 @@ export function Quality({ data, error }: { data: QualityDto | null; error: strin
             <div className="py-6 text-[12px] text-faint">{t("q.fewSamples")}</div>
           )}
         </div>
-        <div className="mt-1 text-[11px] leading-5 text-faint">{data?.note ?? ""}</div>
+        <div className="mt-1 text-[11px] leading-5 text-faint">
+          {data ? t("q.note", { s: data.sampleSeconds }) : ""}
+        </div>
       </section>
 
       <section className="card">
@@ -96,8 +98,8 @@ export function Quality({ data, error }: { data: QualityDto | null; error: strin
             >
               <span className="truncate tabular-nums text-ink">{event.start}</span>
               <span className="text-right tabular-nums text-body">{formatSeconds(event.seconds)}</span>
-              <span className="truncate text-[11.5px] text-muted" title={event.reason}>
-                {event.reason || t("q.noReply")}
+              <span className="break-words text-[11.5px] text-muted" title={event.reason}>
+                {reasonLabel(event.reason, t) || t("q.noReply")}
               </span>
             </div>
           ))}
@@ -178,8 +180,15 @@ function colorOf(slot: string): string {
   }
 }
 
-function slotLabel(slot: string, t: Translate): string {
-  switch (slot) {
+/** Common failure phrases are mapped to plain language; anything unusual passes through untouched. */
+function reasonLabel(raw: string, t: Translate): string {
+  if (!raw) return "";
+  if (raw.startsWith("controller did not answer")) return t("q.reason.controllerDown");
+  if (raw.includes("lease is not active")) return t("q.reason.leaseNotActive");
+  return raw;
+}
+
+function slotLabel(slot: string, t: Translate): string {  switch (slot) {
     case "ok":
       return t("q.legendHealthy");
     case "degraded":

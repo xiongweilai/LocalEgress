@@ -178,17 +178,19 @@ export default function App() {
     action: () => Promise<WriteReportDto>,
     after?: () => void,
     onError?: (text: string) => void,
-  ) => {
+  ): Promise<boolean> => {
     setBusyAction(tag);
     try {
       const report = await action();
       setFeedback(feedbackOf(report, t));
       setEpoch((value) => value + 1);
       after?.();
+      return true;
     } catch (err) {
       const text = ipc.errorText(err);
       setFeedback({ tone: "bad", text });
       onError?.(text);
+      return false;
     } finally {
       setBusyAction("");
     }

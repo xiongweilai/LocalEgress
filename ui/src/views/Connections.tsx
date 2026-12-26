@@ -5,7 +5,7 @@ import * as ipc from "../lib/ipc";
 import { formatBytes, formatStamp } from "../lib/derive";
 import { useI18n } from "../lib/i18n";
 import type { MessageKey } from "../lib/i18n";
-import { SearchBox, SectionLabel, Tag } from "../components/Primitives";
+import { SearchBox, Segmented, Tag } from "../components/Primitives";
 import type { Feedback } from "../App";
 
 /**
@@ -64,6 +64,7 @@ export function Connections({
   const [pending, setPending] = useState("");
   const [custom, setCustom] = useState<string[]>([]);
   const [toast, setToast] = useState<Toast | null>(null);
+  const [tab, setTab] = useState<"process" | "detail">("process");
   const toastTimer = useRef<number | null>(null);
 
   const showToast = useCallback((next: Toast) => {
@@ -211,113 +212,117 @@ export function Connections({
       ) : null}
 
       <section className="card mb-5">
-        <div className="flex items-baseline justify-between">
-          <SectionLabel>{t("conn.byProcess")}</SectionLabel>
-          <span className="text-[11px] tabular-nums text-faint">
-            {t("conn.processes", { n: processes.length })}
-          </span>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <Segmented
+            value={tab}
+            options={[
+              { id: "process", label: `${t("conn.byProcess")} · ${processes.length}` },
+              { id: "detail", label: `${t("conn.detail")} · ${rows.length}` },
+            ]}
+            onChange={setTab}
+          />
+          <span className="text-[11px] text-faint">{t("conn.rightClickHint")}</span>
         </div>
-        <div className="mt-1 grid grid-cols-[1fr_88px_88px_64px_76px] gap-3 border-b border-line px-2 pb-2 text-[11px] tracking-[0.04em] text-faint">
-          <span>{t("conn.colProcess")}</span>
-          <span className="text-right">↓</span>
-          <span className="text-right">↑</span>
-          <span className="text-right">{t("conn.colConnections")}</span>
-          <span className="text-right">{t("conn.colProxied")}</span>
-        </div>
-        {processes.map((item) => (
-          <div
-            key={item.process}
-            onContextMenu={openMenu(item.process)}
-            className={[
-              "reveal grid grid-cols-[1fr_88px_88px_64px_76px] items-center gap-3 px-2 py-1.5 text-[12.5px]",
-              pending === basename(item.process) ? "opacity-60" : "",
-            ].join(" ")}
-          >
-            <span className="flex min-w-0 items-center gap-1.5">
-              <span className="truncate text-ink" title={item.process}>
-                {item.process}
-              </span>
-              {hasCustom(item.process) ? (
-                <Tag title={t("conn.pillTitle")}>{t("conn.pill")}</Tag>
-              ) : null}
-            </span>
-            <span className="text-right tabular-nums text-muted">{formatBytes(item.download)}</span>
-            <span className="text-right tabular-nums text-muted">{formatBytes(item.upload)}</span>
-            <span className="text-right tabular-nums text-faint">{item.count}</span>
-            <span className="flex items-center justify-end gap-1.5">
-              {item.proxiedPct >= 100 ? (
-                <Tag tone="info">100%</Tag>
-              ) : item.proxiedPct <= 0 ? (
-                <span className="text-[11.5px] text-faint">{t("conn.direct")}</span>
-              ) : (
-                <span className="text-[11.5px] tabular-nums text-body">{item.proxiedPct}%</span>
-              )}
-            </span>
-          </div>
-        ))}
-        {processes.length === 0 ? (
-          <div className="px-2 py-3 text-[12px] text-faint">
-            {error
-              ? t("conn.controllerUnavailable")
-              : query
-                ? t("conn.noMatchingProcess")
-                : t("conn.noActive")}
-          </div>
-        ) : null}
-      </section>
 
-      <section className="card">
-        <div className="flex items-baseline justify-between">
-          <SectionLabel>{t("conn.detail")}</SectionLabel>
-          <span className="text-[11px] tabular-nums text-faint">
-            {t("conn.rows", { shown: rows.length, total: data?.rows.length ?? 0 })}
-          </span>
-        </div>
-        <div className="mt-1 grid grid-cols-[128px_1fr_104px_92px_80px_72px] gap-3 border-b border-line px-2 pb-2 text-[11px] tracking-[0.04em] text-faint">
-          <span>{t("conn.colProcess")}</span>
-          <span>{t("conn.colTarget")}</span>
-          <span>{t("conn.colRule")}</span>
-          <span>{t("conn.colOutbound")}</span>
-          <span className="text-right">↓</span>
-          <span className="text-right">↑</span>
-        </div>
-        <div className="max-h-[46vh] overflow-y-auto">
-          {rows.map((item, index) => (
-            <div
-              key={`${item.process}:${item.destination}:${index}`}
-              onContextMenu={openMenu(item.process)}
-              className="reveal grid grid-cols-[128px_1fr_104px_92px_80px_72px] items-center gap-3 px-2 py-1.5 text-[12.5px]"
-              title={`${item.destination} · ${item.outbound}`}
-            >
-              <span className="flex min-w-0 items-center gap-1">
-                <span className="truncate text-muted">{item.process}</span>
-                {hasCustom(item.process) ? (
-                  <Tag title={t("conn.pillTitle")}>{t("conn.pill")}</Tag>
-                ) : null}
-              </span>
-              <span className="truncate tabular-nums text-ink">{item.destination}</span>
-              <span className="truncate text-[11.5px] text-faint">{item.rule || "—"}</span>
-              <span className="truncate text-[11.5px]">
-                {item.outbound === "DIRECT" ? (
-                  <span className="text-faint">{t("conn.direct")}</span>
-                ) : item.outbound === "REJECT" ? (
-                  <span className="text-bad">REJECT</span>
-                ) : (
-                  <Tag tone="info" title={t("conn.proxiedTitle", { outbound: item.outbound })}>
-                    {item.outbound}
-                  </Tag>
-                )}
-              </span>
-              <span className="text-right tabular-nums text-muted">{formatBytes(item.download)}</span>
-              <span className="text-right tabular-nums text-faint">{formatBytes(item.upload)}</span>
+        {tab === "process" ? (
+          <>
+            <div className="mt-2 grid grid-cols-[1fr_88px_88px_64px_76px] gap-3 border-b border-line px-2 pb-2 text-[11px] tracking-[0.04em] text-faint">
+              <span>{t("conn.colProcess")}</span>
+              <span className="text-right">↓</span>
+              <span className="text-right">↑</span>
+              <span className="text-right">{t("conn.colConnections")}</span>
+              <span className="text-right">{t("conn.colProxied")}</span>
             </div>
-          ))}
-          {rows.length === 0 ? (
-            <div className="px-2 py-3 text-[12px] text-faint">
-              {query ? t("conn.noMatchingConnection") : t("conn.noDetail")}
+            {processes.map((item) => (
+              <div
+                key={item.process}
+                onContextMenu={openMenu(item.process)}
+                className={[
+                  "reveal grid grid-cols-[1fr_88px_88px_64px_76px] items-center gap-3 px-2 py-1.5 text-[12.5px]",
+                  pending === basename(item.process) ? "opacity-60" : "",
+                ].join(" ")}
+              >
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <span className="truncate text-ink" title={item.process}>
+                    {item.process}
+                  </span>
+                  {hasCustom(item.process) ? (
+                    <Tag title={t("conn.pillTitle")}>{t("conn.pill")}</Tag>
+                  ) : null}
+                </span>
+                <span className="text-right tabular-nums text-muted">{formatBytes(item.download)}</span>
+                <span className="text-right tabular-nums text-muted">{formatBytes(item.upload)}</span>
+                <span className="text-right tabular-nums text-faint">{item.count}</span>
+                <span className="flex items-center justify-end gap-1.5">
+                  {item.proxiedPct >= 100 ? (
+                    <Tag tone="info">100%</Tag>
+                  ) : item.proxiedPct <= 0 ? (
+                    <span className="text-[11.5px] text-faint">{t("conn.direct")}</span>
+                  ) : (
+                    <span className="text-[11.5px] tabular-nums text-body">{item.proxiedPct}%</span>
+                  )}
+                </span>
+              </div>
+            ))}
+            {processes.length === 0 ? (
+              <div className="px-2 py-3 text-[12px] text-faint">
+                {error
+                  ? t("conn.controllerUnavailable")
+                  : query
+                    ? t("conn.noMatchingProcess")
+                    : t("conn.noActive")}
+              </div>
+            ) : null}
+          </>
+        ) : (
+          <>
+            <div className="mt-2 grid grid-cols-[128px_1fr_104px_92px_80px_72px] gap-3 border-b border-line px-2 pb-2 text-[11px] tracking-[0.04em] text-faint">
+              <span>{t("conn.colProcess")}</span>
+              <span>{t("conn.colTarget")}</span>
+              <span>{t("conn.colRule")}</span>
+              <span>{t("conn.colOutbound")}</span>
+              <span className="text-right">↓</span>
+              <span className="text-right">↑</span>
             </div>
-          ) : null}
-        </div>
+            <div className="max-h-[46vh] overflow-y-auto">
+              {rows.map((item, index) => (
+                <div
+                  key={`${item.process}:${item.destination}:${index}`}
+                  onContextMenu={openMenu(item.process)}
+                  className="reveal grid grid-cols-[128px_1fr_104px_92px_80px_72px] items-center gap-3 px-2 py-1.5 text-[12.5px]"
+                  title={`${item.destination} · ${item.outbound}`}
+                >
+                  <span className="flex min-w-0 items-center gap-1">
+                    <span className="truncate text-muted">{item.process}</span>
+                    {hasCustom(item.process) ? (
+                      <Tag title={t("conn.pillTitle")}>{t("conn.pill")}</Tag>
+                    ) : null}
+                  </span>
+                  <span className="truncate tabular-nums text-ink">{item.destination}</span>
+                  <span className="truncate text-[11.5px] text-faint">{item.rule || "—"}</span>
+                  <span className="truncate text-[11.5px]">
+                    {item.outbound === "DIRECT" ? (
+                      <span className="text-faint">{t("conn.direct")}</span>
+                    ) : item.outbound === "REJECT" ? (
+                      <span className="text-bad">REJECT</span>
+                    ) : (
+                      <Tag tone="info" title={t("conn.proxiedTitle", { outbound: item.outbound })}>
+                        {item.outbound}
+                      </Tag>
+                    )}
+                  </span>
+                  <span className="text-right tabular-nums text-muted">{formatBytes(item.download)}</span>
+                  <span className="text-right tabular-nums text-faint">{formatBytes(item.upload)}</span>
+                </div>
+              ))}
+              {rows.length === 0 ? (
+                <div className="px-2 py-3 text-[12px] text-faint">
+                  {query ? t("conn.noMatchingConnection") : t("conn.noDetail")}
+                </div>
+              ) : null}
+            </div>
+          </>
+        )}
       </section>
 
       {menu ? (

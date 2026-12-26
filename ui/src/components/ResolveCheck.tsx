@@ -58,11 +58,14 @@ function verdictText(v: Verdict, t: Translate): string {
 export function ResolveCheck({
   domains,
   onOpenSettings,
+  showEnable = true,
 }: {
   /** Current compat list (raw entries, one per line already split). */
   domains: string[];
   /** When present, the fake-ip verdict offers a shortcut to the settings page to enable compat. */
   onOpenSettings?: () => void;
+  /** Hide the built-in enable button when the host row already carries one (Checks page), so there is only one. */
+  showEnable?: boolean;
 }) {
   const { t } = useI18n();
   const [running, setRunning] = useState(false);
@@ -91,7 +94,7 @@ export function ResolveCheck({
           {running ? <Spinner /> : null}
           {running ? t("ck.verifying") : t("ck.verifyResolve")}
         </GhostButton>
-        {verdict.kind === "fake" && onOpenSettings ? (
+        {verdict.kind === "fake" && onOpenSettings && showEnable ? (
           <GhostButton onClick={onOpenSettings} title={t("set.agentCompat")}>
             {t("set.agentCompatEnable")}
           </GhostButton>

@@ -49,6 +49,7 @@ export function Rules({
   const [data, setData] = useState<RulesDto | null>(null);
   const [rules, setRules] = useState<RuleDto[]>([]);
   const [preview, setPreview] = useState("");
+  const [previewOpen, setPreviewOpen] = useState(false);
   const [error, setError] = useState("");
   const [dirty, setDirty] = useState(false);
 
@@ -134,7 +135,7 @@ export function Rules({
             </span>
           </div>
           <div className="mt-1 truncate text-[11.5px] text-faint" title={data?.configPath}>
-            {t("rules.order", { path: data?.configPath || t("rules.configNotRead") })}
+            {t("rules.orderShort")}
           </div>
         </div>
         <div className="ml-auto flex shrink-0 items-center gap-2">
@@ -256,21 +257,32 @@ export function Rules({
       </section>
 
       <section className="card">
-        <div className="flex items-baseline justify-between">
+        <button
+          type="button"
+          onClick={() => setPreviewOpen((value) => !value)}
+          aria-expanded={previewOpen}
+          className="flex w-full items-baseline justify-between"
+        >
           <SectionLabel>{t("rules.preview")}</SectionLabel>
-          <span className="text-[11px] text-faint">{t("rules.previewHint")}</span>
-        </div>
-        <pre className="mt-2 max-h-[220px] overflow-auto whitespace-pre rounded-xl bg-panel px-4 py-3 font-mono text-[11.5px] leading-5 text-body">
-          {preview}
-        </pre>
-        <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-faint">
-          <Tag tone="neutral">{t("rules.matchTail")}</Tag>
-          <span>
-            {data?.preset === "direct" || data?.preset === "browser-only"
-              ? t("rules.tailDirect")
-              : t("rules.tailProxy")}
+          <span className="text-[11px] text-faint">
+            {previewOpen ? "▾" : "▸"} {t("rules.previewHint")}
           </span>
-        </div>
+        </button>
+        {previewOpen ? (
+          <>
+            <pre className="mt-2 max-h-[220px] overflow-auto whitespace-pre rounded-xl bg-panel px-4 py-3 font-mono text-[11.5px] leading-5 text-body">
+              {preview}
+            </pre>
+            <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-faint">
+              <Tag tone="neutral">{t("rules.matchTail")}</Tag>
+              <span>
+                {data?.preset === "direct" || data?.preset === "browser-only"
+                  ? t("rules.tailDirect")
+                  : t("rules.tailProxy")}
+              </span>
+            </div>
+          </>
+        ) : null}
       </section>
     </div>
   );

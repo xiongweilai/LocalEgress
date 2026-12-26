@@ -31,6 +31,7 @@ export function GhostButton({
   title,
   disabled,
   danger,
+  className = "",
 }: {
   children: ReactNode;
   onClick: () => void;
@@ -38,6 +39,7 @@ export function GhostButton({
   disabled?: boolean;
   /** Weakened red wash for destructive / undo flows. */
   danger?: boolean;
+  className?: string;
 }) {
   return (
     <button
@@ -45,7 +47,7 @@ export function GhostButton({
       title={title}
       onClick={onClick}
       disabled={disabled}
-      className={`btn-ghost ${danger ? "danger" : ""}`}
+      className={`btn-ghost ${danger ? "danger" : ""} ${className}`}
     >
       {children}
     </button>
@@ -393,7 +395,8 @@ export function SeriesChart({
   ceiling?: number;
 }) {
   if (series.length < 2) return null;
-  const peak = Math.max(ceiling ?? 0, ...series.filter((point) => point.present).map((p) => p.value), 1);
+  // Floor the vertical scale at 10 ms: a 0–2 ms flat line must not be stretched into a jagged spike.
+  const peak = Math.max(ceiling ?? 0, ...series.filter((point) => point.present).map((p) => p.value), 10);
   const stepX = 100 / (series.length - 1);
   let drawing = false;
   const segments: string[] = [];

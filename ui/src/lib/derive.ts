@@ -162,6 +162,16 @@ export function serviceIsRunning(service: string): boolean {
 }
 
 /**
+ * Whether the polled config may re-seed the local draft. While the user has unsaved edits (`dirty`), an
+ * arriving config snapshot must NOT overwrite the in-progress draft: the seed only runs on first load,
+ * after discard, or after a successful save. A poll returning a fresh object must not clear the dirty state
+ * or clobber an unfinished edit.
+ */
+export function shouldSeedDraft(config: ConfigDto | null, dirty: boolean): boolean {
+  return config != null && !dirty;
+}
+
+/**
  * Whether an IPv4 address sits in the mihomo fake-ip pool `198.18.0.0/15`
  * (198.18.0.0 – 198.19.255.255). An agent SSRF guard often treats these as internal targets and blocks them.
  */

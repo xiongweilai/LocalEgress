@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { compatTestDomain, egressPath, isFakeIpv4, serviceIsRunning } from "./derive.ts";
+import { compatTestDomain, egressPath, isFakeIpv4, serviceIsRunning, shouldSeedDraft } from "./derive.ts";
 import type { ConfigDto, StatusSnapshot } from "./ipc";
 
 function snapshot(over: Partial<StatusSnapshot>): StatusSnapshot {
@@ -129,4 +129,14 @@ test("compatTestDomain strips wildcards, scheme and port and falls back to claud
   assert.equal(compatTestDomain(["https://chatgpt.com/", "localhost:8080"]), "chatgpt.com");
   assert.equal(compatTestDomain(["  ", ""]), "claude.ai");
   assert.equal(compatTestDomain(undefined), "claude.ai");
+});
+
+test("shouldSeedDraft keeps the local draft while unsaved edits are dirty", () => {
+  // A polled snapshot must not clobber an in-progress edit: dirty draft blocks the seed.
+  assert.ok(!shouldSeedDraft(configuredUpstream, true));
+  // First load / after discard / after save: a present config may re-seed.
+  assert.ok(shouldSeedDraft(configuredUpstream, false));
+  // No snapshot yet: never seed.
+  assert.ok(!shouldSeedDraft(noConfig, false));
+  assert.ok(!shouldSeedDraft(noConfig, true));
 });

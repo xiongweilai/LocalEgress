@@ -134,14 +134,16 @@ html[data-theme="dark"] .toggle-on {
     background: var(--faint);
   }
 
-  /* Keyboard focus ring stays on theme ink. */
+  /* Keyboard focus: a soft clay-tinted ring, not a heavy black outline. The 2px card-colored inner gap
+     keeps the ring off the control's own edge. */
   button:focus-visible,
   a:focus-visible,
+  select:focus-visible,
   [role="menuitem"]:focus-visible,
   [role="switch"]:focus-visible,
   [role="button"]:focus-visible {
     outline: none;
-    box-shadow: 0 0 0 2px var(--ink);
+    box-shadow: 0 0 0 2px var(--card), 0 0 0 3.5px rgba(217, 119, 87, 0.45);
   }
 }
 

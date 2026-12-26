@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import type { ConfigDto } from "../lib/ipc";
 import * as ipc from "../lib/ipc";
-import { presetLabel, presetOptions } from "../lib/derive";
 import { useI18n } from "../lib/i18n";
+import { shouldSeedDraft } from "../lib/derive";
 import {
   Field,
   GhostButton,
@@ -33,7 +33,7 @@ interface Actions {
     logKeep: number;
     agentCompat: boolean;
     agentCompatDomains: string[];
-  }) => void;
+  }) => Promise<boolean>;
   onReload: () => void;
   onDismissFeedback: () => void;
 }
@@ -52,6 +52,8 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
   const [rotateMb, setRotateMb] = useState("10");
   const [keep, setKeep] = useState("3");
   const [dirty, setDirty] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [domainsOpen, setDomainsOpen] = useState(false);
 
   const proxyPolicies = [
     { id: "managed", label: t("set.managed") },
@@ -59,7 +61,8 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
   ];
 
   useEffect(() => {
-    if (!config || dirty) return;
+    if (!shouldSeedDraft(config, dirty)) return;
+    if (!config) return;
     setPreset(config.rulesPreset || "cn-direct");
     setProxyMode(config.proxyMode || "managed");
     setIpv6(config.ipv6);
@@ -73,11 +76,39 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
     setKeep(String(config.logKeep ?? 3));
   }, [config, dirty]);
 
-  useEffect(() => {
-    if (actions.busy === "") setDirty(false);
-  }, [actions.busy, config]);
-
+  // Discard unsaved edits: drop the draft back to the latest config. The seed effect above re-seeds once
+  // `dirty` goes back to false, so a polled config never overwrites an in-progress edit on its own.
   const touch = () => setDirty(true);
+  const discard = () => setDirty(false);
+
+  const savedAgentCompat = config?.agentCompat ?? false;
+  const agentCompatDomains = agentCompatText
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+
+  const onSave = async () => {
+    const ok = await actions.onSaveSettings({
+      preset,
+      proxyMode,
+      ipv6,
+      disableIpv6OnTun,
+      hotspotCompat,
+      hotspotProxyPort: Number(hotspotPort),
+      autoClearResidualProxy: autoClearProxy,
+      logRotateMb: Number(rotateMb),
+      logKeep: Number(keep),
+      agentCompat,
+      agentCompatDomains,
+    });
+    if (!ok) return;
+    setDirty(false);
+    // A stale fake-ip for a compat domain can survive the config reload; clear the resolver cache so the
+    // verify step reads the freshly rendered real public IP. Best-effort: a flush failure is non-fatal.
+    if (agentCompat !== savedAgentCompat) {
+      void ipc.flushDnsCache().catch(() => {});
+    }
+  };
 
   // The admin logon switch, whose state lives in Task Scheduler and never in the config file: opening this
   // view is the one moment `schtasks.exe` is asked, and a change is re-read before it is shown.
@@ -118,7 +149,7 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
   };
 
   return (
-    <div className="mx-auto max-w-[760px]">
+    <div className="mx-auto max-w-[760px] pb-24">
       <div className="mb-4 text-[11px] leading-5 text-faint">
         {t("set.summary", {
           state: config?.present ? t("set.configLoaded") : t("set.configMissing"),
@@ -128,10 +159,7 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
         })}
       </div>
 
-      {/*
-        The language switch comes first: it is the only control on this page that changes what every other
-        control is called, and it applies the moment it is clicked — no save, no reload.
-      */}
+      {/* Common: the settings most people touch, kept to one screen. */}
       <section className="card mb-5">
         <div className="set-group">
           <SectionLabel>{t("set.language")}</SectionLabel>
@@ -146,23 +174,6 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
         </div>
 
         <div className="set-group">
-          <SectionLabel>{t("set.preset")}</SectionLabel>
-          <div className="mt-1 flex flex-wrap items-center gap-3">
-            <Segmented
-              value={preset}
-              options={presetOptions(t)}
-              onChange={(next) => {
-                setPreset(next);
-                touch();
-              }}
-            />
-            <span className="text-[11.5px] text-faint">
-              {t("set.current", { name: presetLabel(config?.rulesPreset ?? "", t) })}
-            </span>
-          </div>
-        </div>
-
-        <div className="set-group mb-0">
           <SectionLabel>{t("set.systemProxy")}</SectionLabel>
           <div className="mt-1 flex flex-wrap items-center gap-3">
             <Segmented
@@ -188,6 +199,26 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
             />
           </div>
         </div>
+
+        <div className="set-group mb-0">
+          <SectionLabel>{t("set.startup")}</SectionLabel>
+          <div className="kv-row mt-1">
+            <div className="min-w-0">
+              <div className="text-[12.5px] text-ink">{t("set.autostart")}</div>
+              <div className="text-[11px] text-faint">{t("set.autostartNote")}</div>
+            </div>
+            <div className="flex shrink-0 items-center gap-2 pt-1">
+              {autostart === null ? <span className="text-[11px] text-faint">{t("set.reading")}</span> : null}
+              <Toggle
+                checked={autostart ?? false}
+                onChange={(next) => void onToggleAutostart(next)}
+                disabled={autostart === null || autostartBusy}
+                label={t("set.autostart")}
+              />
+            </div>
+          </div>
+          {autostartNote ? <div className="mt-1 text-[11px] leading-5 text-faint">{autostartNote}</div> : null}
+        </div>
       </section>
 
       <section className="card mb-5">
@@ -204,160 +235,159 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
             }}
           />
           <div className="mt-2">
-            <div className="text-[11px] text-faint">{t("set.agentCompatDomains")}</div>
-            <textarea
-              value={agentCompatText}
-              disabled={!agentCompat}
-              rows={4}
-              spellCheck={false}
-              onChange={(event) => {
-                setAgentCompatText(event.target.value);
-                touch();
-              }}
-              className={`${monoInputClass} mt-1 w-full resize-y`}
-              placeholder={t("set.agentCompatPlaceholder")}
-            />
-            <div className="mt-1 text-[11px] text-faint">{t("set.agentCompatHonestNote")}</div>
-            <ResolveCheck
-              domains={agentCompatText.split("\n").map((entry) => entry.trim()).filter(Boolean)}
-            />
+            <ResolveCheck domains={agentCompatDomains} />
+            <button
+              type="button"
+              onClick={() => setDomainsOpen((value) => !value)}
+              aria-expanded={domainsOpen}
+              className="mt-2 flex items-center gap-1.5 text-[11.5px] text-faint hover:text-ink"
+            >
+              <span>{domainsOpen ? "▾" : "▸"}</span>
+              {t("set.domainsCollapsed", { n: agentCompatDomains.length })}
+            </button>
+            {domainsOpen ? (
+              <div className="mt-1">
+                <div className="text-[11px] text-faint">{t("set.agentCompatDomains")}</div>
+                <textarea
+                  value={agentCompatText}
+                  disabled={!agentCompat}
+                  rows={4}
+                  spellCheck={false}
+                  onChange={(event) => {
+                    setAgentCompatText(event.target.value);
+                    touch();
+                  }}
+                  className={`${monoInputClass} mt-1 w-full resize-y`}
+                  placeholder={t("set.agentCompatPlaceholder")}
+                />
+                <div className="mt-1 text-[11px] text-faint">{t("set.agentCompatHonestNote")}</div>
+              </div>
+            ) : null}
           </div>
         </div>
       </section>
 
+      {/* Advanced: rarely touched, collapsed by default to keep the common area one screen. */}
       <section className="card mb-5">
-        <SectionLabel>{t("set.startup")}</SectionLabel>
-        <div className="kv-row mt-1">
-          <div className="min-w-0">
-            <div className="text-[12.5px] text-ink">{t("set.autostart")}</div>
-            <div className="text-[11px] text-faint">{t("set.autostartNote")}</div>
-          </div>
-          <div className="flex shrink-0 items-center gap-2 pt-1">
-            {autostart === null ? <span className="text-[11px] text-faint">{t("set.reading")}</span> : null}
-            <Toggle
-              checked={autostart ?? false}
-              onChange={(next) => void onToggleAutostart(next)}
-              disabled={autostart === null || autostartBusy}
-              label={t("set.autostart")}
-            />
-          </div>
-        </div>
-        {autostartNote ? <div className="mt-1 text-[11px] leading-5 text-faint">{autostartNote}</div> : null}
-      </section>
-
-      <section className="card mb-5">
-        <SectionLabel>{t("set.ipv6")}</SectionLabel>
-        <div className="mt-1">
-          <Row
-            title={t("set.ipv6Mihomo")}
-            note={t("set.ipv6MihomoNote")}
-            checked={ipv6}
-            disabled={!actions.ready}
-            onChange={(next) => {
-              setIpv6(next);
-              touch();
-            }}
-          />
-          <Row
-            title={t("set.ipv6Tun")}
-            note={t("set.ipv6TunNote")}
-            checked={disableIpv6OnTun}
-            disabled={!actions.ready}
-            onChange={(next) => {
-              setDisableIpv6OnTun(next);
-              touch();
-            }}
-          />
-        </div>
-      </section>
-
-      <section className="card mb-5">
-        <SectionLabel>{t("set.hotspot")}</SectionLabel>
-        <div className="mt-1">
-          <Row
-            title={t("set.hotspotEnable")}
-            note={t("set.hotspotNote")}
-            checked={hotspotCompat}
-            disabled={!actions.ready}
-            onChange={(next) => {
-              setHotspotCompat(next);
-              touch();
-            }}
-          />
-          <div className="mt-1 flex items-center gap-3 py-[3px]">
-            <span className="w-[168px] shrink-0 text-[12.5px] leading-5 text-ink">{t("set.hotspotPort")}</span>
-            <input
-              value={hotspotPort}
-              onChange={(event) => {
-                setHotspotPort(event.target.value);
-                touch();
-              }}
-              className={`${monoInputClass} max-w-[120px]`}
-              inputMode="numeric"
-            />
-            <span className="shrink-0 whitespace-nowrap text-[11px] text-faint">{t("set.hotspotBound")}</span>
-          </div>
-        </div>
-      </section>
-
-      <section className="card mb-5">
-        <SectionLabel>{t("set.logs")}</SectionLabel>
-        <div className="mt-1 grid grid-cols-[160px_160px] gap-8">
-          <Field label={t("set.logSize")} hint={t("set.logSizeHint")}>
-            <input
-              value={rotateMb}
-              onChange={(event) => {
-                setRotateMb(event.target.value);
-                touch();
-              }}
-              className={monoInputClass}
-              inputMode="numeric"
-            />
-          </Field>
-          <Field label={t("set.logKeep")} hint={t("set.logKeepHint")}>
-            <input
-              value={keep}
-              onChange={(event) => {
-                setKeep(event.target.value);
-                touch();
-              }}
-              className={monoInputClass}
-              inputMode="numeric"
-            />
-          </Field>
-        </div>
-      </section>
-
-      <div className="flex flex-wrap items-center gap-1">
-        <PrimaryButton
-          onClick={() =>
-            actions.onSaveSettings({
-              preset,
-              proxyMode,
-              ipv6,
-              disableIpv6OnTun,
-              hotspotCompat,
-              hotspotProxyPort: Number(hotspotPort),
-              autoClearResidualProxy: autoClearProxy,
-              logRotateMb: Number(rotateMb),
-              logKeep: Number(keep),
-              agentCompat,
-              agentCompatDomains: agentCompatText
-                .split("\n")
-                .map((line) => line.trim())
-                .filter((line) => line.length > 0),
-            })
-          }
-          disabled={actions.busy !== "" || !actions.ready}
-          title={t("set.saveTitle")}
+        <button
+          type="button"
+          onClick={() => setAdvancedOpen((value) => !value)}
+          aria-expanded={advancedOpen}
+          className="flex w-full items-center justify-between"
         >
-          {actions.busy === "settings" ? t("common.saving") : t("common.save")}
-        </PrimaryButton>
-        <GhostButton onClick={actions.onReload} disabled={actions.busy !== "" || !actions.ready} title={t("set.reloadTitle")}>
-          {actions.busy === "reload" ? t("set.reloading") : t("set.reload")}
-        </GhostButton>
-        {dirty ? <span className="ml-1 text-[11px] text-warn">{t("common.unsaved")}</span> : null}
-      </div>
+          <SectionLabel>{t("set.advancedTitle")}</SectionLabel>
+          <span className="text-[11px] text-faint">{advancedOpen ? "▾" : "▸"}</span>
+        </button>
+        {advancedOpen ? (
+          <div className="mt-3">
+            <div className="set-group">
+              <SectionLabel>{t("set.ipv6")}</SectionLabel>
+              <div className="mt-1">
+                <Row
+                  title={t("set.ipv6Mihomo")}
+                  note={t("set.ipv6MihomoNote")}
+                  checked={ipv6}
+                  disabled={!actions.ready}
+                  onChange={(next) => {
+                    setIpv6(next);
+                    touch();
+                  }}
+                />
+                <Row
+                  title={t("set.ipv6Tun")}
+                  note={t("set.ipv6TunNote")}
+                  checked={disableIpv6OnTun}
+                  disabled={!actions.ready}
+                  onChange={(next) => {
+                    setDisableIpv6OnTun(next);
+                    touch();
+                  }}
+                />
+              </div>
+            </div>
+
+            <div className="set-group">
+              <SectionLabel>{t("set.hotspot")}</SectionLabel>
+              <div className="mt-1">
+                <Row
+                  title={t("set.hotspotEnable")}
+                  note={t("set.hotspotNote")}
+                  checked={hotspotCompat}
+                  disabled={!actions.ready}
+                  onChange={(next) => {
+                    setHotspotCompat(next);
+                    touch();
+                  }}
+                />
+                <div className="mt-1 flex items-center gap-3 py-[3px]">
+                  <span className="w-[168px] shrink-0 text-[12.5px] leading-5 text-ink">{t("set.hotspotPort")}</span>
+                  <input
+                    value={hotspotPort}
+                    onChange={(event) => {
+                      setHotspotPort(event.target.value);
+                      touch();
+                    }}
+                    className={`${monoInputClass} max-w-[120px]`}
+                    inputMode="numeric"
+                  />
+                  <span className="shrink-0 whitespace-nowrap text-[11px] text-faint">{t("set.hotspotBound")}</span>
+                </div>
+              </div>
+            </div>
+
+            <div className="set-group mb-0">
+              <SectionLabel>{t("set.logs")}</SectionLabel>
+              <div className="mt-1 grid grid-cols-[160px_160px] gap-8">
+                <Field label={t("set.logSize")} hint={t("set.logSizeHint")}>
+                  <input
+                    value={rotateMb}
+                    onChange={(event) => {
+                      setRotateMb(event.target.value);
+                      touch();
+                    }}
+                    className={monoInputClass}
+                    inputMode="numeric"
+                  />
+                </Field>
+                <Field label={t("set.logKeep")} hint={t("set.logKeepHint")}>
+                  <input
+                    value={keep}
+                    onChange={(event) => {
+                      setKeep(event.target.value);
+                      touch();
+                    }}
+                    className={monoInputClass}
+                    inputMode="numeric"
+                  />
+                </Field>
+              </div>
+              <div className="mt-3">
+                <GhostButton onClick={actions.onReload} disabled={actions.busy !== "" || !actions.ready} title={t("set.reloadTitle")}>
+                  {actions.busy === "reload" ? t("set.reloading") : t("set.reload")}
+                </GhostButton>
+              </div>
+            </div>
+          </div>
+        ) : null}
+      </section>
+
+      {/* Floating save bar: once a draft exists, the save action stays reachable at the viewport bottom,
+          instead of requiring a scroll to the end of the page. */}
+      {dirty ? (
+        <div className="fixed bottom-4 left-1/2 z-40 flex -translate-x-1/2 flex-wrap items-center gap-2 rounded-2xl border border-line bg-card px-4 py-2.5 shadow-lg">
+          <span className="mr-1 whitespace-nowrap text-[11.5px] text-warn">{t("set.unsavedBar")}</span>
+          <GhostButton onClick={discard} disabled={actions.busy !== ""} title={t("set.discardTitle")}>
+            {t("common.cancel")}
+          </GhostButton>
+          <PrimaryButton
+            onClick={() => void onSave()}
+            disabled={actions.busy !== "" || !actions.ready}
+            title={t("set.saveTitle")}
+          >
+            {actions.busy === "settings" ? t("common.saving") : t("set.saveApply")}
+          </PrimaryButton>
+        </div>
+      ) : null}
 
       <FeedbackBar feedback={actions.feedback} onDismiss={actions.onDismissFeedback} />
     </div>
