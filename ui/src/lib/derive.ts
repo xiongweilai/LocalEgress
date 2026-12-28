@@ -104,14 +104,29 @@ export function standbyTone<T extends Tone | "unknown">(id: string, tone: T, sta
  * T2.1 (option b): in standby the old recovery entry **is** the patch chain. This returns the item that chain
  * would offer — j4.1 for the IPv6 leak, j4.3 for the dead proxy residue — and `""` when there is nothing this
  * build can patch, which the window must say instead of offering a button that does nothing.
+ *
+ * `v6Tunnel` is the core's own reading (`config.ipv6`): 2.3.1 field, 07:43, showed why it has to gate j4.1.
+ * The takeover started a v4-only tunnel, the re-check still read `p2 leak`, and the service honestly rolled the
+ * patch back — after deleting and recreating the shared `Meta` adapter. Offering that button for a leak the
+ * tunnel cannot carry is a loop that costs the user's other VPN adapter every time it is clicked.
  */
-export function standbyPatch(audit: AuditStatus | null | undefined): string {
+export function standbyPatch(audit: AuditStatus | null | undefined, v6Tunnel = false): string {
   const leaks = new Set(
     (audit?.last?.probes ?? []).filter((probe) => probe.verdict === "leak").map((probe) => probe.probe),
   );
-  if (leaks.has("p2")) return "j4.1";
+  if (leaks.has("p2") && v6Tunnel) return "j4.1";
   if (leaks.has("p6")) return "j4.3";
   return "";
+}
+
+/** True when the only thing the patch chain would have offered was j4.1 and the tunnel cannot carry v6. */
+export function standbyPatchCannotCarryV6(
+  audit: AuditStatus | null | undefined,
+  v6Tunnel: boolean,
+): boolean {
+  if (v6Tunnel) return false;
+  const leaks = (audit?.last?.probes ?? []).filter((probe) => probe.verdict === "leak");
+  return leaks.some((probe) => probe.probe === "p2") && !leaks.some((probe) => probe.probe === "p6");
 }
 
 /** T3.2: the recorded first sighting of a leak row, matched on the evidence it displays. */

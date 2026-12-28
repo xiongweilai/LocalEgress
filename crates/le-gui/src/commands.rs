@@ -671,7 +671,7 @@ pub fn request_recovery(state: State<'_, AppState>) -> Result<RecoveryDto, Strin
     // Same shape the C# build wrote: two camelCase fields, nothing naming a resource.
     let body = serde_json::json!({
         "requestedAt": requested_at,
-        "requestedBy": "LocalEgress window",
+        "requestedBy": "gui",
     });
     let text = serde_json::to_string_pretty(&body).map_err(|err| err.to_string())?;
     atomic_write(&path, text.as_bytes()).map_err(|err| err.to_string())?;
@@ -715,7 +715,7 @@ pub fn request_patch(state: State<'_, AppState>, item: String) -> Result<Recover
         serde_json::json!({
             "item": item,
             "requestedAt": requested_at,
-            "requestedBy": "LocalEgress window",
+            "requestedBy": "gui",
             "note": if cleared.is_empty() { String::new() } else { format!("cleared {cleared}") },
         }),
     )
@@ -729,7 +729,9 @@ fn write_request(paths: &AppPaths, name: &str, body: serde_json::Value) -> Resul
         object.insert("requestedAt".to_string(), serde_json::Value::String(requested_at.clone()));
         object.insert(
             "requestedBy".to_string(),
-            serde_json::Value::String("LocalEgress window".to_string()),
+            // The declared word for "the desktop window asked" (R5 step 3 expects `by=gui`); a prose value
+            // made the service log `patch-enter … by=LocalEgress window`, which reads as an unknown actor.
+            serde_json::Value::String("gui".to_string()),
         );
     }
     let text = serde_json::to_string_pretty(&body).map_err(|err| err.to_string())?;

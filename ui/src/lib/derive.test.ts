@@ -26,6 +26,7 @@ import {
   auditStandby,
   standbyTone,
   standbyPatch,
+  standbyPatchCannotCarryV6,
   knownLeakOf,
   webrtcLeakSentence,
 } from "./derive.ts";
@@ -541,9 +542,17 @@ test("a standby row loses its red and keeps its place", () => {
 test("the standby entry is the patch chain or nothing, never a spawn", () => {
   // A report with no leak offers nothing to patch.
   assert.equal(standbyPatch(withAudit({ state: "leak-found" }).audit), "");
-  // A p2 leak has a real fix in this build: j4.1.
+  // A p2 leak has a real fix in this build — j4.1 — but only when the tunnel itself carries v6. 2.3.1 field,
+  // 07:43: with `ipv6=false` the takeover started, re-checked, read the same leak and rolled back.
   assert.equal(
     standbyPatch({ ...withAudit({ state: "leak-found" }).audit, last: report({ probes: [probe("p2", "leak")] }) }),
+    "",
+  );
+  assert.equal(
+    standbyPatch(
+      { ...withAudit({ state: "leak-found" }).audit, last: report({ probes: [probe("p2", "leak")] }) },
+      true,
+    ),
     "j4.1",
   );
   // A p6 leak is j4.3; a p3-only leak has no fixer here, so the button must say so instead of doing nothing.
@@ -555,6 +564,19 @@ test("the standby entry is the patch chain or nothing, never a spawn", () => {
     standbyPatch({ ...withAudit({ state: "leak-found" }).audit, last: report({ probes: [probe("p3", "leak")] }) }),
     "",
   );
+});
+
+test("a v6 leak the tunnel cannot carry says why instead of offering a loop", () => {
+  const v6Leak = { ...withAudit({ state: "leak-found" }).audit, last: report({ probes: [probe("p2", "leak")] }) };
+  assert.equal(standbyPatchCannotCarryV6(v6Leak, false), true);
+  // Once the tunnel carries v6 there is nothing to explain — the entry is offered again.
+  assert.equal(standbyPatchCannotCarryV6(v6Leak, true), false);
+  // A p6 leak has its own fixer, so the v6 sentence must not pre-empt j4.3.
+  const residue = { ...withAudit({ state: "leak-found" }).audit, last: report({ probes: [probe("p6", "leak")] }) };
+  assert.equal(standbyPatchCannotCarryV6(residue, false), false);
+  // No p2 leak at all, no v6 sentence.
+  const clean = { ...withAudit({ state: "leak-found" }).audit, last: report({ probes: [probe("p3", "leak")] }) };
+  assert.equal(standbyPatchCannotCarryV6(clean, false), false);
 });
 
 test("a known leak is matched on the evidence it displays, and a new one is not", () => {

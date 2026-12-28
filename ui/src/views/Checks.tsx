@@ -17,6 +17,7 @@ import {
   logLabel,
   probeTone,
   standbyPatch,
+  standbyPatchCannotCarryV6,
   standbyTone,
 } from "../lib/derive";
 import { useI18n } from "../lib/i18n";
@@ -124,7 +125,11 @@ export function Checks({
   // armed on the first click and applied on the second, so one button still never means two things.
   const [armedPatch, setArmedPatch] = useState("");
   const standby = auditStandby(snapshot?.status ?? null);
-  const standbyItem = standbyPatch(snapshot?.status?.audit ?? null);
+  // A v4-only tunnel cannot clear a v6 leak: offering j4.1 for it means "take over, re-check, roll back" — the
+  // 2.3.1 field showed exactly that, at the cost of the shared Meta adapter. `config.ipv6` decides.
+  const v6Tunnel = config?.ipv6 ?? false;
+  const standbyItem = standbyPatch(snapshot?.status?.audit ?? null, v6Tunnel);
+  const cannotCarryV6 = standbyPatchCannotCarryV6(snapshot?.status?.audit ?? null, v6Tunnel);
 
   const applyStandbyPatch = async (item: string) => {
     setArmedPatch("");
@@ -248,10 +253,10 @@ export function Checks({
                   <GhostButton
                     onClick={() => undefined}
                     disabled
-                    title={t("ck.standbyNoPatchTitle")}
+                    title={t(cannotCarryV6 ? "ck.standbyV6NoPatchTitle" : "ck.standbyNoPatchTitle")}
                     className="whitespace-nowrap"
                   >
-                    {t("ck.standbyNoPatch")}
+                    {t(cannotCarryV6 ? "ck.standbyV6NoPatch" : "ck.standbyNoPatch")}
                   </GhostButton>
                 )
               ) : check.id === "tun" && check.state === "bad" ? (
@@ -270,7 +275,9 @@ export function Checks({
             ) : null}
             {check.id === "tun" && standby ? (
               <div className="pb-1.5 pl-[108px] text-[11px] leading-snug text-faint">
-                {standbyItem ? t("ck.standbyPatchHint") : t("ck.standbyNoPatchTitle")}
+                {standbyItem
+                  ? t("ck.standbyPatchHint")
+                  : t(cannotCarryV6 ? "ck.standbyV6NoPatchTitle" : "ck.standbyNoPatchTitle")}
               </div>
             ) : null}
           </div>
