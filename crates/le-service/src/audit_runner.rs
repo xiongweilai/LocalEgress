@@ -292,9 +292,12 @@ impl<'a> Probes<'a> {
             }
         }
         let millis = elapsed(started);
-        let path = self.path();
+        // T1.1 (2.3.1 field, 07:42): the row said `path=upstream-socks5` next to a reading that went direct —
+        // the path word has to describe where the echo was **read**, which is the direct half. Resolution
+        // still goes through the upstream, and `sources=…` already names that.
+        let path = "direct-v6".to_string();
         let evidence = format!(
-            "echo={};local={};sources={};path=direct-v6",
+            "echo={};local={};sources={}",
             join(&echoed, ","),
             join(&local, ","),
             join(&per_source, ";")
