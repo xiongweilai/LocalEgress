@@ -10,6 +10,7 @@ import type {
 } from "../lib/ipc";
 import {
   auditGold,
+  auditStandby,
   countryTag,
   egressAdapter,
   egressPath,
@@ -93,12 +94,16 @@ export function Overview({
   const rate = useRate(connections);
 
   // Self-help gate: show the start button only when the service is stopped (or transitional) and the controller
-  // is not answering. A `recovery-required` service keeps its own recovery entry, so the button does not
-  // compete with it. Once the snapshot reports Running, the button disappears.
+  // is not answering. A `recovery-required` service keeps its own recovery entry, and a standby audit has no
+  // core by design — neither gets a button that would only fight the audit.
   const running = serviceIsRunning(status?.service ?? "");
   const startingService = actions.busy === "service";
+  const standby = auditStandby(status);
   const serviceDown =
-    present && status?.service !== "recovery-required" && (!running || status?.controller === false);
+    present &&
+    !standby &&
+    status?.service !== "recovery-required" &&
+    (!running || status?.controller === false);
 
   // Capsule third state: gold "connected" only when genuinely healthy — the service's own end-to-end verdict,
   // or an audit that finished, passed seven probes and has not expired. In standby there is no TUN to ask,
@@ -275,14 +280,16 @@ export function Overview({
           </span>
           <span className="flex-1" />
           <span className="text-[11px] text-faint">
-            {connectionsError
-              ? t("ov.controllerUnavailable", { error: connectionsError })
-              : connections
-                ? t("ov.activeConnections", {
-                    n: connections.active,
-                    at: formatStamp(connections.checkedAt),
-                  })
-                : t("ov.sampling")}
+            {standby
+              ? t("ov.standbyNoController")
+              : connectionsError
+                ? t("ov.controllerUnavailable", { error: connectionsError })
+                : connections
+                  ? t("ov.activeConnections", {
+                      n: connections.active,
+                      at: formatStamp(connections.checkedAt),
+                    })
+                  : t("ov.sampling")}
           </span>
         </div>
 
