@@ -243,10 +243,15 @@ impl<'a> Probes<'a> {
 
     fn p2(&self) -> ProbeResult {
         let started = Instant::now();
-        let local: Vec<String> = netinfo::public_ipv6()
-            .into_iter()
-            .map(|(_, address, prefix)| netinfo::prefix64(IpAddr::V6(address), prefix))
-            .collect();
+        // One `/64` per subscriber network: a temporary address and a stable one on the same adapter are the
+        // same leak, and the evidence line should not print the same prefix twice under two lengths.
+        let mut local: Vec<String> = Vec::new();
+        for (_, address, _prefix) in netinfo::public_ipv6() {
+            let prefix = netinfo::prefix64(IpAddr::V6(address), 64);
+            if !local.contains(&prefix) {
+                local.push(prefix);
+            }
+        }
         let mut echoed: Vec<String> = Vec::new();
         let mut answered = false;
         // T1.1: one entry per source, kept even when it failed — a single `failed=` blob used to clip the

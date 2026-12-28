@@ -18,7 +18,7 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST,
     IP_ADAPTER_ADDRESSES_LH, IP_ADAPTER_DNS_SERVER_ADDRESS_XP,
 };
-use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_IN6, SOCKADDR_IN};
+use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN6, SOCKADDR_IN};
 
 use super::{from_wide, ipv4_from_network_order, WinError};
 
@@ -63,7 +63,11 @@ pub fn snapshot() -> Result<(Vec<LocalAddress>, Vec<(String, IpAddr)>), WinError
         // SAFETY: the buffer is valid for `units * 8` bytes and `size` is its true length.
         let code = unsafe {
             GetAdaptersAddresses(
-                AF_INET as u32,
+                // 2.3.1 field fix: this asked `AF_INET`, so the walk returned IPv4 unicast only and
+                // `public_ipv6()` was empty on every machine. P2 then read `local=-` and reported `pass`
+                // over a live `2409:…` leak ("nothing to leak" when the answer was "looked in the wrong
+                // family"). AF_UNSPEC is what both operands need.
+                AF_UNSPEC as u32,
                 flags,
                 std::ptr::null(),
                 buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
@@ -213,5 +217,16 @@ mod tests {
         // A machine may have no network at all, so only the call itself is asserted to work.
         let (addresses, _) = snapshot().expect("GetAdaptersAddresses");
         assert!(addresses.iter().any(|item| item.address.is_loopback()), "{addresses:?}");
+    }
+
+    #[test]
+    fn the_walk_covers_both_address_families() {
+        // Windows always reports a v6 loopback/ link-local on some adapter, so a walk that only returns IPv4
+        // means the family filter is wrong again — that exact bug made P2 read `local=-` in 2.3.1.
+        let (addresses, _) = snapshot().expect("GetAdaptersAddresses");
+        assert!(
+            addresses.iter().any(|item| item.address.is_ipv6()),
+            "AF_UNSPEC must include IPv6 unicast addresses: {addresses:?}"
+        );
     }
 }
