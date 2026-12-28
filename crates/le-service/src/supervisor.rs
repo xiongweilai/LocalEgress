@@ -244,6 +244,9 @@ impl Supervisor {
         // behaviour this milestone replaces. The audit goes first; a core is only spawned when the user has
         // asked for a takeover (patch j4.1) or when the audit is switched off in the config.
         let mut audit = AuditRuntime::new();
+        // T3.2: the leak book is loaded before the first check, so a leak the machine has carried since the
+        // previous boot still reads as "known since <that time>", not as a fresh finding.
+        audit.load_known(paths.known_leaks_file());
         let startup = if settings.audit.is_enabled() {
             let base = status.clone();
             let publish_audit = |state: &le_core::audit::AuditStatus| {
@@ -415,14 +418,28 @@ impl Supervisor {
 
             // 2. A recovery request is consumed exactly once, whether or not it can be honoured.
             if let Some(request) = take_recovery_request(&paths.recovery_request_file()) {
-                if settings.audit.is_enabled()
-                    && core.is_none()
-                    && status.audit.state_enum() != Some(le_core::audit::AuditState::LeakFound)
-                {
-                    // In standby there is no core to recover; starting one here would be an unasked-for
-                    // takeover, which is exactly what J1 forbids. The button that means "take over" is j4.1.
+                if settings.audit.is_enabled() && core.is_none() && status.audit.is_active() {
+                    // T2.1 (2.3.1, option b): in standby this entry **is** the patch chain, never a spawn. 2.3.0
+                    // let a `leak-found` state fall through to a core start, so one button carried two
+                    // meanings: "recover the tunnel" in an audit-off install, "take over against J1" in a
+                    // standby one. The window now shows the补位 button instead; this line is the safety net
+                    // for a request written by an older window.
+                    let patchable = status.audit.patchable();
+                    let patchable_word = if patchable.is_empty() { "none".to_string() } else { patchable.join(",") };
+                    logs.watcher
+                        .write_line(&evidence::line(
+                            "recovery",
+                            &[
+                                ("phase", "redirect"),
+                                ("reason", "audit-standby"),
+                                ("audit-state", &audit_state_word(&status)),
+                                ("patchable", &patchable_word),
+                                ("requested-by", if request.requested_by.is_empty() { "unknown" } else { &request.requested_by }),
+                            ],
+                        ))
+                        .ok();
                     logs.guard(
-                        "recovery requested while the audit holds the machine in standby; nothing to recover, request consumed",
+                        "recovery requested while the audit holds the machine in standby; nothing was spawned — the audit's patch entry is the only takeover",
                     );
                     continue;
                 }
@@ -431,6 +448,18 @@ impl Supervisor {
                     if request.requested_by.is_empty() { "unknown" } else { &request.requested_by },
                     if request.requested_at.is_empty() { "unknown" } else { &request.requested_at }
                 ));
+                // T2.4: the audit's state when the recovery began, so "what did the table say before the
+                // takeover" is recoverable from the log alone.
+                logs.watcher
+                    .write_line(&evidence::line(
+                        "recovery",
+                        &[
+                            ("phase", "enter"),
+                            ("audit-state", &audit_state_word(&status)),
+                            ("audit-tier", &audit_tier_word(&status)),
+                        ],
+                    ))
+                    .ok();
                 status.recovery_requested_at = request.requested_at.clone();
                 if let Some(mut old) = core.take() {
                     let pid = old.pid();
@@ -509,8 +538,31 @@ impl Supervisor {
                     status.recovery_blocked = false;
                     status.recovery_blocked_reason.clear();
                     logs.guard("recovery finished: controller answered and the TUN adapter is up");
+                    // T2.4: the traffic path changed (a tunnel now carries it), so the table measured without
+                    // one is no longer evidence about this machine. Say so, and ask for a re-check under the
+                    // new path instead of leaving the old result standing.
+                    logs.watcher
+                        .write_line(&evidence::line(
+                            "recovery",
+                            &[("phase", "exit"), ("result", "ok"), ("reexamine", "recovery-recheck")],
+                        ))
+                        .ok();
+                    audit.request_recheck("recovery-took-over", &logs.watcher);
                 } else if core.is_some() {
                     ledger.tun(TunPhase::NotServing, "verify-failed", &logs.watcher);
+                    logs.watcher
+                        .write_line(&evidence::line(
+                            "recovery",
+                            &[("phase", "exit"), ("result", "failed"), ("detail", "verify-failed")],
+                        ))
+                        .ok();
+                } else {
+                    logs.watcher
+                        .write_line(&evidence::line(
+                            "recovery",
+                            &[("phase", "exit"), ("result", "failed"), ("detail", "no-core")],
+                        ))
+                        .ok();
                 }
                 last_tun_fail = (status.service == TUN_START_FAILED).then(Instant::now);
             }
@@ -1177,6 +1229,7 @@ impl Supervisor {
 
         // Nothing is accepted as healthy before the settle window ends, and the adapter — however healthy it
         // looks — only counts when it is not the one that was already on the machine before the spawn.
+        let verified_from = Instant::now();
         let deadline = Instant::now() + TUN_SETTLE;
         let healthy_at = Instant::now() + TUN_LOG_SETTLE;
         let mut last_core_tun: Option<bool> = None;
@@ -1259,13 +1312,32 @@ impl Supervisor {
             Some(false) => "tun.enable=false".to_string(),
             None => "controller /configs unreachable".to_string(),
         };
+        // T2.3: the timeout is written with every operand of the decision — this is the line the field needed
+        // and did not have (2.3.0 logged `tun-state … reason=verify-failed` and nothing else). `tun.enable`'s
+        // own reading, the adapter the table shows, whether it is the pre-spawn one, and how long it waited.
+        let waited = verified_from.elapsed().as_millis();
+        let observed = adapter::find_by_name(&tun_name).ok().flatten();
+        let adapter_word = match &observed {
+            Some(info) if same_tunnel(tun_baseline.as_ref(), &TunnelId::of(info)) => format!("same-as-baseline:if{}", info.if_index),
+            Some(info) => format!("if{}", info.if_index),
+            None => "absent".to_string(),
+        };
+        let up_word = observed.as_ref().map_or("-", |info| if info.is_up { "true" } else { "false" });
+        let ipv4_word = match observed.as_ref().and_then(|info| info.ipv4) {
+            Some(ipv4) => ipv4.to_string(),
+            None => "-".to_string(),
+        };
         note(
             "failed",
             &[
                 ("reason", "not-serving"),
                 ("core-tun", &tun_word),
+                ("adapter", &adapter_word),
+                ("up", up_word),
+                ("ipv4", &ipv4_word),
                 ("baseline", if tun_baseline.is_some() { "present" } else { "none" }),
                 ("healed", if tun_healed { "1" } else { "0" }),
+                ("waited", &format!("{waited}ms")),
             ],
         );
         let reason = match adapter::find_by_name(&tun_name) {
@@ -2115,6 +2187,26 @@ fn take_recovery_request(path: &Path) -> Option<RecoveryRequest> {
         eprintln!("le-service: could not consume {}: {err}", path.display());
     }
     Some(request)
+}
+
+/// The audit's state word for an evidence line: `none` when the audit is off, what the table says otherwise.
+fn audit_state_word(status: &StatusSnapshot) -> String {
+    if status.audit.state.trim().is_empty() {
+        "none".to_string()
+    } else {
+        status.audit.state.clone()
+    }
+}
+
+/// The last report's tier for an evidence line, `none` before the first report.
+fn audit_tier_word(status: &StatusSnapshot) -> String {
+    status
+        .audit
+        .last
+        .as_ref()
+        .and_then(|report| report.tier)
+        .map_or("none", |tier| tier.as_str())
+        .to_string()
 }
 
 fn sleep_unless_stopped(total: Duration, stop: &AtomicBool) {

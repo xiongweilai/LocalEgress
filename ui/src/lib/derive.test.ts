@@ -23,6 +23,11 @@ import {
   headline,
   recoveryOutcome,
   verdictTone,
+  auditStandby,
+  standbyTone,
+  standbyPatch,
+  knownLeakOf,
+  webrtcLeakSentence,
 } from "./derive.ts";
 import type { AuditReport, ConfigDto, ProbeResult, StatusSnapshot } from "./ipc";
 import type { Translate } from "./i18n";
@@ -65,6 +70,7 @@ function snapshot(over: Partial<StatusSnapshot>): StatusSnapshot {
       patchNote: "",
       message: "",
       last: null,
+      knownLeaks: [],
     },
     ...over,
   };
@@ -393,6 +399,7 @@ function withAudit(over: Partial<StatusSnapshot["audit"]>): StatusSnapshot {
       patchNote: "",
       message: "",
       last: report(),
+      knownLeaks: [],
       ...over,
     },
   });
@@ -500,4 +507,75 @@ test("headline defers to the audit while it is active", () => {
     "upstream",
   );
   assert.equal(broken.text, "head.tunStartFailed");
+});
+
+// ---------------------------------------------------------------------------
+// T2/T3 (2.3.1) — standby projection, one-meaning recovery entry, known leaks
+// ---------------------------------------------------------------------------
+
+test("standby is the audit holding the machine, not a broken tunnel", () => {
+  // Running, audit active, no adapter: standby. The field snapshot looked exactly like this and the old
+  // table painted it red.
+  assert.ok(auditStandby(withAudit({ state: "leak-found" })));
+  assert.ok(auditStandby(withAudit({ state: "checking", phase: "waiting-upstream" })));
+  // A tunnel exists: the audit is not standing by any more.
+  assert.ok(!auditStandby({ ...withAudit({ state: "passed" }), adapter: true }));
+  // A real failed takeover stays a failure, never "expected".
+  assert.ok(!auditStandby({ ...withAudit({ state: "leak-found" }), service: TUN_START_FAILED }));
+  // No audit block at all (audit off): nothing to project.
+  assert.ok(!auditStandby(snapshot({})));
+});
+
+test("a standby row loses its red and keeps its place", () => {
+  // T2.2: controller/core/tun/recovery are expected blanks while standing by…
+  for (const id of ["controller", "core", "tun", "recovery"]) {
+    assert.equal(standbyTone(id, "bad", true), "idle", id);
+  }
+  // …and every other row keeps its honest tone.
+  assert.equal(standbyTone("upstream", "bad", true), "bad");
+  assert.equal(standbyTone("agent-compat", "warn", true), "warn");
+  // Outside standby nothing is rewritten.
+  assert.equal(standbyTone("tun", "bad", false), "bad");
+});
+
+test("the standby entry is the patch chain or nothing, never a spawn", () => {
+  // A report with no leak offers nothing to patch.
+  assert.equal(standbyPatch(withAudit({ state: "leak-found" }).audit), "");
+  // A p2 leak has a real fix in this build: j4.1.
+  assert.equal(
+    standbyPatch({ ...withAudit({ state: "leak-found" }).audit, last: report({ probes: [probe("p2", "leak")] }) }),
+    "j4.1",
+  );
+  // A p6 leak is j4.3; a p3-only leak has no fixer here, so the button must say so instead of doing nothing.
+  assert.equal(
+    standbyPatch({ ...withAudit({ state: "leak-found" }).audit, last: report({ probes: [probe("p6", "leak")] }) }),
+    "j4.3",
+  );
+  assert.equal(
+    standbyPatch({ ...withAudit({ state: "leak-found" }).audit, last: report({ probes: [probe("p3", "leak")] }) }),
+    "",
+  );
+});
+
+test("a known leak is matched on the evidence it displays, and a new one is not", () => {
+  const p5 = probe("p5", "leak", { evidence: "public=1.2.3.4;exit=5.6.7.8", reason: "exit-mismatch" });
+  const audit = {
+    ...withAudit({ state: "leak-found" }).audit,
+    knownLeaks: [
+      { probe: "p5", fingerprint: "p5|exit-mismatch|public=1.2.3.4;exit=5.6.7.8", evidence: "public=1.2.3.4;exit=5.6.7.8", firstSeen: "2026-12-29 06:17:00" },
+    ],
+  };
+  assert.deepEqual(knownLeakOf(audit, p5), { firstSeen: "2026-12-29 06:17:00" });
+  // A different reading of the same probe is not the known one.
+  const other = probe("p5", "leak", { evidence: "public=1.2.3.9;exit=5.6.7.8", reason: "exit-mismatch" });
+  assert.equal(knownLeakOf(audit, other), null);
+});
+
+test("the WebRTC leak is said as a consequence, with both addresses", () => {
+  const t = ((key: string, vars?: Record<string, string | number>) =>
+    vars ? `${key}#${vars.public}/${vars.exit}` : key) as unknown as Translate;
+  assert.equal(
+    webrtcLeakSentence("public=1.2.3.4;exit=5.6.7.8;reason=exit-mismatch path=direct-udp", t),
+    "audit.p5Note#1.2.3.4/5.6.7.8",
+  );
 });

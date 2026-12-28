@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2.3.0"
+version = "2.3.1"
 edition = "2021"
 rust-version = "1.80"
 
@@ -46,6 +46,6 @@ windows = { version = "0.62", features = [
 ] }
 # Loopback HTTP client for the mihomo controller. Chosen over WinHTTP: pure Rust, no unsafe FFI,
 # and the agent is built with proxy(None) so no system or environment proxy is ever consulted.
-ureq = { version = "3", default-features = false, features = ["json"] }
+ureq = { version = "3", default-features = false, features = ["json", "rustls", "socks-proxy"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 le-core = { path = "crates/le-core" }

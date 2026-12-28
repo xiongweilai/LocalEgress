@@ -490,6 +490,7 @@ function emptyStatus(): StatusSnapshot {
       patchNote: "",
       message: "",
       last: null,
+      knownLeaks: [],
     },
   };
 }

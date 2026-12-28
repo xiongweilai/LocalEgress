@@ -85,6 +85,19 @@ export interface AuditStatus {
   patchNote: string;
   message: string;
   last: AuditReport | null;
+  /** T3.2: leaks seen before with the same fingerprint, persisted across restarts (`data/known-leaks.json`). */
+  knownLeaks: KnownLeak[];
+}
+
+/** T3.2: one leak already recorded, so a daily repeat is not dressed up as a new finding. */
+export interface KnownLeak {
+  probe: string;
+  /** `<probe>|<reason>|<evidence>`: the same token the probe row carries. */
+  fingerprint: string;
+  /** The evidence as first seen; the window matches its rows on this because it is the text they display. */
+  evidence: string;
+  /** Local stamp of the first report that carried it. */
+  firstSeen: string;
 }
 
 export interface SnapshotDto {

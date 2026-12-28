@@ -418,6 +418,9 @@ pub struct AuditStatus {
     pub patch_note: String,
     pub message: String,
     pub last: Option<AuditReport>,
+    /// T3.2: leaks already seen with the same fingerprint, oldest first. Persisted in `data/known-leaks.json`,
+    /// so "first seen" survives restarts; a leak absent from this list is a new finding.
+    pub known_leaks: Vec<KnownLeak>,
 }
 
 impl AuditStatus {
@@ -598,6 +601,56 @@ pub fn fake_ip_verdict(resolved: Option<&str>) -> Verdict {
             } else {
                 Verdict::Pass
             }
+        }
+    }
+}
+
+/// P7's rule, stated over the two facts the probe actually has (T1.3, 2.3.1).
+///
+/// * no answer from any sampled domain → `untested` (`resolve-failed`): nothing was measured
+/// * any IPv4 answer inside `198.18.0.0/15` → `leak`: the agent will be handed a fake address
+/// * any answer at all, none of them fake → `pass`: a real public address (IPv4 **or** IPv6) is the reading
+///
+/// 2.3.0 collapsed "answered with IPv6" into "did not resolve", which is the self-contradiction T1.3 names:
+/// evidence showing two real addresses next to `reason=resolve-failed`.
+pub fn p7_verdict(answered: bool, fake: Option<&str>) -> Verdict {
+    if !answered {
+        return Verdict::Untested;
+    }
+    match fake {
+        Some(address) if is_fake_ip(address) => Verdict::Leak,
+        _ => Verdict::Pass,
+    }
+}
+
+/// T3.2: one leak that has been seen before. Keyed by probe **and** the evidence fingerprint, so a new variant
+/// of the same leak keeps its own "first seen" while the daily repeat of yesterday's reading does not read as
+/// news.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct KnownLeak {
+    /// `p2` … `p7`.
+    pub probe: String,
+    /// `<probe>|<reason>|<evidence>`: the exact token the probe line carries.
+    pub fingerprint: String,
+    /// The evidence as first seen; the window matches the row on this because it is the text it displays.
+    pub evidence: String,
+    /// Local stamp of the report that first carried it. Persisted, so a restart does not reset it.
+    pub first_seen: String,
+}
+
+impl KnownLeak {
+    /// The fingerprint of one leaking probe: probe, reason and readings, verbatim.
+    pub fn fingerprint_of(result: &ProbeResult) -> String {
+        format!("{}|{}|{}", result.probe.id(), result.reason, result.evidence)
+    }
+
+    pub fn of(result: &ProbeResult, first_seen: &str) -> Self {
+        Self {
+            probe: result.probe.id().to_string(),
+            fingerprint: Self::fingerprint_of(result),
+            evidence: result.evidence.clone(),
+            first_seen: first_seen.to_string(),
         }
     }
 }
@@ -887,6 +940,31 @@ mod tests {
         assert_eq!(fake_ip_verdict(Some("198.18.0.7")), Verdict::Leak);
         assert_eq!(fake_ip_verdict(Some("104.18.32.7")), Verdict::Pass);
         assert_eq!(fake_ip_verdict(None), Verdict::Untested);
+    }
+
+    #[test]
+    fn p7_reads_any_answer_and_only_a_fake_ip_leaks() {
+        // The 2.3.1 field case: compat off, two domains answering real IPv6 (`2607:6bc0::10`). A clean
+        // reading, not `untested`.
+        assert_eq!(p7_verdict(true, None), Verdict::Pass);
+        // A fake-IP answer is the leak, whatever the switch says — the reason word differs, not the verdict.
+        assert_eq!(p7_verdict(true, Some("198.18.0.7")), Verdict::Leak);
+        // No answer at all is the only "could not measure".
+        assert_eq!(p7_verdict(false, None), Verdict::Untested);
+    }
+
+    #[test]
+    fn a_known_leak_is_keyed_by_probe_and_evidence() {
+        let first = ProbeResult::leak(ProbeId::P5, "exit-mismatch", "public=1.2.3.4;exit=5.6.7.8", 30, "direct-udp");
+        let same = ProbeResult::leak(ProbeId::P5, "exit-mismatch", "public=1.2.3.4;exit=5.6.7.8", 44, "direct-udp");
+        let other = ProbeResult::leak(ProbeId::P5, "exit-mismatch", "public=1.2.3.9;exit=5.6.7.8", 30, "direct-udp");
+        let known = KnownLeak::of(&first, "2026-12-29 06:17:00");
+        assert_eq!(known.probe, "p5");
+        assert_eq!(known.first_seen, "2026-12-29 06:17:00");
+        // Same probe, same readings, different timing: the same leak.
+        assert_eq!(KnownLeak::fingerprint_of(&first), KnownLeak::fingerprint_of(&same));
+        // A changed reading is a new variant with its own first-seen.
+        assert_ne!(KnownLeak::fingerprint_of(&first), KnownLeak::fingerprint_of(&other));
     }
 
     #[test]

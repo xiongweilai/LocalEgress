@@ -2,6 +2,79 @@
 
 The Rust + Tauri line. The legacy C# 1.1.7 client lives on the `legacy-csharp` branch and is not listed here.
 
+## 2.3.1 — 2026-12-29
+
+**After the first real-machine run of 2.3.0: the probes measure again, standby stops looking broken, and a known
+WebRTC leak stops reading like news.** (整改施工包二 T1–T5; merge and tags stay frozen.)
+
+### Fixed — probes (T1)
+
+- **P2 asks IPv6 echo services over HTTPS** (`v6.ident.me`, `api6.ipify.org`, `ipv6.icanhazip.com`). Every
+  plain-HTTP endpoint used in 2.3.0 answers `301` to `https://…`, so the probe was reading a redirect page —
+  the field evidence showed `response_could_not_be_parsed:_response_h` on all three. The TLS path is
+  `probe::fetch_https_via_proxy` (`socks5h`, so the exit resolves the name); plain-HTTP probes keep their
+  hand-written socket.
+- **P2 resolves by DoH and reads direct.** The local resolver answers these three names with `198.18.0.0/15`
+  stubs, so neither a by-name connect nor a by-name socks5h request can reach an echo (field: every source
+  `transport:io-unexpected-end-of-fi`). 2.3.1 fetches the AAAA records over DoH **through the upstream**
+  (`dns.google/resolve`, `probe::resolve_aaaa_via_doh`) and then connects **directly to that address** with the
+  name kept in SNI/`Host:` (`probe::fetch_https_pinned`). Asked through the upstream, an echo could only ever
+  return the exit address — a `pass` by construction; read direct, an answer in the machine's own `/64` is the
+  v6 leak this probe exists to find. Evidence now carries `path=direct-v6`. Verified on the dev machine
+  (2026-12-29): `ipv6.icanhazip.com` and `v6.ident.me` both answer `2409:8a50:4a4:4880:…`, i.e. P2 correctly
+  reads `leak` while the core keeps `ip.ipv6=false`.
+- **The payload parser reads IPv6**: a bare `2607:…`, a bracketed `[…]`, or the first literal in a one-line
+  prose answer. HTML is tagged `payload:html` and never mined. 2.3.0 accepted IPv4 only, which is why a correct
+  IPv6 echo was reported as unparseable.
+- **P4 has a region ladder**: the key site's redirect first, then `www.cloudflare.com/cdn-cgi/trace` (`loc=`)
+  and `ipinfo.io/country` over HTTPS through the upstream. Modern Google answers `200`, so the old single
+  operand left P4 permanently `untested(region-not-exposed)`. A region no source reports still stays
+  `untested`; the P1 exit country is never substituted for a P4 reading.
+- **P7 judges on any answer**: any resolved address counts, only a `198.18.0.0/15` answer is a leak, and only
+  "no answer at all" is `untested(resolve-failed)`. 2.3.0 kept the first **IPv4** address only, so the field
+  sample (`claude.ai`/`anthropic.com` → `2607:6bc0::10`) was reported as unresolvable next to its own two
+  addresses. Rule: `audit::p7_verdict`.
+- **Evidence keeps a whole word per source**: `sources=host=addr;host=payload:html;…` replaces a clipped blob;
+  failures are structured tokens (`timeout`, `http-301`, `payload:html`, `transport:…`).
+
+### Fixed — standby and recovery (T2)
+
+- **One button, one meaning.** In standby the TUN row's entry is the audit's patch chain (`补位接管` → j4.1 /
+  j4.3, or `nothing to patch while standing by`), never a core start; a stale `recovery-request.json` is logged
+  as `recovery phase=redirect reason=audit-standby patchable=…` and consumed. 2.3.0 let `leak-found` fall
+  through to a spawn, so the same button meant "re-heal" or "take over".
+- **The old check table follows the audit**: while standing by, controller / core / TUN / recovery read
+  `audit standby: …` in the neutral tone. Only `tun-start-failed` (something spawned and failed) stays red.
+- **A failed verify carries its operands**: `verify result=failed reason=not-serving core-tun=… adapter=…
+  up=… ipv4=… baseline=… healed=… waited=…ms` — 2.3.0 logged `tun-state … reason=verify-failed` and nothing else.
+- **A recovery is written against the audit**: `recovery phase=enter audit-state=… audit-tier=…`, then
+  `phase=exit result=…`; a successful takeover asks for `trigger=recovery` because a table measured without a
+  tunnel is no longer evidence about this machine.
+
+### Fixed — logs and known leaks (T1.4, T3)
+
+- **Log files are UTF-8 with a BOM on creation.** The bytes were always UTF-8; PowerShell 5.1 read the BOM-less
+  file as ANSI, so `以太网` displayed as `浠ュお缃?`. One BOM per file, never on append.
+- **Known vs new leaks**: each report's leaks are stored in `data/known-leaks.json` keyed by
+  `<probe>|<reason>|<evidence>`; a repeat is labelled `known, not patched · first seen <time>` and a new reading
+  keeps `new`. `status.audit.knownLeaks` publishes the book; a restart does not reset it.
+- **P5 is told in a sentence**: the WebRTC row now says what the two addresses mean (UDP goes out without the
+  tunnel; a page can read the carrier address, not the exit), not just `exit-mismatch`.
+
+### Changed
+
+- Version 2.3.1 across the workspace and `scripts/package.ps1`.
+- `docs/upstream-audit.md` documents the 2.3.0→2.3.1 source/rule changes, the failure tokens, the log encoding,
+  the known-leak book, the standby recovery semantics and the verify failure fields.
+- `docs/雷霆检查-2.3.1-WebRTC补位提案.md` registers the three UDP mechanisms (into the TUN / blocked / browser
+  hint) with cost and rollback — **proposal only, zero implementation**.
+- `docs/雷霆检查-2.3.0-规格修订注.md` gained the P2/P4/P7 revision notes.
+
+### Not changed
+
+- P5's verdict and evidence format: this build tells, it does not patch UDP (J4.5 / T3.1).
+- Merge to `main`, tags and release: still frozen pending the T-package review and the six-step R5 run.
+
 ## 2.3.0 — 2026-12-29
 
 **The service stops guessing: it now inspects the upstream before it takes the machine over.**

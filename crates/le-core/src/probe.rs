@@ -3,9 +3,12 @@
 //!
 //! Two rules shape this module:
 //!
-//! 1. **No proxy library, no TLS, no extra dependency.** The upstream is a SOCKS5 port on loopback, so a
-//!    hand-written SOCKS5 greeting is smaller and easier to audit than a proxy crate — and `ureq` here is
-//!    built without TLS (`default-features = false`), which keeps the dependency tree the same as R1.
+//! 1. **No proxy library on the plain-HTTP path, and one bounded TLS path (2.3.1).** The upstream is a SOCKS5
+//!    port on loopback, so a hand-written SOCKS5 greeting is smaller and easier to audit than a proxy crate.
+//!    2.3.0 was built without TLS, which made every IPv6 echo service answer `301` to `https://…` over plain
+//!    HTTP; P2 then read the redirect page as "could not be parsed" (`response-html`). [`fetch_https_via_proxy`]
+//!    is the one TLS consumer: `ureq`'s rustls client, pointed at the same loopback upstream, used only by the
+//!    probes whose services no longer speak plain HTTP (P2's IPv6 echoes, P4's region echo).
 //! 2. **A failure is remembered, not retried.** "Refresh IP" is a user action; a broken upstream must not turn
 //!    the overview into a request loop against a third-party service, so a failed probe is cached for
 //!    [`NEGATIVE_TTL`] (contract-adjacent: 30 minutes) and reported as a stale error instead.
@@ -125,8 +128,12 @@ impl std::error::Error for ProbeError {}
 // payload parsing
 // ---------------------------------------------------------------------------
 
-/// `{"status":"success","countryCode":"SG","query":"1.2.3.4"}` → `IpProbe`, and a bare `1.2.3.4`
-/// (what `ifconfig.me` style services return) as well. Anything else is `None`.
+/// `{"status":"success","countryCode":"SG","query":"1.2.3.4"}` → `IpProbe`, and a bare address
+/// (what `ifconfig.me` style services return, IPv4 **or** IPv6) as well. Anything else is `None`.
+///
+/// 2.3.1 (T1.1): this used to accept IPv4 only, so an IPv6 echo service that answered correctly was reported
+/// as "could not be parsed". Every IPv6-only host therefore was permanently `untested` even though the
+/// answer was sitting in the body.
 pub fn parse_payload(text: &str) -> Option<IpProbe> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -141,7 +148,7 @@ pub fn parse_payload(text: &str) -> Option<IpProbe> {
             .iter()
             .find_map(|key| value.get(*key).and_then(|v| v.as_str()))
             .map(str::trim)?;
-        if !is_ipv4(ip) {
+        if !is_ip_literal(ip) {
             return None;
         }
         let country = ["countryCode", "country_code", "country"]
@@ -153,15 +160,40 @@ pub fn parse_payload(text: &str) -> Option<IpProbe> {
         return Some(IpProbe::new(ip, country));
     }
     let first = trimmed.lines().next()?.trim();
-    if is_ipv4(first) {
-        return Some(IpProbe::new(first, ""));
+    if is_ip_literal(first) {
+        return Some(IpProbe::new(unbracket(first), ""));
     }
-    // Prose: `current IP: 1.2.3.4  from: China Hunan Changsha  Telecom`. The address is the first dotted quad anywhere
-    // in the first line; everything after it is a region string we do not try to interpret.
+    // Prose: `current IP: 1.2.3.4  from: China Hunan Changsha  Telecom`. The address is the first dotted quad
+    // (or, for an IPv6 echo that answers in prose, the first colon-grouped literal) anywhere in the first
+    // line; everything after it is a region string we do not try to interpret.
     if let Some(ip) = first_ipv4(first) {
         return Some(IpProbe::new(ip, ""));
     }
+    if let Some(ip) = first_ipv6(first) {
+        return Some(IpProbe::new(ip, ""));
+    }
     None
+}
+
+/// A stable, body-free tag for an unparseable reply, so evidence lines carry a whole word instead of the
+/// head of an HTML page (`response_could_not_be_parsed:_response_h` was the 2.3.0 field defect).
+pub fn payload_tag(body: &str) -> &'static str {
+    let trimmed = body.trim_start();
+    if trimmed.is_empty() {
+        return "empty";
+    }
+    let lower: String = trimmed.chars().take(16).collect::<String>().to_ascii_lowercase();
+    if lower.starts_with('<') || lower.starts_with("<!doctype") {
+        // A redirect page or a challenge page: recognised, never mined for an address. Extracting a literal
+        // out of arbitrary markup has no reliable rule (the page may quote its own IPv6 address), so the
+        // honest answer is the tag itself and `untested` stays visible.
+        return "html";
+    }
+    "unparsed"
+}
+
+fn payload_error(body: &str) -> ProbeError {
+    ProbeError::Payload(payload_tag(body).to_string())
 }
 
 /// The first `a.b.c.d` token in `text`, punctuation-stripped on both sides.
@@ -190,6 +222,77 @@ fn first_ipv4(text: &str) -> Option<&str> {
 
 fn is_ipv4(text: &str) -> bool {
     text.parse::<std::net::Ipv4Addr>().is_ok()
+}
+
+fn is_ipv6(text: &str) -> bool {
+    unbracket(text).parse::<std::net::Ipv6Addr>().is_ok()
+}
+
+fn is_ip_literal(text: &str) -> bool {
+    is_ipv4(text) || is_ipv6(text)
+}
+
+/// `[2001:db8::1]` → `2001:db8::1`; an address is never shown with URL brackets.
+fn unbracket(text: &str) -> &str {
+    let trimmed = text.trim();
+    let stripped = trimmed.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')).unwrap_or(trimmed);
+    stripped
+}
+
+/// The first colon-grouped IPv6 literal in `text`, punctuation-stripped.
+///
+/// A token scan, not a regex: candidate runs of `0-9a-fA-F:.` are tried as an address. A time stamp
+/// (`12:30:45`) and a CSS colour (`#fff`) never parse as IPv6, so they fall through.
+fn first_ipv6(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    while start < bytes.len() {
+        if !(bytes[start].is_ascii_hexdigit() || bytes[start] == b':') {
+            start += 1;
+            continue;
+        }
+        let mut end = start;
+        while end < bytes.len()
+            && (bytes[end].is_ascii_hexdigit() || bytes[end] == b':' || bytes[end] == b'.')
+        {
+            end += 1;
+        }
+        let candidate = text[start..end].trim_matches(':');
+        if candidate.contains(':') && is_ipv6(candidate) {
+            return Some(candidate);
+        }
+        start = end.max(start + 1);
+    }
+    None
+}
+
+/// A short, body-free failure word for an evidence line: `timeout`, `http-301`, `payload:html`,
+/// `transport:connect-refused`. Never a payload, never truncated mid-word.
+pub fn failure_code(err: &ProbeError) -> String {
+    match err {
+        ProbeError::Timeout => "timeout".to_string(),
+        ProbeError::Transport(detail) => format!("transport:{}", token(detail)),
+        ProbeError::Status(code) => format!("http-{code}"),
+        ProbeError::Payload(tag) => format!("payload:{tag}"),
+        ProbeError::Socks(detail) => format!("socks:{}", token(detail)),
+    }
+}
+
+/// The first few words of a socket/error message, hyphenated: enough to tell a refusal from a timeout.
+fn token(text: &str) -> String {
+    let clipped: String = text.chars().take(24).collect();
+    let mut out = String::with_capacity(clipped.len());
+    let mut last_dash = false;
+    for ch in clipped.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            last_dash = false;
+        } else if !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    out.trim_matches('-').to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -232,7 +335,7 @@ pub fn fetch_direct(endpoint: &Endpoint, timeout: Duration) -> Result<IpProbe, P
     if status != 200 {
         return Err(ProbeError::Status(status));
     }
-    parse_payload(&text).ok_or_else(|| ProbeError::Payload(summarise(&text)))
+    parse_payload(&text).ok_or_else(|| payload_error(&text))
 }
 
 /// Try each endpoint in order; the first usable answer wins. The last error is returned only if every
@@ -258,17 +361,6 @@ fn map_ureq_error(err: &ureq::Error) -> ProbeError {
     }
 }
 
-/// First line of an unparseable body, cut short: enough to recognise, never a whole page.
-fn summarise(text: &str) -> String {
-    let line = text.lines().next().unwrap_or("").trim();
-    let clipped: String = line.chars().take(80).collect();
-    if clipped.is_empty() {
-        "empty response".to_string()
-    } else {
-        clipped
-    }
-}
-
 // ---------------------------------------------------------------------------
 // SOCKS5 probe
 // ---------------------------------------------------------------------------
@@ -286,7 +378,7 @@ pub fn fetch_via_socks5(
     let deadline = Instant::now() + timeout;
     let stream = socks5_connect(proxy, &endpoint.host, endpoint.port, deadline)?;
     let body = http_get_over(stream, endpoint, deadline)?;
-    parse_payload(&body).ok_or_else(|| ProbeError::Payload(summarise(&body)))
+    parse_payload(&body).ok_or_else(|| payload_error(&body))
 }
 
 /// Ask the address service through an **HTTP** upstream: open a `CONNECT` tunnel, then send the plain GET
@@ -302,7 +394,219 @@ pub fn fetch_via_http_proxy(
     let deadline = Instant::now() + timeout;
     let stream = http_connect(proxy, endpoint, deadline)?;
     let body = http_get_over(stream, endpoint, deadline)?;
-    parse_payload(&body).ok_or_else(|| ProbeError::Payload(summarise(&body)))
+    parse_payload(&body).ok_or_else(|| payload_error(&body))
+}
+
+/// Ask an **HTTPS** service through the same upstream. 2.3.1 (T1.1): the IPv6 echo services answer `301` to
+/// `https://…` over plain HTTP, and reading that redirect page was the whole of P2's field failure. Only the
+/// probes whose service no longer speaks plain HTTP use this path; every other probe keeps its hand-written
+/// plain-HTTP socket.
+///
+/// SOCKS5 uses the `socks5h` dialect so the **exit** resolves the name: asking the local stub to resolve would
+/// measure the Chinese resolver instead of the tunnel.
+pub fn fetch_https_via_proxy(
+    kind: UpstreamKind,
+    proxy: SocketAddr,
+    endpoint: &Endpoint,
+    timeout: Duration,
+) -> Result<IpProbe, ProbeError> {
+    let text = fetch_https_text_via_proxy(kind, proxy, endpoint, timeout)?;
+    parse_payload(&text).ok_or_else(|| payload_error(&text))
+}
+
+/// The raw body of one HTTPS reading **directly**, with no upstream: what a site sees from this machine.
+pub fn fetch_https_text_direct(endpoint: &Endpoint, timeout: Duration) -> Result<String, ProbeError> {
+    if timeout.is_zero() {
+        return Err(ProbeError::Timeout);
+    }
+    let agent = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .timeout_global(Some(timeout))
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .max_idle_connections(0)
+            .max_idle_connections_per_host(0)
+            .build(),
+    );
+    let url = format!("https://{}{}", endpoint.authority(), endpoint.path);
+    let mut response = agent
+        .get(&url)
+        .header("Connection", "close")
+        .call()
+        .map_err(|err| map_ureq_error(&err))?;
+    let status = response.status().as_u16();
+    let text = response
+        .body_mut()
+        .with_config()
+        .limit(MAX_BODY as u64)
+        .read_to_string()
+        .map_err(|err| ProbeError::Transport(err.to_string()))?;
+    if status != 200 {
+        return Err(ProbeError::Status(status));
+    }
+    Ok(text)
+}
+
+/// One address read through an HTTPS echo, directly.
+pub fn fetch_https_direct(endpoint: &Endpoint, timeout: Duration) -> Result<IpProbe, ProbeError> {
+    let text = fetch_https_text_direct(endpoint, timeout)?;
+    parse_payload(&text).ok_or_else(|| payload_error(&text))
+}
+
+/// One HTTPS reading **directly to a pinned address**: the name stays in SNI and `Host:`, the connection goes
+/// to `address`. 2.3.1 (T1.1): this machine's resolver answers these names with `198.18.0.0/15` stubs, so a
+/// by-name direct connect can never reach an IPv6 echo. Pinning the address keeps the certificate check honest
+/// (the name is still the one in the URL) while making the reading possible at all.
+pub fn fetch_https_pinned(
+    endpoint: &Endpoint,
+    address: std::net::IpAddr,
+    timeout: Duration,
+) -> Result<IpProbe, ProbeError> {
+    if timeout.is_zero() {
+        return Err(ProbeError::Timeout);
+    }
+    let agent = ureq::Agent::with_parts(
+        ureq::Agent::config_builder()
+            .timeout_global(Some(timeout))
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .max_idle_connections(0)
+            .max_idle_connections_per_host(0)
+            .build(),
+        ureq::unversioned::transport::DefaultConnector::default(),
+        PinnedResolver { host: endpoint.host.clone(), address },
+    );
+    let url = format!("https://{}{}", endpoint.authority(), endpoint.path);
+    let mut response = agent
+        .get(&url)
+        .header("Connection", "close")
+        .call()
+        .map_err(|err| map_ureq_error(&err))?;
+    let status = response.status().as_u16();
+    let text = response
+        .body_mut()
+        .with_config()
+        .limit(MAX_BODY as u64)
+        .read_to_string()
+        .map_err(|err| ProbeError::Transport(err.to_string()))?;
+    if status != 200 {
+        return Err(ProbeError::Status(status));
+    }
+    parse_payload(&text).ok_or_else(|| payload_error(&text))
+}
+
+/// Answers one name with one fixed address. Anything else falls back to the system lookup, so an unexpected
+/// redirect cannot silently reuse the pin.
+#[derive(Debug)]
+struct PinnedResolver {
+    host: String,
+    address: std::net::IpAddr,
+}
+
+impl ureq::unversioned::resolver::Resolver for PinnedResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        if !uri.host().is_some_and(|host| host.eq_ignore_ascii_case(&self.host)) {
+            return ureq::unversioned::resolver::DefaultResolver::default().resolve(uri, config, timeout);
+        }
+        let port = uri.port_u16().unwrap_or(443);
+        let mut addrs = ureq::unversioned::resolver::Resolver::empty(self);
+        addrs.push(std::net::SocketAddr::new(self.address, port));
+        Ok(addrs)
+    }
+}
+
+/// The AAAA records for `host`, answered by **DoH through the upstream**: the local resolver is exactly what P2
+/// cannot trust (it stubs these names). `dns.google` is used because it answers the same JSON to a plain GET
+/// with no `Accept` negotiation.
+pub fn resolve_aaaa_via_doh(
+    kind: UpstreamKind,
+    proxy: SocketAddr,
+    host: &str,
+    timeout: Duration,
+) -> Result<Vec<std::net::IpAddr>, ProbeError> {
+    let path = format!("/resolve?name={host}&type=AAAA");
+    let endpoint = Endpoint::new("dns.google", 443, &path);
+    let text = fetch_https_text_via_proxy(kind, proxy, &endpoint, timeout)?;
+    aaaa_from_doh_json(&text)
+}
+
+/// The AAAA answers in one `dns.google/resolve` body. Split out so the sample test can read a real body
+/// without a network.
+pub fn aaaa_from_doh_json(text: &str) -> Result<Vec<std::net::IpAddr>, ProbeError> {
+    let json: serde_json::Value =
+        serde_json::from_str(text).map_err(|err| ProbeError::Payload(err.to_string()))?;
+    let status = json.get("Status").and_then(|value| value.as_u64()).unwrap_or(0);
+    if status != 0 {
+        return Err(ProbeError::Payload(format!("doh-status:{status}")));
+    }
+    let mut out: Vec<std::net::IpAddr> = Vec::new();
+    for answer in json.get("Answer").and_then(|value| value.as_array()).into_iter().flatten() {
+        if answer.get("type").and_then(|value| value.as_u64()) != Some(28) {
+            continue;
+        }
+        if let Some(data) = answer.get("data").and_then(|value| value.as_str()) {
+            if let Ok(address) = data.trim().parse::<std::net::IpAddr>() {
+                if address.is_ipv6() && !out.contains(&address) {
+                    out.push(address);
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err(ProbeError::Payload("doh-no-aaaa".to_string()));
+    }
+    Ok(out)
+}
+
+/// The raw body of one HTTPS reading through the upstream. P4's region echoes answer `loc=SG` or `SG`, not an
+/// address, so they need the text rather than a parsed address.
+pub fn fetch_https_text_via_proxy(
+    kind: UpstreamKind,
+    proxy: SocketAddr,
+    endpoint: &Endpoint,
+    timeout: Duration,
+) -> Result<String, ProbeError> {
+    if timeout.is_zero() {
+        return Err(ProbeError::Timeout);
+    }
+    let scheme = match kind {
+        UpstreamKind::Socks5 => "socks5h",
+        UpstreamKind::Http => "http",
+    };
+    let configured = ureq::Proxy::new(&format!("{scheme}://{proxy}"))
+        .map_err(|err| ProbeError::Transport(err.to_string()))?;
+    let agent = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .proxy(Some(configured))
+            .timeout_global(Some(timeout))
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .max_idle_connections(0)
+            .max_idle_connections_per_host(0)
+            .build(),
+    );
+    let url = format!("https://{}{}", endpoint.authority(), endpoint.path);
+    let mut response = agent
+        .get(&url)
+        .header("Connection", "close")
+        .call()
+        .map_err(|err| map_ureq_error(&err))?;
+    let status = response.status().as_u16();
+    let text = response
+        .body_mut()
+        .with_config()
+        .limit(MAX_BODY as u64)
+        .read_to_string()
+        .map_err(|err| ProbeError::Transport(err.to_string()))?;
+    if status != 200 {
+        return Err(ProbeError::Status(status));
+    }
+    Ok(text)
 }
 
 /// Open an HTTP `CONNECT` tunnel and leave the stream positioned for one request.
@@ -800,6 +1104,78 @@ mod tests {
         assert!(parse_payload("not an address").is_none());
         assert!(parse_payload("").is_none());
         assert!(parse_payload(r#"{"query":"999.1.1.1"}"#).is_none(), "not an IPv4 address");
+    }
+
+    #[test]
+    fn parse_payload_reads_ipv6_answers() {
+        // T1.1 samples, all taken from what the three echo services answer over HTTPS (2026-12-29):
+        // `v6.ident.me` and `api6.ipify.org` a bare address, `ipv6.icanhazip.com` a bare address plus \n,
+        // `ipwho.is` style JSON for the structured form.
+        let probe = parse_payload("2607:6bc0::10\n").expect("bare v6");
+        assert_eq!(probe.ip, "2607:6bc0::10");
+        assert!(probe.country.is_empty());
+
+        let probe = parse_payload(r#"{"ip":"2607:6bc0::10","country_code":"SG"}"#).expect("json v6");
+        assert_eq!(probe.ip, "2607:6bc0::10");
+        assert_eq!(probe.country, "SG");
+
+        // A service that answers with the URL form must not keep the brackets in the address.
+        let probe = parse_payload("[2001:4860:4860::8888]\r\n").expect("bracketed v6");
+        assert_eq!(probe.ip, "2001:4860:4860::8888");
+
+        // Prose with the address inside it, the shape `ipv6-test.com` uses.
+        let probe = parse_payload("Your IPv6 address is 2001:db8:85a3::8a2e:370:7334 \u{2713}\n")
+            .expect("prose v6");
+        assert_eq!(probe.ip, "2001:db8:85a3::8a2e:370:7334");
+
+        // Truncated, time stamps and CSS colours are not addresses: no invented answer.
+        assert!(parse_payload("2001:db8:").is_none(), "a trailing single colon is not an address");
+        assert!(parse_payload("12:30:45").is_none(), "a time stamp is not an address");
+        assert!(parse_payload("color:#eee").is_none(), "a colour is not an address");
+    }
+
+    #[test]
+    fn a_doh_aaaa_body_yields_the_v6_answers_only() {
+        // Verbatim shape of `dns.google/resolve?name=ipv6.icanhazip.com&type=AAAA` (2026-12-29, through the
+        // upstream): the AAAA `data` strings are what P2 pins its connection to.
+        let body = r#"{"Status":0,"TC":false,"RD":true,"RA":true,"AD":true,
+            "Question":[{"name":"ipv6.icanhazip.com.","type":28}],
+            "Answer":[{"name":"ipv6.icanhazip.com.","type":28,"TTL":300,"data":"2606:4700::6810:b8f1"},
+                      {"name":"ipv6.icanhazip.com.","type":28,"TTL":300,"data":"2606:4700::6810:b9f1"}]}"#;
+        let answers = aaaa_from_doh_json(body).expect("aaaa");
+        assert_eq!(answers.len(), 2);
+        assert_eq!(answers[0].to_string(), "2606:4700::6810:b8f1");
+
+        // A name with no AAAA (NXDOMAIN or an empty answer) is a reason, not an empty pin.
+        assert_eq!(
+            failure_code(&aaaa_from_doh_json(r#"{"Status":0,"Question":[]}"#).unwrap_err()),
+            "payload:doh-no-aaaa"
+        );
+        assert_eq!(
+            failure_code(&aaaa_from_doh_json(r#"{"Status":3,"Answer":[]}"#).unwrap_err()),
+            "payload:doh-status:3"
+        );
+        // An A record must never be pinned as a v6 answer.
+        assert!(
+            aaaa_from_doh_json(r#"{"Status":0,"Answer":[{"type":1,"data":"198.18.0.116"}]}"#).is_err()
+        );
+    }
+
+    #[test]
+    fn an_html_answer_is_tagged_not_mined() {
+        // The 2.3.0 field line read `payload:response_could_not_be_parsed:_response_h` — half a word. The tag
+        // replaces it, and a page is never mined for an address even when one appears in its markup.
+        let page = "<!DOCTYPE html><html><body>301 moved; 2607:6bc0::10</body></html>";
+        assert_eq!(payload_tag(page), "html");
+        assert_eq!(payload_tag(""), "empty");
+        assert_eq!(payload_tag("some prose"), "unparsed");
+
+        let err = ProbeError::Payload(payload_tag(page).to_string());
+        assert_eq!(failure_code(&err), "payload:html");
+        assert_eq!(failure_code(&ProbeError::Status(301)), "http-301");
+        assert_eq!(failure_code(&ProbeError::Timeout), "timeout");
+        assert!(failure_code(&ProbeError::Transport("No route to host".to_string()))
+            .starts_with("transport:No-route-to-host"));
     }
 
     #[test]

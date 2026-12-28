@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { copyText, errorText, probeExitIps, readLogTail, requestAudit, testUpstream } from "../lib/ipc";
+import { copyText, errorText, probeExitIps, readLogTail, requestAudit, requestPatch, testUpstream } from "../lib/ipc";
 import type {
   CheckDto,
   ConfigDto,
@@ -9,13 +9,21 @@ import type {
   ProbeDto,
   SnapshotDto,
 } from "../lib/ipc";
-import { formatMillis, formatStamp, logLabel, probeTone } from "../lib/derive";
+import {
+  auditStandby,
+  compatDomainList,
+  formatMillis,
+  formatStamp,
+  logLabel,
+  probeTone,
+  standbyPatch,
+  standbyTone,
+} from "../lib/derive";
 import { useI18n } from "../lib/i18n";
 import type { MessageKey, Translate } from "../lib/i18n";
 import { Dot, GhostButton, SectionLabel } from "../components/Primitives";
 import { AuditPanel } from "../components/AuditPanel";
 import { ResolveCheck } from "../components/ResolveCheck";
-import { compatDomainList } from "../lib/derive";
 
 const logNames = ["watcher.log", "guard.log", "upstream-switch.log"];
 
@@ -112,6 +120,26 @@ export function Checks({
   const [running, setRunning] = useState(false);
   const [copied, setCopied] = useState(false);
   const [auditBusy, setAuditBusy] = useState(false);
+  // T2.1: in standby the TUN row's entry is the audit's patch chain, and a patch changes the machine — it is
+  // armed on the first click and applied on the second, so one button still never means two things.
+  const [armedPatch, setArmedPatch] = useState("");
+  const standby = auditStandby(snapshot?.status ?? null);
+  const standbyItem = standbyPatch(snapshot?.status?.audit ?? null);
+
+  const applyStandbyPatch = async (item: string) => {
+    setArmedPatch("");
+    try {
+      await requestPatch(item);
+    } catch (error) {
+      setActive({
+        at: formatStamp(new Date().toISOString()),
+        probe: null,
+        probeError: errorText(error),
+        endpoint: null,
+        endpointError: "",
+      });
+    }
+  };
 
   // A manual check is only a request: the service owns the probes, so the window just asks and waits for the
   // next snapshot. Errors are shown as-is — a refused request must not look like a quiet success.
@@ -187,22 +215,46 @@ export function Checks({
           </span>
         </div>
         <div className="mt-1">
-        {checks.map((check) => (
+        {checks.map((check) => {
+          // T2.2: while the audit stands by, "no controller / no core / no TUN" are what the design says, not
+          // faults — the row keeps its place, its detail and its tone only when the machine really failed.
+          const tone = standbyTone(check.id, check.state, standby);
+          const standbyRow = standby && tone !== check.state;
+          return (
           <div key={check.id}>
             <div className="reveal flex items-center gap-3 px-2 py-1.5 text-[12.5px]">
-              <Dot tone={check.state} size={6} />
+              <Dot tone={tone} size={6} />
               <span className="w-[92px] shrink-0 text-ink">
                 {LABEL_KEY[check.id] ? t(LABEL_KEY[check.id]) : check.label}
               </span>
               <span className="truncate text-muted" title={check.detail}>
-                {detailFor(check, t) || "—"}
+                {standbyRow ? t("ck.standbyRow") : detailFor(check, t) || "—"}
               </span>
               {check.id === "agent-compat" && check.state === "warn" ? (
                 <GhostButton onClick={onOpenSettings} title={t("set.agentCompat")} className="whitespace-nowrap">
                   {t("set.agentCompatEnable")}
                 </GhostButton>
               ) : null}
-              {check.id === "tun" && check.state === "bad" ? (
+              {check.id === "tun" && standby ? (
+                standbyItem ? (
+                  <GhostButton
+                    onClick={() => (armedPatch === standbyItem ? void applyStandbyPatch(standbyItem) : setArmedPatch(standbyItem))}
+                    title={t("ck.standbyPatchTitle")}
+                    className="whitespace-nowrap"
+                  >
+                    {armedPatch === standbyItem ? t("ck.standbyPatchConfirm") : t("ck.standbyPatch")}
+                  </GhostButton>
+                ) : (
+                  <GhostButton
+                    onClick={() => undefined}
+                    disabled
+                    title={t("ck.standbyNoPatchTitle")}
+                    className="whitespace-nowrap"
+                  >
+                    {t("ck.standbyNoPatch")}
+                  </GhostButton>
+                )
+              ) : check.id === "tun" && check.state === "bad" ? (
                 <GhostButton
                   onClick={onRetryRecovery}
                   disabled={recovering}
@@ -216,8 +268,14 @@ export function Checks({
             {check.id === "tun" && recoveryNote ? (
               <div className="pb-1.5 pl-[108px] text-[11.5px] leading-snug text-muted">{recoveryNote}</div>
             ) : null}
+            {check.id === "tun" && standby ? (
+              <div className="pb-1.5 pl-[108px] text-[11px] leading-snug text-faint">
+                {standbyItem ? t("ck.standbyPatchHint") : t("ck.standbyNoPatchTitle")}
+              </div>
+            ) : null}
           </div>
-        ))}
+          );
+        })}
         {checks.some((item) => item.id === "agent-compat") ? (
           <div className="pl-[108px]">
             <ResolveCheck

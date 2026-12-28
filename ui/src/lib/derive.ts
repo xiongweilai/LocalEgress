@@ -73,6 +73,68 @@ export function auditState(status: StatusSnapshot | null | undefined): AuditStat
   return audit && audit.state.length > 0 ? audit : null;
 }
 
+/**
+ * T2.1/T2.2 (2.3.1): the audit owns the machine and no tunnel exists **by design**.
+ *
+ * In standby there is no core and no TUN because the audit has not been told to take over — the old check
+ * table used to print that as red "controller not answering / no core / TUN missing" faults, and the recovery
+ * button next to them meant "take over" here and "re-heal the tunnel" in an audit-off install. One predicate
+ * decides every one of those readings, so the two areas cannot disagree.
+ *
+ * A `tun-start-failed` snapshot is **not** standby: something was spawned and did fail, and that stays red.
+ */
+export function auditStandby(status: StatusSnapshot | null | undefined): boolean {
+  if (!status) return false;
+  if (!auditState(status)) return false;
+  if (tunStartFailed(status)) return false;
+  if (status.adapter) return false;
+  return serviceIsRunning(status.service) || status.service.trim().toLowerCase() === "starting";
+}
+
+/** The check rows that describe a tunnel, which standby makes expected blanks rather than faults. */
+export const STANDBY_CHECK_IDS: string[] = ["controller", "core", "tun", "recovery"];
+
+/** T2.2: a standby row keeps its place and loses only the red, never the fact that it is empty. */
+export function standbyTone<T extends Tone | "unknown">(id: string, tone: T, standby: boolean): T | Tone {
+  if (!standby) return tone;
+  return STANDBY_CHECK_IDS.includes(id) ? "idle" : tone;
+}
+
+/**
+ * T2.1 (option b): in standby the old recovery entry **is** the patch chain. This returns the item that chain
+ * would offer — j4.1 for the IPv6 leak, j4.3 for the dead proxy residue — and `""` when there is nothing this
+ * build can patch, which the window must say instead of offering a button that does nothing.
+ */
+export function standbyPatch(audit: AuditStatus | null | undefined): string {
+  const leaks = new Set(
+    (audit?.last?.probes ?? []).filter((probe) => probe.verdict === "leak").map((probe) => probe.probe),
+  );
+  if (leaks.has("p2")) return "j4.1";
+  if (leaks.has("p6")) return "j4.3";
+  return "";
+}
+
+/** T3.2: the recorded first sighting of a leak row, matched on the evidence it displays. */
+export function knownLeakOf(
+  audit: AuditStatus | null | undefined,
+  probe: ProbeResult,
+): { firstSeen: string } | null {
+  const found = (audit?.knownLeaks ?? []).find(
+    (known) => known.probe === probe.probe && known.evidence === probe.evidence,
+  );
+  return found ? { firstSeen: found.firstSeen } : null;
+}
+
+/**
+ * T3.4: the WebRTC reading in a sentence a person can act on. The evidence carries `public=` and `exit=`;
+ * the sentence says what those two addresses mean, because `exit-mismatch` alone is a term, not a consequence.
+ */
+export function webrtcLeakSentence(evidence: string, t: Translate): string {
+  const publicIp = /public=([^;]+)/.exec(evidence)?.[1] ?? "—";
+  const exit = /exit=([^;]+)/.exec(evidence)?.[1] ?? "—";
+  return t("audit.p5Note", { public: publicIp, exit });
+}
+
 /** The gold claim: a report that finished, had no untested probe and has not expired. */
 export function auditGold(status: StatusSnapshot | null | undefined): boolean {
   const audit = auditState(status);

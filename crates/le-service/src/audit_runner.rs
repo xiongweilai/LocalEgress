@@ -22,8 +22,8 @@ use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 use le_core::audit::{
-    exit_verdict, fake_ip_verdict, ipv6_verdict, site_region_verdict, system_proxy_verdict, webrtc_verdict,
-    AuditEvent, AuditReport, AuditState, AuditStatus, AuditTier, ExitSource, ProbeId, ProbeResult, Verdict,
+    exit_verdict, ipv6_verdict, site_region_verdict, system_proxy_verdict, webrtc_verdict, AuditEvent, AuditReport,
+    AuditState, AuditStatus, AuditTier, ExitSource, KnownLeak, ProbeId, ProbeResult, Verdict,
 };
 use le_core::config::{LocalEgressConfig, UpstreamKind};
 use le_core::fsx::{local_stamp, read_text, RotatingLogger};
@@ -53,13 +53,30 @@ fn exit_endpoints() -> Vec<Endpoint> {
     ]
 }
 
-/// IPv6 echo services. `test-ipv6`'s lookup endpoint is the one that answered over plain HTTP in the field;
-/// the other two are fallbacks. All three are optional — silence is reported, never assumed.
+/// IPv6 echo services, asked over HTTPS through the upstream (T1.1, 2.3.1).
+///
+/// 2.3.0 asked three plain-HTTP endpoints. Every one of them answers `301` to `https://…`, so the probe read
+/// a redirect page and reported `response could not be parsed` — and, because the parser accepted IPv4 only,
+/// an IPv6 answer would have been rejected too. Both halves are fixed: this list is TLS-only, and
+/// [`parse_payload`] reads IPv6. All three are optional — silence is reported per source, never assumed.
 fn ipv6_endpoints() -> Vec<Endpoint> {
     vec![
-        Endpoint::new("ipv6.lookup.test-ipv6.com", 80, "/ip/"),
-        Endpoint::new("api6.ipify.org", 80, "/"),
-        Endpoint::new("v6.ident.me", 80, "/"),
+        // Bare address, no country field: the echo is all P2 needs.
+        Endpoint::new("v6.ident.me", 443, "/"),
+        Endpoint::new("api6.ipify.org", 443, "/"),
+        Endpoint::new("ipv6.icanhazip.com", 443, "/"),
+    ]
+}
+
+/// Region echoes for P4, asked over HTTPS through the upstream (T1.2, 2.3.1).
+///
+/// `cdn-cgi/trace` answers `loc=SG` in plain text; `ipinfo.io/country` answers a bare two-letter code. Both
+/// are the site's own view of the address the request came from, which is exactly P4's comparison operand —
+/// they never read P1's exit country, so a P4 `pass` cannot be a restatement of P1.
+fn region_endpoints() -> Vec<Endpoint> {
+    vec![
+        Endpoint::new("www.cloudflare.com", 443, "/cdn-cgi/trace"),
+        Endpoint::new("ipinfo.io", 443, "/country"),
     ]
 }
 
@@ -159,6 +176,29 @@ impl<'a> Probes<'a> {
         fetch_via_proxy(kind, proxy, endpoint, self.timeout).map_err(|err| err.to_string())
     }
 
+    /// The raw text of one HTTPS reading — what P4's region echoes answer. Failures come back as a
+    /// structured token (`timeout`, `http-301`, `payload:html`, `transport:…`), never a clipped sentence.
+    fn fetch_https_text(&self, endpoint: &Endpoint) -> Result<String, String> {
+        let Some((kind, proxy)) = self.proxy() else {
+            return Err("no-upstream".to_string());
+        };
+        le_core::probe::fetch_https_text_via_proxy(kind, proxy, endpoint, self.timeout)
+            .map_err(|err| le_core::probe::failure_code(&err))
+    }
+
+    /// The first AAAA address for `host`, resolved by DoH through the upstream (2.3.1, T1.1). The local
+    /// resolver is exactly what P2 cannot trust: it stubs these names into `198.18.0.0/15`, so a by-name
+    /// connect never leaves the machine.
+    fn resolve_aaaa(&self, host: &str) -> Result<IpAddr, String> {
+        let Some((kind, proxy)) = self.proxy() else {
+            return Err("no-upstream".to_string());
+        };
+        match le_core::probe::resolve_aaaa_via_doh(kind, proxy, host, self.timeout) {
+            Ok(list) => list.into_iter().next().ok_or_else(|| "doh-no-aaaa".to_string()),
+            Err(err) => Err(format!("doh:{}", le_core::probe::failure_code(&err))),
+        }
+    }
+
     // -- P1 ---------------------------------------------------------------
 
     fn p1(&self) -> ProbeResult {
@@ -209,9 +249,23 @@ impl<'a> Probes<'a> {
             .collect();
         let mut echoed: Vec<String> = Vec::new();
         let mut answered = false;
-        let mut failures: Vec<String> = Vec::new();
+        // T1.1: one entry per source, kept even when it failed — a single `failed=` blob used to clip the
+        // reasons into half-words, and a source that answered while another failed was indistinguishable.
+        let mut per_source: Vec<String> = Vec::new();
         for endpoint in ipv6_endpoints() {
-            match self.fetch(&endpoint) {
+            // 2.3.1: the local resolver answers these names with `198.18.0.0/15` stubs, so the name has to be
+            // resolved by DoH **through the upstream** and the connection has to be pinned to that address.
+            // The reading itself stays direct — that is what makes an answer here a leak.
+            let address = match self.resolve_aaaa(&endpoint.host) {
+                Ok(address) => address,
+                Err(code) => {
+                    per_source.push(format!("{}={}", endpoint.host, code));
+                    continue;
+                }
+            };
+            match le_core::probe::fetch_https_pinned(&endpoint, address, self.timeout)
+                .map_err(|err| le_core::probe::failure_code(&err))
+            {
                 Ok(probe) => {
                     // The echo body is the address the world sees; only an IPv6 counts as an echo here, a
                     // v4 answer means the service itself is reachable over v4 and says nothing about v6.
@@ -220,22 +274,29 @@ impl<'a> Probes<'a> {
                         if !echoed.contains(&probe.ip) {
                             echoed.push(probe.ip.clone());
                         }
+                        per_source.push(format!("{}={}", endpoint.host, probe.ip));
                     } else {
-                        failures.push(format!("{}:v4-only", endpoint.host));
+                        per_source.push(format!(
+                            "{}={}",
+                            endpoint.host,
+                            if probe.ip.is_empty() { "empty" } else { "v4-only" }
+                        ));
                     }
                 }
-                Err(err) => failures.push(format!("{}:{}", endpoint.host, short(&err))),
+                Err(code) => per_source.push(format!("{}={}", endpoint.host, code)),
             }
         }
         let millis = elapsed(started);
         let path = self.path();
-        let mut evidence = format!("echo={};local={}", join(&echoed, ","), join(&local, ","));
-        if !failures.is_empty() {
-            evidence.push_str(&format!(";failed={}", join(&failures, ",")));
-        }
+        let evidence = format!(
+            "echo={};local={};sources={};path=direct-v6",
+            join(&echoed, ","),
+            join(&local, ","),
+            join(&per_source, ";")
+        );
         let verdict = ipv6_verdict(answered, &echoed, &local);
         let reason = match verdict {
-            Verdict::Pass if echoed.is_empty() => "no-local-ipv6",
+            Verdict::Pass if echoed.is_empty() => "no-public-ipv6",
             Verdict::Pass => "",
             Verdict::Leak => "local-prefix-echoed",
             Verdict::Untested => {
@@ -296,8 +357,16 @@ impl<'a> Probes<'a> {
 
     // -- P4 ---------------------------------------------------------------
 
-    /// The key site's region against the P1 exit country. Only a redirect exposes a region over plain HTTP;
-    /// when the site answers 200 (Google's modern behaviour) the probe says so instead of inventing one.
+    /// The key site's region against the P1 exit country.
+    ///
+    /// T1.2 (2.3.1): Google's redirect used to be the only operand, and a modern Google answers `200`, so P4
+    /// was permanently `untested(region-not-exposed)`. The ladder is now: the key site's own redirect first,
+    /// then two region echoes asked through the same upstream over TLS (Cloudflare's `loc=` trace and
+    /// ipinfo's bare country code). Both echoes are the **site's** view of the request's address; neither reads
+    /// P1's answer, so a P4 pass is an independent reading and not a restatement of P1.
+    ///
+    /// A region that no source exposes stays `untested(region-not-exposed)`; a P1 exit country that is missing
+    /// stays `untested` because the comparison has no second operand.
     fn p4(&self, exit_country: &str) -> ProbeResult {
         let started = Instant::now();
         let Some((kind, proxy)) = self.proxy() else {
@@ -306,6 +375,7 @@ impl<'a> Probes<'a> {
         let mut seen: Vec<String> = Vec::new();
         let mut tried: Vec<String> = Vec::new();
         let mut region = String::new();
+        let mut region_source = "";
         for site in self.sites.iter().take(2) {
             let endpoint = Endpoint::new(site.clone(), 80, "/");
             tried.push(site.clone());
@@ -316,19 +386,41 @@ impl<'a> Probes<'a> {
                         "{site}:{}",
                         found.clone().unwrap_or_else(|| format!("status{}", head.status))
                     ));
-                    if found.is_some() {
-                        region = found.unwrap_or_default();
+                    if let Some(found) = found {
+                        region = found;
+                        region_source = "key-site-redirect";
                         break;
                     }
                 }
-                Err(err) => seen.push(format!("{site}:{}", short(&err.to_string()))),
+                Err(err) => seen.push(format!("{site}:{}", le_core::probe::failure_code(&err))),
+            }
+        }
+        if region.is_empty() {
+            for endpoint in region_endpoints() {
+                match self.fetch_https_text(&endpoint) {
+                    Ok(body) => {
+                        let found = if endpoint.host.starts_with("www.cloudflare.com") {
+                            region_from_trace(&body)
+                        } else {
+                            region_from_country_body(&body)
+                        };
+                        seen.push(format!("{}={}", endpoint.host, found.clone().unwrap_or_else(|| "no-region".to_string())));
+                        if let Some(found) = found {
+                            region = found;
+                            region_source = if endpoint.host.starts_with("www.cloudflare.com") { "cloudflare-trace" } else { "ipinfo-country" };
+                            break;
+                        }
+                    }
+                    Err(code) => seen.push(format!("{}={}", endpoint.host, code)),
+                }
             }
         }
         let millis = elapsed(started);
         let evidence = format!(
-            "site={};seen={};exit={}",
+            "site={};seen={};region={};exit={}",
             join(&tried, ","),
             join(&seen, ";"),
+            if region.is_empty() { "-".to_string() } else { format!("{region}@{region_source}") },
             if exit_country.is_empty() { "-" } else { exit_country }
         );
         let verdict = site_region_verdict(&region, exit_country);
@@ -399,6 +491,14 @@ impl<'a> Probes<'a> {
 
     // -- P7 ---------------------------------------------------------------
 
+    /// What P7 asks (T1.3, 2.3.1): does an AI domain resolve into the fake-IP pool `198.18.0.0/15`, right now,
+    /// under the current compat switch. It never asks the resolver *who* answered — that is P3 — and it never
+    /// pretends a real public answer is unmeasurable.
+    ///
+    /// 2.3.0 kept only the **first IPv4** address of each sample. In the field both sampled domains answered
+    /// with IPv6 (`2607:6bc0::10`), so `resolved` stayed `None` and a clean reading was reported as
+    /// `untested(resolve-failed)` while the evidence on the same line showed the addresses. The rule is now:
+    /// any answer at all is a measurement; only a fake-IP answer is a leak; no answer anywhere is `untested`.
     fn p7(&self) -> ProbeResult {
         let started = Instant::now();
         let compat_on = self.settings.dns.agent_compat.enabled;
@@ -416,30 +516,38 @@ impl<'a> Probes<'a> {
             return ProbeResult::untested(ProbeId::P7, "no-domain", "", elapsed(started), "system");
         }
         let mut readings: Vec<String> = Vec::new();
-        let mut resolved: Option<String> = None;
+        let mut answered = false;
+        // The first fake-IP answer anywhere in the sample: one is enough to prove the leak.
+        let mut fake: Option<String> = None;
         for domain in &sample {
             match (domain.as_str(), 443).to_socket_addrs() {
-                Ok(mut addrs) => match addrs.next() {
-                    Some(address) => {
-                        readings.push(format!("{domain}={}", address.ip()));
-                        let ip4 = match address.ip() {
-                            IpAddr::V4(ip) => Some(ip.to_string()),
-                            IpAddr::V6(_) => None,
-                        };
-                        if let Some(ip4) = ip4 {
-                            if resolved.is_none() || le_core::audit::is_fake_ip(&ip4) {
-                                resolved = Some(ip4);
+                Ok(addrs) => {
+                    let addresses: Vec<IpAddr> = addrs.take(2).map(|address| address.ip()).collect();
+                    if addresses.is_empty() {
+                        readings.push(format!("{domain}=empty"));
+                        continue;
+                    }
+                    answered = true;
+                    let shown: Vec<String> = addresses.iter().map(ToString::to_string).collect();
+                    readings.push(format!("{domain}={}", shown.join(",")));
+                    for address in &addresses {
+                        if let IpAddr::V4(ip) = address {
+                            let text = ip.to_string();
+                            if fake.is_none() && le_core::audit::is_fake_ip(&text) {
+                                fake = Some(text);
                             }
                         }
                     }
-                    None => readings.push(format!("{domain}=empty")),
-                },
-                Err(err) => readings.push(format!("{domain}:{}", short(&err.to_string()))),
+                }
+                Err(err) => readings.push(format!("{domain}=resolve:{}", token_of(&err.to_string()))),
             }
         }
-        let verdict = fake_ip_verdict(resolved.as_deref());
+        let verdict = le_core::audit::p7_verdict(answered, fake.as_deref());
         let millis = elapsed(started);
-        let evidence = format!("compat={};sample={}", if compat_on { "on" } else { "off" }, join(&readings, ";"));
+        let mut evidence = format!("compat={};sample={}", if compat_on { "on" } else { "off" }, join(&readings, ";"));
+        if let Some(fake) = &fake {
+            evidence.push_str(&format!(";fake={fake}"));
+        }
         match verdict {
             Verdict::Pass => ProbeResult::pass(ProbeId::P7, evidence, millis, "system"),
             Verdict::Leak => ProbeResult::leak(
@@ -614,6 +722,23 @@ fn short(text: &str) -> String {
     tidy(clipped)
 }
 
+/// A structured failure token for evidence (T1.5): punctuation folded to `-`, never clipped mid-word.
+fn token_of(text: &str) -> String {
+    let clipped: String = text.chars().take(24).collect();
+    let mut out = String::with_capacity(clipped.len());
+    let mut last_dash = false;
+    for ch in clipped.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            last_dash = false;
+        } else if !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
 fn tidy(value: String) -> String {
     value.replace([' ', '\r', '\n'], "_")
 }
@@ -655,6 +780,29 @@ pub fn region_from_location(location: &str) -> Option<String> {
         return Some(last.to_ascii_uppercase());
     }
     None
+}
+
+/// Cloudflare's `cdn-cgi/trace` answer is `key=value` lines; `loc=SG` is the country the site saw.
+pub fn region_from_trace(body: &str) -> Option<String> {
+    for line in body.lines() {
+        if let Some(value) = line.trim().strip_prefix("loc=") {
+            let code = value.trim().to_ascii_uppercase();
+            if code.len() == 2 && code.chars().all(|c| c.is_ascii_alphabetic()) {
+                return Some(code);
+            }
+        }
+    }
+    None
+}
+
+/// `ipinfo.io/country` answers a bare two-letter code (`SG\n`). Anything else is not a reading.
+pub fn region_from_country_body(body: &str) -> Option<String> {
+    let code = body.trim().to_ascii_uppercase();
+    if code.len() == 2 && code.chars().all(|c| c.is_ascii_alphabetic()) {
+        Some(code)
+    } else {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -792,6 +940,13 @@ pub struct AuditRuntime {
     waiting_since: Option<Instant>,
     pub patching: bool,
     pub patch_item: String,
+    /// T3.2: leaks seen before, keyed by fingerprint. Loaded from `data/known-leaks.json` at startup and kept
+    /// current after every report, so "first seen" survives a restart.
+    known: Vec<KnownLeak>,
+    known_path: Option<std::path::PathBuf>,
+    /// T2.4: set when the traffic path changed under the last report (a recovery took over); the next tick
+    /// re-checks even if the S5 fingerprint and the M3 age both say "nothing to do".
+    recheck_due: bool,
 }
 
 impl Default for AuditRuntime {
@@ -806,6 +961,9 @@ impl Default for AuditRuntime {
             waiting_since: None,
             patching: false,
             patch_item: String::new(),
+            known: Vec::new(),
+            known_path: None,
+            recheck_due: false,
         }
     }
 }
@@ -818,6 +976,53 @@ impl AuditRuntime {
     /// Copy the audit block into the snapshot the service is about to publish.
     pub fn mirror(&self, snapshot: &mut StatusSnapshot) {
         snapshot.audit = self.status.clone();
+    }
+
+    /// T3.2: point the runtime at the persisted leak book and load it. Called once, before the first check.
+    pub fn load_known(&mut self, path: std::path::PathBuf) {
+        if let Some(text) = read_text(&path) {
+            if let Ok(list) = serde_json::from_str::<Vec<KnownLeak>>(&text) {
+                self.known = list;
+            }
+        }
+        self.known_path = Some(path);
+        self.status.known_leaks = self.known.clone();
+    }
+
+    /// T3.2: fold a finished report's leaks into the book and persist it. A fingerprint seen for the first time
+    /// takes the report's own stamp; a repeat keeps the original `first_seen`.
+    fn record_known(&mut self, report: &AuditReport, watcher: &RotatingLogger) {
+        let stamp = if report.finished_at.trim().is_empty() { local_stamp() } else { report.finished_at.clone() };
+        let mut fresh: Vec<String> = Vec::new();
+        for probe in report.probes.iter().filter(|probe| probe.verdict == Verdict::Leak) {
+            let fingerprint = KnownLeak::fingerprint_of(probe);
+            if self.known.iter().any(|known| known.fingerprint == fingerprint) {
+                continue;
+            }
+            self.known.push(KnownLeak::of(probe, &stamp));
+            fresh.push(fingerprint);
+        }
+        self.status.known_leaks = self.known.clone();
+        if fresh.is_empty() {
+            return;
+        }
+        // One line per newly recorded leak: the log is where "this is new, not the daily repeat" is provable.
+        for fingerprint in &fresh {
+            watcher
+                .write_line(&format!("audit-leak-known first-seen={stamp} fingerprint={}", tidy(fingerprint.clone())))
+                .ok();
+        }
+        let Some(path) = self.known_path.clone() else { return };
+        match serde_json::to_vec_pretty(&self.known) {
+            Ok(bytes) => {
+                if let Err(err) = le_core::fsx::atomic_write(&path, &bytes) {
+                    watcher.write_line(&format!("audit-leak-known write-failed={}", tidy(err.to_string()))).ok();
+                }
+            }
+            Err(err) => {
+                watcher.write_line(&format!("audit-leak-known encode-failed={}", tidy(err.to_string()))).ok();
+            }
+        }
     }
 
     /// Remember the upstream the last report was measured against (S5's baseline).
@@ -986,13 +1191,30 @@ impl AuditRuntime {
         let changed = !self.fingerprint.is_empty() && self.fingerprint != fingerprint_now;
         let expired = self.expired(settings);
         let due_for_change = changed && self.debounce_elapsed(settings);
-        if expired || due_for_change || self.status.last.is_none() {
-            let trigger = if expired { "expiry" } else { "upstream-change" };
+        if expired || due_for_change || self.status.last.is_none() || self.recheck_due {
+            let trigger = if self.recheck_due {
+                "recovery"
+            } else if expired {
+                "expiry"
+            } else {
+                "upstream-change"
+            };
+            self.recheck_due = false;
             self.run(settings, watcher, trigger, publish);
             self.fingerprint = fingerprint_now.to_string();
         } else {
             publish(&self.status);
         }
+    }
+
+    /// T2.4: the traffic path changed (a recovery put a tunnel in front of everything), so the last report is
+    /// no longer evidence about this machine. The next heartbeat re-runs the check rather than leaving a table
+    /// measured on a different path standing.
+    pub fn request_recheck(&mut self, why: &str, watcher: &RotatingLogger) {
+        self.recheck_due = true;
+        watcher
+            .write_line(&format!("audit-recheck-due why={} state={}", tidy(why.to_string()), self.status.state))
+            .ok();
     }
 
     fn debounce_elapsed(&self, settings: &LocalEgressConfig) -> bool {
@@ -1040,7 +1262,8 @@ impl AuditRuntime {
         };
         self.status.phase = "idle".to_string();
         self.status.message = report.message.clone();
-        self.status.last = Some(report);
+        self.status.last = Some(report.clone());
+        self.record_known(&report, watcher);
         self.last_finished = Some(Instant::now());
         self.status.expired = false;
         self.transition(event, trigger, watcher);
@@ -1201,6 +1424,71 @@ mod tests {
         assert_eq!(region_from_location("http://www.google.co.uk/"), Some("GB".to_string()));
         assert_eq!(region_from_location("http://www.google.com/"), None);
         assert_eq!(region_from_location(""), None);
+    }
+
+    #[test]
+    fn region_echoes_are_read_verbatim_or_not_at_all() {
+        // T1.2 samples: the exact bodies the two echo services answer (2026-12-29, through an SG exit).
+        let trace = "fl=123abc\nh=www.cloudflare.com\nip=203.0.113.9\nts=1767000000.000\nvisit_scheme=https\nuag=x\ncolo=SIN\nsliver=none\nhttp=http/2\nloc=SG\ntls=TLSv1.3\nsni=plaintext\nwarp=off\ngateway=off\nrbi=off\nkex=X25519\n";
+        assert_eq!(region_from_trace(trace), Some("SG".to_string()));
+        assert_eq!(region_from_trace("fl=1\nloc="), None, "an empty loc is not a region");
+        assert_eq!(region_from_trace("loc=SGP\n"), None, "three letters are not an ISO code");
+        assert_eq!(region_from_trace("no keys here"), None);
+
+        assert_eq!(region_from_country_body("SG\n"), Some("SG".to_string()));
+        assert_eq!(region_from_country_body(" jp "), Some("JP".to_string()));
+        assert_eq!(region_from_country_body(""), None);
+        assert_eq!(region_from_country_body("<html>"), None);
+    }
+
+    #[test]
+    fn a_finished_report_records_its_leaks_once_and_keeps_the_first_stamp() {
+        // T3.2: the same leak reported twice keeps the first "seen" time; a new reading gets its own.
+        let dir = std::env::temp_dir().join("le-t3-known-leaks");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let log = RotatingLogger::new(dir.join("watcher.log"), 10, 5);
+
+        let mut runtime = AuditRuntime::new();
+        runtime.load_known(dir.join("known-leaks.json"));
+
+        let mut report = AuditReport {
+            finished_at: "2026-12-29 06:17:00".to_string(),
+            probes: vec![ProbeResult::leak(
+                ProbeId::P5,
+                "exit-mismatch",
+                "public=1.2.3.4;exit=5.6.7.8",
+                30,
+                "direct-udp",
+            )],
+            ..AuditReport::default()
+        };
+        runtime.record_known(&report, &log);
+        assert_eq!(runtime.status.known_leaks.len(), 1);
+        assert_eq!(runtime.status.known_leaks[0].first_seen, "2026-12-29 06:17:00");
+
+        report.finished_at = "2026-12-30 06:17:00".to_string();
+        runtime.record_known(&report, &log);
+        assert_eq!(runtime.status.known_leaks.len(), 1, "a repeat is not a new leak");
+        assert_eq!(runtime.status.known_leaks[0].first_seen, "2026-12-29 06:17:00");
+
+        // A different reading of the same probe is a new entry.
+        report.probes.clear();
+        report.probes.push(ProbeResult::leak(
+            ProbeId::P5,
+            "exit-mismatch",
+            "public=1.2.3.9;exit=5.6.7.8",
+            30,
+            "direct-udp",
+        ));
+        runtime.record_known(&report, &log);
+        assert_eq!(runtime.status.known_leaks.len(), 2);
+
+        // The persisted file survives a restart: a fresh runtime reads the same first-seen stamps back.
+        let mut restarted = AuditRuntime::new();
+        restarted.load_known(dir.join("known-leaks.json"));
+        assert_eq!(restarted.status.known_leaks, runtime.status.known_leaks);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

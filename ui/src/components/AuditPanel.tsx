@@ -1,7 +1,16 @@
 import { useState } from "react";
 import { errorText, requestPatch } from "../lib/ipc";
-import type { AuditReport, AuditStatus } from "../lib/ipc";
-import { auditRows, auditTierText, formatMillis, formatStamp, sentinelUntested, verdictTone } from "../lib/derive";
+import type { AuditReport, AuditStatus, ProbeId, ProbeResult } from "../lib/ipc";
+import {
+  auditRows,
+  auditTierText,
+  formatMillis,
+  formatStamp,
+  knownLeakOf,
+  sentinelUntested,
+  verdictTone,
+  webrtcLeakSentence,
+} from "../lib/derive";
 import { useI18n } from "../lib/i18n";
 import type { MessageKey } from "../lib/i18n";
 import { Dot, GhostButton, SectionLabel, Spinner, Tag } from "./Primitives";
@@ -39,6 +48,8 @@ export function AuditPanel({
 
   const report: AuditReport | null = audit.last;
   const rows = auditRows(report);
+  const probes = new Map<ProbeId, ProbeResult>((report?.probes ?? []).map((probe) => [probe.probe, probe]));
+  const p5 = probes.get("p5");
   const leaks = new Set((report?.probes ?? []).filter((probe) => probe.verdict === "leak").map((probe) => probe.probe));
   // J4 order, and only the items this build can actually carry out. j4.2 (DNS takeover) and j4.4 (fake-IP
   // switch) are proposals: the button is there so the operator sees the plan, disabled and labelled as such.
@@ -101,26 +112,46 @@ export function AuditPanel({
       )}
 
       <div className="mt-1">
-        {rows.map((row) => (
-          <div key={row.id} className="reveal flex items-center gap-3 px-2 py-1.5 text-[12.5px]">
-            <Dot tone={row.verdict ? verdictTone(row.verdict) : "idle"} size={6} />
-            <span className="w-[132px] shrink-0 text-ink">{t(`audit.probe.${row.id}` as MessageKey)}</span>
-            <span className="truncate text-muted" title={row.evidence}>
-              {row.evidence || "—"}
-            </span>
-            <span className="ml-auto shrink-0 tabular-nums text-[11px] text-faint">
-              {row.verdict ? t(`audit.verdict.${row.verdict}` as MessageKey) : "—"}
-              {row.millis ? ` · ${formatMillis(row.millis)}` : ""}
-              {row.path !== "none" ? ` · ${t(`audit.path.${row.path}` as MessageKey)}` : ""}
-            </span>
-          </div>
-        ))}
+        {rows.map((row) => {
+          const probe: ProbeResult | undefined = probes.get(row.id as ProbeId);
+          const known = probe && probe.verdict === "leak" ? knownLeakOf(audit, probe) : null;
+          return (
+            <div key={row.id} className="reveal flex items-center gap-3 px-2 py-1.5 text-[12.5px]">
+              <Dot tone={row.verdict ? verdictTone(row.verdict) : "idle"} size={6} />
+              <span className="w-[132px] shrink-0 text-ink">{t(`audit.probe.${row.id}` as MessageKey)}</span>
+              <span className="truncate text-muted" title={row.evidence}>
+                {row.evidence || "—"}
+              </span>
+              {/* T3.2: a repeat of yesterday's reading is labelled with its first sighting; a reading the book
+                  has never seen keeps the "new" tag, so the two cannot be mistaken for each other. */}
+              {probe?.verdict === "leak" ? (
+                known ? (
+                  <Tag tone="warn" title={row.evidence}>
+                    {t("audit.knownLeak", { when: formatStamp(known.firstSeen) })}
+                  </Tag>
+                ) : (
+                  <Tag tone="bad">{t("audit.newLeak")}</Tag>
+                )
+              ) : null}
+              <span className="ml-auto shrink-0 tabular-nums text-[11px] text-faint">
+                {row.verdict ? t(`audit.verdict.${row.verdict}` as MessageKey) : "—"}
+                {row.millis ? ` · ${formatMillis(row.millis)}` : ""}
+                {row.path !== "none" ? ` · ${t(`audit.path.${row.path}` as MessageKey)}` : ""}
+              </span>
+            </div>
+          );
+        })}
       </div>
 
       {/* R1: the sentinel's `untested` is the expected reading, and the table says so instead of hiding the row
           or dressing it up as a pass. */}
       {sentinelUntested(report) ? (
         <div className="px-2 pb-1 text-[11px] leading-snug text-faint">{t("audit.sentinelNote")}</div>
+      ) : null}
+
+      {/* T3.4: `exit-mismatch` is a term; this is the consequence, in the window's own language. */}
+      {p5?.verdict === "leak" ? (
+        <div className="px-2 pb-1 text-[11px] leading-snug text-bad">{webrtcLeakSentence(p5.evidence, t)}</div>
       ) : null}
 
       {report && report.exitIp ? (
