@@ -511,11 +511,23 @@ pub fn is_fake_ip(text: &str) -> bool {
     }
 }
 
+/// One IPv6 literal, with or without a `/len` suffix (`2409:8a50:4a4:4880::/64`) and with surrounding
+/// whitespace. Evidence carries the prefixed form, so every comparison has to read it the same way.
+fn v6_literal(text: &str) -> Option<Ipv6Addr> {
+    let text = text.trim();
+    let head = text.split_once('/').map_or(text, |(head, _length)| head);
+    head.trim().parse().ok()
+}
+
 /// Two IPv6 addresses in the same `/64` are the same subscriber prefix: a leaked echo of the machine's own
 /// `/64` is the 2409-shaped leak the whole product exists to catch.
+///
+/// 2.3.1 field fix: this compared raw `parse::<Ipv6Addr>()`, and the local operand is printed as
+/// `2409:8a50:4a4:4880::/64` — which never parses — so a same-`/64` echo read `pass`. The unit tests missed it
+/// because they fed bare addresses, the one form the evidence line never contains.
 pub fn same_prefix64(left: &str, right: &str) -> bool {
-    match (left.trim().parse::<Ipv6Addr>(), right.trim().parse::<Ipv6Addr>()) {
-        (Ok(a), Ok(b)) => a.segments()[..4] == b.segments()[..4],
+    match (v6_literal(left), v6_literal(right)) {
+        (Some(a), Some(b)) => a.segments()[..4] == b.segments()[..4],
         _ => false,
     }
 }
@@ -545,18 +557,16 @@ pub fn ipv6_verdict(answered: bool, echoed: &[String], local_prefixes: &[String]
     }
 }
 
-/// A global-unicast IPv6 (`2000::/3`), not link-local, loopback or ULA.
+/// A global-unicast IPv6 (`2000::/3`), not link-local, loopback or ULA. The `/len` form counts too: the local
+/// operand is printed as a prefix.
 pub fn is_public_ipv6(text: &str) -> bool {
-    match text.trim().parse::<Ipv6Addr>() {
-        Ok(addr) => {
+    match v6_literal(text) {
+        Some(addr) => {
             let segments = addr.segments();
             // 2000::/3 → the first three bits of the first segment are 001.
             (segments[0] & 0xE000) == 0x2000 && !addr.is_loopback()
         }
-        Err(_) => match text.trim().split_once('/') {
-            Some((ip, _)) => is_public_ipv6(ip),
-            None => false,
-        },
+        None => false,
     }
 }
 
@@ -887,6 +897,26 @@ mod tests {
         let local = vec!["2409:8a00:1234:5678::1".to_string()];
         let echoed = vec!["2409:8a00:1234:5678:aaaa:bbbb:cccc:dddd".to_string()];
         assert_eq!(ipv6_verdict(true, &echoed, &local), Verdict::Leak);
+    }
+
+    #[test]
+    fn the_prefix_form_the_evidence_prints_still_matches() {
+        // 2.3.1 field line: `echo=2409:8a50:4a4:4880:34d6:db8:dc8f:7b9;local=2409:8a50:4a4:4880::/64`
+        // was judged `pass` because `/64` never parses as an address. This is that exact pair.
+        let local = vec!["2409:8a50:4a4:4880::/64".to_string()];
+        let echoed = vec!["2409:8a50:4a4:4880:34d6:db8:dc8f:7b9".to_string()];
+        assert!(same_prefix64(&local[0], &echoed[0]));
+        assert_eq!(ipv6_verdict(true, &echoed, &local), Verdict::Leak);
+
+        // A different subscriber network is still not the local one.
+        assert!(!same_prefix64("2409:8a50:4a4:4880::/64", "2409:8a50:4a4:5000::1"));
+        assert_eq!(
+            ipv6_verdict(true, &["2409:8a50:4a4:5000::1".to_string()], &local),
+            Verdict::Pass
+        );
+        // Garbage on either side never counts as a match.
+        assert!(!same_prefix64("::/64", "2409:8a50:4a4:4880::1"));
+        assert!(!same_prefix64("-", "2409:8a50:4a4:4880::1"));
     }
 
     #[test]

@@ -14,6 +14,10 @@ WebRTC leak stops reading like news.** (整改施工包二 T1–T5; merge and ta
   `pass` ("nothing to leak") over a live `2409:…` echo — the exact inversion the probe exists to prevent. The
   walk now asks `AF_UNSPEC`, prints one `/64` per subscriber network, and a regression test fails if a walk
   ever returns IPv4 only.
+- **A `/64` prefix counts as the address it prefixes**: `same_prefix64` parsed its operands with
+  `parse::<Ipv6Addr>()`, so the evidence line's own `2409:8a50:4a4:4880::/64` never parsed and a same-`/64`
+  echo read `pass` (field, 07:29). Both forms are read through one literal helper now, and the sample test
+  feeds the exact field pair.
 - **P2 asks IPv6 echo services over HTTPS** (`v6.ident.me`, `api6.ipify.org`, `ipv6.icanhazip.com`). Every
   plain-HTTP endpoint used in 2.3.0 answers `301` to `https://…`, so the probe was reading a redirect page —
   the field evidence showed `response_could_not_be_parsed:_response_h` on all three. The TLS path is
