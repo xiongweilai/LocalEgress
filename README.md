@@ -4,11 +4,12 @@ Local egress governance layer for Windows. It turns any local SOCKS5/HTTP proxy 
 
 LocalEgress is **not** a proxy client: it does not provide nodes, subscriptions, or protocols. It sits between your existing local proxy app and Windows.
 
-Version **2.2.3** — Rust + Tauri v2 rewrite of the legacy C# 1.1.7 client (archived on the `legacy-csharp` branch).
+Version **2.3.0** — Rust + Tauri v2 rewrite of the legacy C# 1.1.7 client (archived on the `legacy-csharp` branch).
 
 ## Highlights
 
 - **Native Rust core & Windows service**: takes over, splits, and recovers machine traffic according to the selected preset.
+- **Upstream audit before takeover (2.3.0)**: on start the service waits for the upstream and runs seven probes through the path the traffic will really use — exit address from two sources, IPv6, DNS ownership, key-site region, WebRTC via a real STUN binding, system-proxy residue, and fake-IP answers. Every probe answers `pass` / `leak` / `untested`; when all seven pass the service deliberately stays out of the way (no TUN). A leak is told first, and only a consented patch item acts — then re-checks its own probe and rolls back if the leak survives. See `docs/upstream-audit.md`.
 - **Frameless desktop app (Tauri v2 + TypeScript)**: pure-white minimal UI that keeps its chrome out of sight until hovered, with tray integration.
 - **Simplified Chinese / English UI**: the whole window ships in both languages through a built-in dictionary (`ui/src/lib/i18n.tsx`, no extra dependency). The switch lives in Settings and applies instantly; the choice is stored under `localegress.lang` and defaults to `zh-CN`. Machine data (adapter names, process images, log lines) is never translated.
 - **Verified upstream hot-reload**: saving the upstream form now runs the same pipeline as a preset switch — validate, atomic write, render `config.generated.yaml`, `PUT /configs?force=true`, `GET /configs` read-back, then drop the sockets of the old endpoint. The supervisor re-reads `config/localegress.json`, so `activeUpstream` follows a hot-reload instead of naming the endpoint the service booted with.
@@ -86,4 +87,4 @@ LocalEgress render [--dry-run] [--print] [--out <path>]
 
 ## Where the Contract Lives
 
-The behavioural contract was frozen at the C# release and its text ships with that archive, in `docs/contract-spec.md` on the `legacy-csharp` branch; this branch carries no copy. Where the implementation and that document disagree, the code here and the results from real-machine acceptance runs win, and the document is brought in line afterwards. The outward shape — configuration layout, status fields, controller authentication, hot reload, hotspot state machine — still follows it.
+The behavioural contract for the environment layer was frozen at the C# release and its text ships with that archive, in `docs/contract-spec.md` on the `legacy-csharp` branch. The 2.3.0 upstream audit has its own contract in this branch: `docs/upstream-audit.md` describes the probes, the three-valued verdict, the states, the patch items and the log lines, and `docs/雷霆检查-2.3.0-施工报告.md` records what was built, what was verified and what is still open. Where the implementation and a document disagree, the code here and the results from real-machine acceptance runs win.

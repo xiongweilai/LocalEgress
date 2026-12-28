@@ -1,5 +1,15 @@
 /** Display derivations. Pure functions only, so a wrong sentence is a visible bug, not a hidden state. */
-import type { AdapterDto, AdaptersDto, ConfigDto, StatusSnapshot } from "./ipc";
+import type {
+  AdapterDto,
+  AdaptersDto,
+  AuditReport,
+  AuditStatus,
+  ConfigDto,
+  ProbeId,
+  ProbeResult,
+  StatusSnapshot,
+  Verdict,
+} from "./ipc";
 import type { Translate } from "./i18n";
 
 export type Tone = "ok" | "warn" | "bad" | "idle";
@@ -28,6 +38,113 @@ export const toneDot: Record<Tone, string> = {
   idle: "bg-[#D1D5DB]",
 };
 
+// ---------------------------------------------------------------------------
+// the thunder check (2.3.0) — every sentence below reads `status.audit` only
+// ---------------------------------------------------------------------------
+
+/** The seven probes in table order; the service's report already comes in this order, this is the fallback. */
+export const PROBE_ORDER: ProbeId[] = ["p1", "p2", "p3", "p4", "p5", "p6", "p7"];
+
+export function auditState(status: StatusSnapshot | null | undefined): AuditStatus | null {
+  const audit = status?.audit;
+  return audit && audit.state.length > 0 ? audit : null;
+}
+
+/** The gold claim: a report that finished, had no untested probe and has not expired. */
+export function auditGold(status: StatusSnapshot | null | undefined): boolean {
+  const audit = auditState(status);
+  if (!audit || audit.state !== "passed" || audit.expired) return false;
+  return audit.last?.tier === "passed";
+}
+
+/** `probe 3 of 7` arrives as the service's `message`; the number is the only part the view needs. */
+export function probeProgress(message: string): number {
+  const found = /probe\s+(\d+)\s*\/\s*7/i.exec(message);
+  return found ? Number(found[1]) : 0;
+}
+
+export function verdictTone(verdict: Verdict): Tone {
+  if (verdict === "pass") return "ok";
+  if (verdict === "leak") return "bad";
+  return "warn";
+}
+
+/** The overview headline for whichever audit state the service is in; `null` when the audit is off. */
+export function auditSentence(
+  status: StatusSnapshot | null | undefined,
+  t: Translate,
+): { tone: Tone; text: string } | null {
+  const audit = auditState(status);
+  if (!audit) return null;
+  switch (audit.state) {
+    case "checking":
+      if (audit.phase === "waiting-upstream") {
+        return { tone: "idle", text: t("head.auditWaiting", { n: audit.waitingSeconds }) };
+      }
+      if (audit.phase === "probing") {
+        return { tone: "idle", text: t("head.auditProbing", { n: probeProgress(audit.message) || 1 }) };
+      }
+      return { tone: "idle", text: t("audit.checking") };
+    case "passed": {
+      const tier = audit.last?.tier ?? null;
+      if (audit.expired) return { tone: "warn", text: t("head.auditStale") };
+      if (tier === "passed") return { tone: "ok", text: t("head.auditPassed") };
+      return { tone: "warn", text: t("head.auditPartial", { n: audit.last?.probes.filter((p) => p.verdict === "untested").length ?? 0 }) };
+    }
+    case "leak-found":
+      return {
+        tone: "bad",
+        text: t("head.auditLeaks", { n: audit.last?.probes.filter((p) => p.verdict === "leak").length ?? 0 }),
+      };
+    case "patching":
+      return { tone: "warn", text: t("head.auditPatching", { item: audit.patchItem || "—" }) };
+    case "upstream-down":
+      return { tone: "bad", text: t("head.auditUpstreamDown") };
+    default:
+      return null;
+  }
+}
+
+/** One row of the check table: the probe, its verdict, the readings and how long it took. */
+export function auditRows(report: AuditReport | null | undefined): {
+  id: ProbeId;
+  verdict: Verdict | null;
+  evidence: string;
+  millis: number;
+  path: string;
+}[] {
+  const byId = new Map<ProbeId, ProbeResult>();
+  for (const probe of report?.probes ?? []) byId.set(probe.probe, probe);
+  return PROBE_ORDER.map((id) => {
+    const probe = byId.get(id);
+    const evidence = probe ? [probe.evidence, probe.reason ? `reason=${probe.reason}` : ""].filter(Boolean).join(";") : "";
+    return {
+      id,
+      verdict: probe?.verdict ?? null,
+      evidence,
+      millis: probe?.millis ?? 0,
+      path: probe?.path ?? "none",
+    };
+  });
+}
+
+/** The one-line conclusion under the table. */
+export function auditTierText(report: AuditReport | null | undefined, t: Translate): string {
+  if (!report || !report.tier) return t("audit.noResult");
+  const leaks = report.probes.filter((probe) => probe.verdict === "leak").length;
+  const untested = report.probes.filter((probe) => probe.verdict === "untested").length;
+  switch (report.tier) {
+    case "passed":
+      return t("audit.tier.passed");
+    case "passed-with-untested":
+      return t("audit.tier.passed-with-untested", { n: untested });
+    case "leak-found":
+      return t("audit.tier.leak-found", { n: leaks });
+    default:
+      return t("audit.tier.upstream-down");
+  }
+}
+
 /** The single headline sentence of the overview. */
 export function headline(
   input: {
@@ -43,6 +160,10 @@ export function headline(
   // Order matters: a core that answers the controller but never created its tunnel is neither healthy nor a
   // generic recovery problem, and the lease can still be ACTIVE, so this must sit ahead of the carrying branch.
   if (tunStartFailed(status)) return { tone: "bad", text: t("head.tunStartFailed") };
+  // The audit owns the sentence whenever it is active: in standby there is no tunnel to describe, and the
+  // service's own verdict is what the user came for.
+  const audit = auditSentence(status, t);
+  if (audit) return audit;
   // Same reason, one step earlier: a `running` service whose adapter is down is a core carrying nothing. The
   // lease stays ACTIVE across a failed restart, so without this the green "carrying traffic" pill outlives
   // the tunnel itself — the field screenshot showed "0 connections · exit IP unreachable" under it.

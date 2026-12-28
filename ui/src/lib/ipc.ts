@@ -37,6 +37,54 @@ export interface StatusSnapshot {
   followTarget: string;
   /** Detail for the last follow attempt, empty when idle. */
   followMessage: string;
+  /** The upstream audit — the single source of the check table and the capsule (2.3.0). */
+  audit: AuditStatus;
+}
+
+export type Verdict = "pass" | "leak" | "untested";
+
+export type ProbeId = "p1" | "p2" | "p3" | "p4" | "p5" | "p6" | "p7";
+
+export interface ProbeResult {
+  probe: ProbeId;
+  verdict: Verdict;
+  /** `k=v;k=v` readings, no spaces. */
+  evidence: string;
+  /** A short machine word (`inconsistent`, `no-local-ipv6`, `dead-loopback`, …), empty on a pass. */
+  reason: string;
+  millis: number;
+  /** `upstream-socks5` | `upstream-http` | `direct` | `direct-udp` | `system` | `none` */
+  path: string;
+}
+
+export type AuditTier = "passed" | "passed-with-untested" | "leak-found" | "upstream-down";
+
+export interface AuditReport {
+  id: number;
+  trigger: string;
+  startedAt: string;
+  finishedAt: string;
+  tier: AuditTier | null;
+  probes: ProbeResult[];
+  exitIp: string;
+  exitCountry: string;
+  exitSources: string;
+  upstream: string;
+  message: string;
+}
+
+export interface AuditStatus {
+  /** `checking` | `passed` | `leak-found` | `patching` | `upstream-down`; empty when the audit is off. */
+  state: string;
+  /** `waiting-upstream` | `probing` | `idle`. */
+  phase: string;
+  since: string;
+  waitingSeconds: number;
+  expired: boolean;
+  patchItem: string;
+  patchNote: string;
+  message: string;
+  last: AuditReport | null;
 }
 
 export interface SnapshotDto {
@@ -374,6 +422,10 @@ export const exportDiag = (out: string | null, logs: number | null, dryRun: bool
   invoke<DiagDto>("export_diag", { out, logs, dryRun });
 
 export const requestRecovery = () => invoke<RecoveryDto>("request_recovery");
+/** "Check now": drops `data\audit-request.json`; the service answers on its next heartbeat. */
+export const requestAudit = () => invoke<RecoveryDto>("request_audit");
+/** A consented patch (`j4.1` … `j4.4`). For `j4.3` the window clears the residue before asking. */
+export const requestPatch = (item: string) => invoke<RecoveryDto>("request_patch", { item });
 export const openRoot = () => invoke<void>("open_root");
 export const copyText = (text: string) => invoke<void>("copy_text", { text });
 export const hideWindow = () => invoke<void>("hide_window");

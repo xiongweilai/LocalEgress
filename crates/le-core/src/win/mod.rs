@@ -26,9 +26,11 @@ pub mod adapter;
 pub mod firewall;
 pub mod listeners;
 pub mod mutex;
+pub mod netinfo;
 pub mod process;
 pub mod route;
 pub mod service;
+pub mod system_proxy;
 
 /// A Win32 failure: the numeric code, what we were doing, and the system text for the code.
 #[derive(Clone, PartialEq, Eq)]

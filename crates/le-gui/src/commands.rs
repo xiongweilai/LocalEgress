@@ -683,6 +683,60 @@ pub fn open_root(state: State<'_, AppState>) -> Result<(), String> {
     open_in_explorer(state.paths.root())
 }
 
+/// "Check now" (M4). The window only drops the request; the service owns the measurement, so the table can
+/// never show a value the service did not produce.
+#[tauri::command]
+pub fn request_audit(state: State<'_, AppState>) -> Result<RecoveryDto, String> {
+    write_request(&state.paths, "audit-request.json", serde_json::json!({}))
+}
+
+/// A user-consented patch (J4). `j4.3` is executed here because it is a WinINET write in the user's own
+/// session; everything else is a request the service answers.
+#[tauri::command]
+pub fn request_patch(state: State<'_, AppState>, item: String) -> Result<RecoveryDto, String> {
+    let item = item.trim().to_ascii_lowercase();
+    if !["j4.1", "j4.2", "j4.3", "j4.4"].contains(&item.as_str()) {
+        return Err(format!("unknown patch item: {item}"));
+    }
+    let mut cleared = String::new();
+    if item == "j4.3" {
+        // The residue is only cleared when every gate holds (proxy on, loopback only, silent). The service
+        // then re-checks P6 and records the outcome; a refusal here is not an error.
+        match crate::sys_proxy::clear_dead_loopback() {
+            Ok(Some(endpoint)) => cleared = endpoint,
+            Ok(None) => {}
+            Err(err) => return Err(format!("could not clear the loopback proxy: {err}")),
+        }
+    }
+    let requested_at = fsx::local_stamp();
+    write_request(
+        &state.paths,
+        "patch-request.json",
+        serde_json::json!({
+            "item": item,
+            "requestedAt": requested_at,
+            "requestedBy": "LocalEgress window",
+            "note": if cleared.is_empty() { String::new() } else { format!("cleared {cleared}") },
+        }),
+    )
+}
+
+fn write_request(paths: &AppPaths, name: &str, body: serde_json::Value) -> Result<RecoveryDto, String> {
+    let path = paths.data_dir().join(name);
+    let requested_at = fsx::local_stamp();
+    let mut body = body;
+    if let Some(object) = body.as_object_mut() {
+        object.insert("requestedAt".to_string(), serde_json::Value::String(requested_at.clone()));
+        object.insert(
+            "requestedBy".to_string(),
+            serde_json::Value::String("LocalEgress window".to_string()),
+        );
+    }
+    let text = serde_json::to_string_pretty(&body).map_err(|err| err.to_string())?;
+    atomic_write(&path, text.as_bytes()).map_err(|err| err.to_string())?;
+    Ok(RecoveryDto { requested_at, path: path.display().to_string() })
+}
+
 #[tauri::command]
 pub fn copy_text(text: String) -> Result<(), String> {
     crate::clipboard::set_text(&text)

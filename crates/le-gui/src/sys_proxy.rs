@@ -265,6 +265,36 @@ fn refresh_wininet() -> Result<(), String> {
 // watchdog
 // ---------------------------------------------------------------------------
 
+/// Clear a WinINET proxy that points **only** at loopback and does not answer. Returns the endpoint that was
+/// closed, or `None` when the gates refused (proxy off, a corporate/remote entry, or a live endpoint).
+///
+/// This is J4.3's only mechanism: the service can see the residue but cannot write the user's hive or notify
+/// WinINET, so the consented patch runs here, in the session that owns the key.
+pub fn clear_dead_loopback() -> Result<Option<String>, String> {
+    let Some((enable, server)) = reg::read() else { return Ok(None) };
+    if enable != 1 {
+        return Ok(None);
+    }
+    let Some(endpoint) = first_loopback_endpoint(&server) else { return Ok(None) };
+    if endpoint_is_alive(&endpoint) {
+        // A loopback proxy that answers may be the user's own tool: not ours to close.
+        return Ok(None);
+    }
+    reg::disable()?;
+    Ok(Some(endpoint))
+}
+
+/// Does the endpoint accept a TCP connection right now?
+fn endpoint_is_alive(endpoint: &str) -> bool {
+    use std::net::{TcpStream, ToSocketAddrs};
+    let with_port = if endpoint.contains(':') { endpoint.to_string() } else { format!("{endpoint}:80") };
+    let Ok(mut addresses) = with_port.to_socket_addrs() else { return false };
+    match addresses.next() {
+        Some(address) => TcpStream::connect_timeout(&address, Duration::from_millis(400)).is_ok(),
+        None => false,
+    }
+}
+
 /// Spawn the watchdog thread. It runs one check before the first sleep, then re-checks every [`POLL`].
 pub fn spawn(app: AppHandle, paths: AppPaths) {
     std::thread::spawn(move || {

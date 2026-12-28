@@ -28,6 +28,8 @@ pub struct LocalEgressConfig {
     pub governor: GovernorConfig,
     pub doctor: DoctorConfig,
     pub controller: ControllerSection,
+    /// The upstream audit ("雷霆检查"). Present since 2.3.0; absent means its defaults.
+    pub audit: AuditConfig,
 }
 
 impl Default for LocalEgressConfig {
@@ -46,6 +48,7 @@ impl Default for LocalEgressConfig {
             governor: GovernorConfig::default(),
             doctor: DoctorConfig::default(),
             controller: ControllerSection::default(),
+            audit: AuditConfig::default(),
         }
     }
 }
@@ -85,6 +88,7 @@ impl LocalEgressConfig {
         }
         self.supervisor.log_keep = self.supervisor.log_keep.clamp(1, 20);
         self.tun.mtu = self.tun.mtu.clamp(1280, 9000);
+        self.audit.normalize();
     }
 
     /// `hotspot_compat` is `bool?`: absent means enabled (contract §2).
@@ -604,6 +608,85 @@ impl Default for ControllerSection {
     }
 }
 
+/// The `audit` section — the milestone reform's knobs (spec §5 U1/U2/U4/U8).
+///
+/// An install that predates this section has no `audit` key at all, and `serde(default)` gives it the
+/// **new** behaviour: the service starts as an inspector of the upstream instead of a TUN grabber. That is
+/// the point of the release, so it is not hidden behind "absent means old"; the escape hatch is explicit —
+/// `"enabled": false` restores the 2.2.x start-the-core-immediately flow, and the settings write it as a
+/// visible choice rather than a silent fallback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AuditConfig {
+    /// Run the thunder check and gate the core on its verdict. `false` = the pre-2.3 flow.
+    pub enabled: Option<bool>,
+    /// S1–S3: how long the service waits for the upstream before saying `upstream-down`.
+    pub wait_seconds: u64,
+    /// P0.2: one probe's budget, and how many times it is retried inside that budget.
+    pub probe_timeout_ms: u64,
+    pub probe_retry: u32,
+    /// S6: minimum gap between two automatic checks; a burst of changes merges into one.
+    pub debounce_seconds: u64,
+    /// M3/U8: after this age the last report is shown as expired and re-run.
+    pub result_max_age_seconds: u64,
+    /// P4/U4: key sites whose region is compared with the exit country.
+    pub sites: Vec<String>,
+    /// J6/U6: patch without asking. Off by default — tell first, act on consent.
+    pub auto_patch: bool,
+    /// J1: stay silent (no TUN) when every probe passed. `false` = keep building the tunnel after a pass.
+    pub standby_when_passed: Option<bool>,
+}
+
+impl Default for AuditConfig {
+    fn default() -> Self {
+        Self {
+            enabled: Some(true),
+            wait_seconds: crate::audit::DEFAULT_WAIT_SECONDS,
+            probe_timeout_ms: crate::audit::DEFAULT_PROBE_TIMEOUT_MS,
+            probe_retry: crate::audit::DEFAULT_PROBE_RETRY,
+            debounce_seconds: crate::audit::DEFAULT_DEBOUNCE_SECONDS,
+            result_max_age_seconds: crate::audit::DEFAULT_RESULT_MAX_AGE_SECONDS,
+            sites: vec!["www.google.com".to_string()],
+            auto_patch: false,
+            standby_when_passed: Some(true),
+        }
+    }
+}
+
+impl AuditConfig {
+    /// `bool?`: absent means enabled — the reform is the default.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.unwrap_or(true)
+    }
+
+    /// `bool?`: absent means "stay silent when everything passed".
+    pub fn stands_by(&self) -> bool {
+        self.standby_when_passed.unwrap_or(true)
+    }
+
+    /// Clamp to the ranges the service can actually honour, so a hand-edited file cannot make the check
+    /// spin (0 s debounce) or wait forever. Idempotent.
+    pub fn normalize(&mut self) {
+        // One second is the shortest window that still means "wait at all"; a hand-edited 0 would be a
+        // deadline in the past, which reads as a refusal rather than a wait.
+        self.wait_seconds = self.wait_seconds.clamp(1, 900);
+        self.probe_timeout_ms = self.probe_timeout_ms.clamp(1_000, 20_000);
+        self.probe_retry = self.probe_retry.min(3);
+        self.debounce_seconds = self.debounce_seconds.clamp(5, 600);
+        self.result_max_age_seconds = self.result_max_age_seconds.clamp(60, 86_400);
+        if self.sites.len() > 8 {
+            self.sites.truncate(8);
+        }
+        for site in &mut self.sites {
+            *site = site.trim().to_ascii_lowercase();
+        }
+        self.sites.retain(|site| !site.is_empty() && site.contains('.'));
+        if self.sites.is_empty() {
+            self.sites.push("www.google.com".to_string());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -698,9 +781,32 @@ mod tests {
         assert_eq!(normalized.effective_log_copies(), 7);
     }
 
+    /// The clamp the service runs on every load: a hand-edited window of zero must not become a refusal or a
+    /// spin, and the key-site list must not keep blanks or hostnames a redirect can never name.
     #[test]
-    fn log_copies_and_mtu_are_clamped() {
-        let mut cfg = LocalEgressConfig::from_json(r#"{"version":1,"supervisor":{"log_keep":0},"tun":{"mtu":64}}"#)
+    fn the_audit_section_is_clamped_to_windows_it_can_honour() {
+        let mut cfg = LocalEgressConfig::from_json(
+            r#"{"version":1,"audit":{"enabled":false,"wait_seconds":0,"probe_timeout_ms":10,"probe_retry":9,"debounce_seconds":0,"result_max_age_seconds":1,"sites":[" WWW.Google.com ","","no-dot"]}}"#,
+        )
+        .expect("parse");
+        assert!(!cfg.audit.is_enabled(), "an explicit false is the 2.2.x escape hatch");
+        cfg.normalize();
+        assert_eq!(cfg.audit.wait_seconds, 1);
+        assert_eq!(cfg.audit.probe_timeout_ms, 1_000);
+        assert_eq!(cfg.audit.probe_retry, 3);
+        assert_eq!(cfg.audit.debounce_seconds, 5);
+        assert_eq!(cfg.audit.result_max_age_seconds, 60);
+        assert_eq!(cfg.audit.sites, vec!["www.google.com".to_string()]);
+
+        // Absent means on: the reform is the shipped default, not a hidden opt-in.
+        let shipped = LocalEgressConfig::default();
+        assert!(shipped.audit.is_enabled());
+        assert!(shipped.audit.stands_by(), "a passing audit keeps the TUN down (J1)");
+        assert!(!shipped.audit.auto_patch, "a patch needs consent (J6)");
+    }
+
+    #[test]
+    fn log_copies_and_mtu_are_clamped() {        let mut cfg = LocalEgressConfig::from_json(r#"{"version":1,"supervisor":{"log_keep":0},"tun":{"mtu":64}}"#)
             .expect("parse");
         cfg.normalize();
         assert_eq!(cfg.supervisor.log_keep, 1);

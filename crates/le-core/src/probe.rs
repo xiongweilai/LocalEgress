@@ -289,6 +289,140 @@ pub fn fetch_via_socks5(
     parse_payload(&body).ok_or_else(|| ProbeError::Payload(summarise(&body)))
 }
 
+/// Ask the address service through an **HTTP** upstream: open a `CONNECT` tunnel, then send the plain GET
+/// over it. Same measurement as [`fetch_via_socks5`], for the installs whose upstream speaks HTTP.
+pub fn fetch_via_http_proxy(
+    proxy: SocketAddr,
+    endpoint: &Endpoint,
+    timeout: Duration,
+) -> Result<IpProbe, ProbeError> {
+    if timeout.is_zero() {
+        return Err(ProbeError::Timeout);
+    }
+    let deadline = Instant::now() + timeout;
+    let stream = http_connect(proxy, endpoint, deadline)?;
+    let body = http_get_over(stream, endpoint, deadline)?;
+    parse_payload(&body).ok_or_else(|| ProbeError::Payload(summarise(&body)))
+}
+
+/// Open an HTTP `CONNECT` tunnel and leave the stream positioned for one request.
+fn http_connect(proxy: SocketAddr, endpoint: &Endpoint, deadline: Instant) -> Result<TcpStream, ProbeError> {
+    let mut stream = TcpStream::connect_timeout(&proxy, remaining(deadline)?)
+        .map_err(|err| ProbeError::Transport(err.to_string()))?;
+    arm(&stream, deadline)?;
+    let request = format!(
+        "CONNECT {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: LocalEgress/2.3\r\n\r\n",
+        endpoint.authority(),
+        endpoint.authority()
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|err| ProbeError::Transport(err.to_string()))?;
+    let head = read_head(&mut stream, deadline)?;
+    let status_line = head.lines().next().unwrap_or_default();
+    let code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| ProbeError::Payload(format!("CONNECT reply unparsed: {status_line}")))?;
+    if code != 200 {
+        return Err(ProbeError::Status(code));
+    }
+    Ok(stream)
+}
+
+/// One response head, and only the head: the key sites P4 asks redirect in it, and a body would just cost
+/// time. `status` is the HTTP code, `location` the `Location:` value verbatim.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeadAnswer {
+    pub status: u16,
+    pub location: String,
+}
+
+/// Send a `GET` through the configured upstream and read the status line plus the redirect target.
+pub fn head_via_proxy(
+    kind: UpstreamKind,
+    proxy: SocketAddr,
+    endpoint: &Endpoint,
+    timeout: Duration,
+) -> Result<HeadAnswer, ProbeError> {
+    if timeout.is_zero() {
+        return Err(ProbeError::Timeout);
+    }
+    let deadline = Instant::now() + timeout;
+    let mut stream = match kind {
+        UpstreamKind::Socks5 => socks5_connect(proxy, &endpoint.host, endpoint.port, deadline)?,
+        UpstreamKind::Http => http_connect(proxy, endpoint, deadline)?,
+    };
+    arm(&stream, deadline)?;
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: LocalEgress/2.3\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+        endpoint.path,
+        endpoint.authority()
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|err| ProbeError::Transport(err.to_string()))?;
+    let head = read_head(&mut stream, deadline)?;
+    Ok(parse_head(&head))
+}
+
+/// `HTTP/1.1 302 Found` + `Location: …` → [`HeadAnswer`]. Missing pieces are empty, never guesses.
+pub fn parse_head(head: &str) -> HeadAnswer {
+    let mut lines = head.lines();
+    let status = lines
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0);
+    let mut location = String::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("location") {
+                location = value.trim().to_string();
+                break;
+            }
+        }
+    }
+    HeadAnswer { status, location }
+}
+
+/// Read an HTTP head (through the blank line) from a stream, bounded by the deadline.
+fn read_head(stream: &mut TcpStream, deadline: Instant) -> Result<String, ProbeError> {
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 512];
+    loop {
+        arm(stream, deadline)?;
+        let read = stream.read(&mut chunk).map_err(|err| match err.kind() {
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => ProbeError::Timeout,
+            other => ProbeError::Transport(other.to_string()),
+        })?;
+        if read == 0 {
+            return Err(ProbeError::Payload("proxy closed the CONNECT before answering".to_string()));
+        }
+        raw.extend_from_slice(&chunk[..read]);
+        if raw.windows(4).any(|window| window == b"\r\n\r\n") {
+            return Ok(String::from_utf8_lossy(&raw).into_owned());
+        }
+        if raw.len() > MAX_BODY {
+            return Err(ProbeError::Payload("CONNECT reply head too long".to_string()));
+        }
+    }
+}
+
+/// Route one measurement through whatever the config's upstream speaks.
+pub fn fetch_via_proxy(
+    kind: UpstreamKind,
+    proxy: SocketAddr,
+    endpoint: &Endpoint,
+    timeout: Duration,
+) -> Result<IpProbe, ProbeError> {
+    match kind {
+        UpstreamKind::Socks5 => fetch_via_socks5(proxy, endpoint, timeout),
+        UpstreamKind::Http => fetch_via_http_proxy(proxy, endpoint, timeout),
+    }
+}
+
 /// The SOCKS5 greeting only: proves a SOCKS5 server is listening and accepts "no authentication".
 ///
 /// Used by the endpoint test, where a refused `CONNECT` is still a live proxy — the refusal *is* the

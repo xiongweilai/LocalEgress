@@ -1,6 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  auditGold,
+  auditRows,
+  auditSentence,
+  auditTierText,
   compatTestDomain,
   compatDomainList,
   parseCompatDomains,
@@ -9,6 +13,7 @@ import {
   BUILTIN_AGENT_COMPAT_DOMAINS,
   egressPath,
   isFakeIpv4,
+  probeProgress,
   serviceIsRunning,
   shouldSeedDraft,
   tunStartFailed,
@@ -16,8 +21,9 @@ import {
   TUN_START_FAILED,
   headline,
   recoveryOutcome,
+  verdictTone,
 } from "./derive.ts";
-import type { ConfigDto, StatusSnapshot } from "./ipc";
+import type { AuditReport, ConfigDto, ProbeResult, StatusSnapshot } from "./ipc";
 import type { Translate } from "./i18n";
 
 function snapshot(over: Partial<StatusSnapshot>): StatusSnapshot {
@@ -48,6 +54,17 @@ function snapshot(over: Partial<StatusSnapshot>): StatusSnapshot {
     followState: "",
     followTarget: "",
     followMessage: "",
+    audit: {
+      state: "",
+      phase: "",
+      since: "",
+      waitingSeconds: 0,
+      expired: false,
+      patchItem: "",
+      patchNote: "",
+      message: "",
+      last: null,
+    },
     ...over,
   };
 }
@@ -324,4 +341,140 @@ test("shouldSeedDraft keeps the local draft while unsaved edits are dirty", () =
   // No snapshot yet: never seed.
   assert.ok(!shouldSeedDraft(noConfig, false));
   assert.ok(!shouldSeedDraft(noConfig, true));
+});
+
+// ---------------------------------------------------------------------------
+// the thunder check — sentences and the gold claim
+// ---------------------------------------------------------------------------
+
+/** Keeps the `{n}` number in the returned text so a count can be asserted. */
+const counting = ((key: string, vars?: Record<string, string | number>) =>
+  vars && typeof vars.n === "number" ? `${key}#${vars.n}` : key) as unknown as Translate;
+
+function probe(id: ProbeResult["probe"], verdict: ProbeResult["verdict"], over: Partial<ProbeResult> = {}): ProbeResult {
+  return { probe: id, verdict, evidence: "", reason: "", millis: 12, path: "upstream-socks5", ...over };
+}
+
+function report(over: Partial<AuditReport> = {}): AuditReport {
+  return {
+    id: 1,
+    trigger: "service-start",
+    startedAt: "2026-12-29T10:00:00Z",
+    finishedAt: "2026-12-29T10:00:05Z",
+    tier: "passed",
+    probes: [
+      probe("p1", "pass", { evidence: "a=1.2.3.4;b=1.2.3.4" }),
+      probe("p2", "pass"),
+      probe("p3", "pass"),
+      probe("p4", "pass"),
+      probe("p5", "pass"),
+      probe("p6", "pass"),
+      probe("p7", "pass"),
+    ],
+    exitIp: "1.2.3.4",
+    exitCountry: "US",
+    exitSources: "ip-api:1.2.3.4/US;ipify:1.2.3.4",
+    upstream: "socks5",
+    message: "",
+    ...over,
+  };
+}
+
+function withAudit(over: Partial<StatusSnapshot["audit"]>): StatusSnapshot {
+  return snapshot({
+    audit: {
+      state: "passed",
+      phase: "",
+      since: "",
+      waitingSeconds: 0,
+      expired: false,
+      patchItem: "",
+      patchNote: "",
+      message: "",
+      last: report(),
+      ...over,
+    },
+  });
+}
+
+test("a seven-probe pass is the only gold claim", () => {
+  const status = withAudit({});
+  assert.ok(auditGold(status));
+  assert.deepEqual(auditSentence(status, counting), { tone: "ok", text: "head.auditPassed" });
+  // One untested probe is a pass, but not a gold one: the view must not borrow the stronger claim.
+  const partial = withAudit({ last: report({ tier: "passed-with-untested", probes: [probe("p1", "pass"), probe("p3", "untested")] }) });
+  assert.ok(!auditGold(partial));
+  assert.deepEqual(auditSentence(partial, counting), { tone: "warn", text: "head.auditPartial#1" });
+  // An expired pass stops being gold and says why.
+  const stale = withAudit({ expired: true });
+  assert.ok(!auditGold(stale));
+  assert.deepEqual(auditSentence(stale, counting), { tone: "warn", text: "head.auditStale" });
+});
+
+test("the leak sentence counts leaks, not untested rows", () => {
+  const status = withAudit({
+    state: "leak-found",
+    last: report({
+      tier: "leak-found",
+      probes: [probe("p1", "leak"), probe("p2", "leak"), probe("p3", "untested"), probe("p6", "pass")],
+    }),
+  });
+  assert.ok(!auditGold(status));
+  assert.deepEqual(auditSentence(status, counting), { tone: "bad", text: "head.auditLeaks#2" });
+});
+
+test("checking distinguishes the wait from the probes", () => {
+  const waiting = withAudit({ state: "checking", phase: "waiting-upstream", waitingSeconds: 30, last: null });
+  assert.deepEqual(auditSentence(waiting, counting), { tone: "idle", text: "head.auditWaiting#30" });
+  const probing = withAudit({ state: "checking", phase: "probing", message: "probe 4/7 p5" });
+  assert.equal(probeProgress("probe 4/7 p5"), 4);
+  assert.equal(probeProgress(""), 0);
+  assert.deepEqual(auditSentence(probing, counting), { tone: "idle", text: "head.auditProbing#4" });
+});
+
+test("an audit that is off leaves the old headline alone", () => {
+  const status = withAudit({ state: "", last: null });
+  assert.ok(!auditGold(status));
+  assert.equal(auditSentence(status, counting), null);
+  // An older service writes no audit block at all.
+  assert.equal(auditSentence(snapshot({ audit: undefined as unknown as StatusSnapshot["audit"] }), counting), null);
+});
+
+test("the table always has seven rows in probe order, missing ones blank", () => {
+  const rows = auditRows(report({ probes: [probe("p7", "pass"), probe("p1", "leak", { reason: "inconsistent" })] }));
+  assert.equal(rows.length, 7);
+  assert.deepEqual(rows.map((row) => row.id), ["p1", "p2", "p3", "p4", "p5", "p6", "p7"]);
+  assert.equal(rows[0].verdict, "leak");
+  assert.equal(rows[0].evidence, "reason=inconsistent");
+  assert.equal(rows[1].verdict, null);
+  assert.equal(rows[1].evidence, "");
+  assert.equal(rows[6].verdict, "pass");
+  assert.equal(auditRows(null).length, 7);
+});
+
+test("the tier line speaks the tier, and a missing report is not a pass", () => {
+  assert.equal(auditTierText(report(), counting), "audit.tier.passed");
+  assert.equal(auditTierText(report({ tier: "passed-with-untested", probes: [probe("p3", "untested")] }), counting), "audit.tier.passed-with-untested#1");
+  assert.equal(auditTierText(report({ tier: "leak-found", probes: [probe("p2", "leak")] }), counting), "audit.tier.leak-found#1");
+  assert.equal(auditTierText(report({ tier: "upstream-down", probes: [] }), counting), "audit.tier.upstream-down");
+  assert.equal(auditTierText(null, counting), "audit.noResult");
+  assert.equal(verdictTone("pass"), "ok");
+  assert.equal(verdictTone("leak"), "bad");
+  assert.equal(verdictTone("untested"), "warn");
+});
+
+test("headline defers to the audit while it is active", () => {
+  // In standby the service is running but has no tunnel: without the audit branch this would read "not
+  // serving", which is exactly what a passed audit says is fine.
+  const t = ((key: string) => key) as unknown as Translate;
+  const out = headline({ present: true, status: withAudit({}) }, t, "upstream");
+  assert.equal(out.tone, "ok");
+  assert.equal(out.text, "head.auditPassed");
+  // A failed TUN still wins: it is a fact the audit cannot explain away.
+  const broken = headline(
+    { present: true, status: { ...withAudit({}), service: TUN_START_FAILED } },
+    t,
+    "upstream",
+  );
+  assert.equal(broken.text, "head.tunStartFailed");
 });

@@ -26,6 +26,7 @@ use windows_sys::Win32::System::Services::{
     SERVICE_WIN32_OWN_PROCESS,
 };
 
+mod audit_runner;
 mod core_proc;
 mod hotspot;
 mod supervisor;

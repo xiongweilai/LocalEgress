@@ -9,6 +9,7 @@ import type {
   StatusSnapshot,
 } from "../lib/ipc";
 import {
+  auditGold,
   countryTag,
   egressAdapter,
   egressPath,
@@ -99,12 +100,20 @@ export function Overview({
   const serviceDown =
     present && status?.service !== "recovery-required" && (!running || status?.controller === false);
 
-  // Capsule third state: gold "connected" only when genuinely healthy. Stopped, missing snapshot, or a
-  // controller that is not answering all fall to the neutral gray idle state — never a gold "connected".
+  // Capsule third state: gold "connected" only when genuinely healthy — the service's own end-to-end verdict,
+  // or an audit that finished, passed seven probes and has not expired. In standby there is no TUN to ask,
+  // so the audit is the verdict that counts (the whole point of 2.3.0).
   const controllerUp = status?.controller ?? false;
-  const healthy = present && running && controllerUp && head.tone === "ok";
+  const goldByAudit = present && auditGold(status);
+  const healthy = goldByAudit || (present && running && controllerUp && head.tone === "ok");
   const capsuleState = paused ? "paused" : healthy ? "connected" : "idle";
-  const capsuleText = paused ? t("ov.paused") : healthy ? t("ov.connected") : head.text;
+  const capsuleText = paused
+    ? t("ov.paused")
+    : goldByAudit
+      ? head.text
+      : healthy
+        ? t("ov.connected")
+        : head.text;
 
   const copy = async () => {
     if (endpoint.length === 0) return;
@@ -471,5 +480,16 @@ function emptyStatus(): StatusSnapshot {
     followState: "",
     followTarget: "",
     followMessage: "",
+    audit: {
+      state: "",
+      phase: "",
+      since: "",
+      waitingSeconds: 0,
+      expired: false,
+      patchItem: "",
+      patchNote: "",
+      message: "",
+      last: null,
+    },
   };
 }

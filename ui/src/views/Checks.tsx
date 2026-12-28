@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { copyText, errorText, probeExitIps, readLogTail, testUpstream } from "../lib/ipc";
+import { copyText, errorText, probeExitIps, readLogTail, requestAudit, testUpstream } from "../lib/ipc";
 import type {
   CheckDto,
   ConfigDto,
@@ -13,6 +13,7 @@ import { formatMillis, formatStamp, logLabel, probeTone } from "../lib/derive";
 import { useI18n } from "../lib/i18n";
 import type { MessageKey, Translate } from "../lib/i18n";
 import { Dot, GhostButton, SectionLabel } from "../components/Primitives";
+import { AuditPanel } from "../components/AuditPanel";
 import { ResolveCheck } from "../components/ResolveCheck";
 import { compatDomainList } from "../lib/derive";
 
@@ -110,6 +111,26 @@ export function Checks({
   const [active, setActive] = useState<ActiveResult | null>(null);
   const [running, setRunning] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [auditBusy, setAuditBusy] = useState(false);
+
+  // A manual check is only a request: the service owns the probes, so the window just asks and waits for the
+  // next snapshot. Errors are shown as-is — a refused request must not look like a quiet success.
+  const runAudit = async () => {
+    setAuditBusy(true);
+    try {
+      await requestAudit();
+    } catch (error) {
+      setActive({
+        at: formatStamp(new Date().toISOString()),
+        probe: null,
+        probeError: errorText(error),
+        endpoint: null,
+        endpointError: "",
+      });
+    } finally {
+      setAuditBusy(false);
+    }
+  };
 
   const runActive = async () => {
     setRunning(true);
@@ -149,6 +170,12 @@ export function Checks({
 
   return (
     <div className="mx-auto max-w-[920px]">
+      <AuditPanel
+        audit={snapshot?.status?.audit ?? null}
+        onRun={() => void runAudit()}
+        running={auditBusy}
+      />
+
       <section className="card mb-5">
         <div className="flex items-baseline justify-between">
           <SectionLabel>{t("ck.section")}</SectionLabel>

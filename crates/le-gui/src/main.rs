@@ -214,6 +214,8 @@ fn main() {
             commands::flush_dns_cache,
             commands::export_diag,
             commands::request_recovery,
+            commands::request_audit,
+            commands::request_patch,
             commands::open_root,
             commands::copy_text,
             commands::hide_window,

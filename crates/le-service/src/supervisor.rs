@@ -31,6 +31,8 @@ use le_core::win::listeners::{list_tcp_listeners, TcpListenerInfo};
 use le_core::win::process::{path_of, pids_under, start_ticks};
 use le_core::{AppPaths, LocalEgressConfig};
 
+use crate::audit_runner::{self, AuditRuntime, Startup};
+
 /// Bound on the upstream socket check. A listening socket answers in microseconds; anything slower is a
 /// fact worth reporting as "not reachable" rather than blocking the heartbeat.
 const UPSTREAM_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
@@ -221,50 +223,99 @@ impl Supervisor {
         live.observe(&paths, &settings, &mut status);
         self.publish(&paths, &mut status, &logs);
 
-        // Before a core can create its tunnel, the machine has to be free of the previous attempt: an
-        // orphan core of ours still holding the adapter, and the adapter itself when a crash left it behind.
-        let heal = self.heal_before_start(&paths, &settings, &logs);
-        let (tun_baseline, tun_healed) = (heal.baseline, heal.healed);
-        // A leftover adapter that could not be removed is a hard stop: the core would bind 9090, fail to
-        // create the TUN and carry nothing, which is exactly the false green this release is about.
-        let mut core = match heal.blocked {
-            Some(reason) => {
-                self.record_tun_failure(&paths, &mut status, &logs, reason);
-                None
-            }
-            None => self.start_core(&paths, &mut status, &logs),
+        // ---- the thunder check's gate (spec S1–S3) -------------------------
+        //
+        // A service that grabs the tunnel before it knows the upstream can carry a packet is the 2.2.x
+        // behaviour this milestone replaces. The audit goes first; a core is only spawned when the user has
+        // asked for a takeover (patch j4.1) or when the audit is switched off in the config.
+        let mut audit = AuditRuntime::new();
+        let startup = if settings.audit.is_enabled() {
+            let base = status.clone();
+            let publish_audit = |state: &le_core::audit::AuditStatus| {
+                let mut snap = base.clone();
+                snap.audit = state.clone();
+                self.publish(&paths, &mut snap, &logs);
+            };
+            audit.wait_then_check(&settings, &logs.watcher, stop, &publish_audit)
+        } else {
+            Startup::Proceed
         };
-        let core_log_mark = core_proc::log_size(paths.root());
-        // A core that failed to start, or one that does not answer, must not be reported as running. Nor
-        // may one that answers while its TUN create failed: that one is alive but carries nothing.
-        if core.is_some()
-            && self.wait_for_controller(&paths, stop, &mut status, &logs, core.as_ref())
-            && self.verify_core_ready(
-                stop,
-                &mut core,
-                ReadyCheck {
-                    paths: &paths,
-                    settings: &settings,
-                    status: &mut status,
-                    logs: &logs,
-                    log_offset: core_log_mark,
-                    tun_baseline,
-                    tun_healed,
-                },
-            )
-        {
+        if startup == Startup::Stop {
+            logs.guard("stopped while waiting for the upstream; no TUN was created");
+            return self.stop(paths, &mut lease, None, &mut status, &logs);
+        }
+        audit.set_fingerprint(&audit_runner::fingerprint(&status));
+
+        let mut core: Option<CoreProcess> = None;
+        let mut tun_baseline: Option<TunnelId> = None;
+        let mut tun_healed = false;
+        if startup == Startup::Proceed {
+            // Before a core can create its tunnel, the machine has to be free of the previous attempt: an
+            // orphan core of ours still holding the adapter, and the adapter itself when a crash left it
+            // behind.
+            let heal = self.heal_before_start(&paths, &settings, &logs);
+            tun_baseline = heal.baseline;
+            tun_healed = heal.healed;
+            // A leftover adapter that could not be removed is a hard stop: the core would bind 9090, fail to
+            // create the TUN and carry nothing, which is exactly the false green this release is about.
+            core = match heal.blocked {
+                Some(reason) => {
+                    self.record_tun_failure(&paths, &mut status, &logs, reason);
+                    None
+                }
+                None => self.start_core(&paths, &mut status, &logs),
+            };
+            let core_log_mark = core_proc::log_size(paths.root());
+            // A core that failed to start, or one that does not answer, must not be reported as running. Nor
+            // may one that answers while its TUN create failed: that one is alive but carries nothing.
+            if core.is_some()
+                && self.wait_for_controller(&paths, stop, &mut status, &logs, core.as_ref())
+                && self.verify_core_ready(
+                    stop,
+                    &mut core,
+                    ReadyCheck {
+                        paths: &paths,
+                        settings: &settings,
+                        status: &mut status,
+                        logs: &logs,
+                        log_offset: core_log_mark,
+                        tun_baseline: tun_baseline.clone(),
+                        tun_healed,
+                    },
+                )
+            {
+                if let Err(err) = lease.activate() {
+                    logs.guard(&format!("activating the lease failed: {err}"));
+                }
+                status.lease_phase = lease.phase().as_str().to_string();
+                status.controller = true;
+                status.health = true;
+                status.service = "running".to_string();
+                status.recovery_blocked = false;
+                status.recovery_blocked_reason.clear();
+                logs.guard(&format!(
+                    "core {} answered on the controller port and the TUN adapter is up",
+                    core.as_ref().map_or(0, CoreProcess::pid)
+                ));
+            }
+        } else {
+            // Standby is a real state, not a failure: the service holds the lease, publishes, and carries
+            // nothing. `health` stays false because no tunnel exists — the audit block is the explanation,
+            // and the window reads it instead of guessing from this flag.
             if let Err(err) = lease.activate() {
                 logs.guard(&format!("activating the lease failed: {err}"));
             }
             status.lease_phase = lease.phase().as_str().to_string();
-            status.controller = true;
-            status.health = true;
+            status.controller = false;
+            status.health = false;
             status.service = "running".to_string();
             status.recovery_blocked = false;
             status.recovery_blocked_reason.clear();
+            audit.mirror(&mut status);
+            self.publish(&paths, &mut status, &logs);
             logs.guard(&format!(
-                "core {} answered on the controller port and the TUN adapter is up",
-                core.as_ref().map_or(0, CoreProcess::pid)
+                "audit gate: standing by without a TUN (state {})",
+                if status.audit.state.is_empty() { "checking" } else { &status.audit.state }
             ));
         }
         // Remember when a start ended in a TUN failure, so a recovery asked for seconds later does not spawn
@@ -275,6 +326,25 @@ impl Supervisor {
         loop {
             if stop.load(Ordering::SeqCst) {
                 break;
+            }
+
+            // 0. A user-consented patch (J4) is consumed exactly once. The window writes
+            //    `patch-request.json` only from an explicit button, so silence here is the default (J6/U6).
+            if let Some(request) = audit_runner::take_request(&paths.patch_request_file(), &logs.watcher) {
+                self.handle_patch(
+                    &paths,
+                    &settings,
+                    &mut status,
+                    &logs,
+                    &mut audit,
+                    &mut core,
+                    stop,
+                    &mut tun_baseline,
+                    &mut tun_healed,
+                    &request,
+                );
+                last_tun_fail = (status.service == TUN_START_FAILED).then(Instant::now);
+                self.publish(&paths, &mut status, &logs);
             }
 
             // 1. A dead core is a fact, not a retry loop: say so and stay honest until a recovery is asked for.
@@ -297,6 +367,17 @@ impl Supervisor {
 
             // 2. A recovery request is consumed exactly once, whether or not it can be honoured.
             if let Some(request) = take_recovery_request(&paths.recovery_request_file()) {
+                if settings.audit.is_enabled()
+                    && core.is_none()
+                    && status.audit.state_enum() != Some(le_core::audit::AuditState::LeakFound)
+                {
+                    // In standby there is no core to recover; starting one here would be an unasked-for
+                    // takeover, which is exactly what J1 forbids. The button that means "take over" is j4.1.
+                    logs.guard(
+                        "recovery requested while the audit holds the machine in standby; nothing to recover, request consumed",
+                    );
+                    continue;
+                }
                 logs.guard(&format!(
                     "recovery requested by {} at {}",
                     if request.requested_by.is_empty() { "unknown" } else { &request.requested_by },
@@ -379,6 +460,19 @@ impl Supervisor {
                     status.health = status.adapter;
                 }
                 self.tick_follow(&paths, &mut follow, &mut status, &logs);
+                // The audit rides the heartbeat: one manual request, one upstream change, one expiry — all
+                // merged by its own debounce, so a flapping upstream cannot write a report per second.
+                if settings.audit.is_enabled() {
+                    let fingerprint = audit_runner::fingerprint(&status);
+                    let base = status.clone();
+                    let publish_audit = |state: &le_core::audit::AuditStatus| {
+                        let mut snap = base.clone();
+                        snap.audit = state.clone();
+                        self.publish(&paths, &mut snap, &logs);
+                    };
+                    audit.tick(&paths, &settings, &logs.watcher, &fingerprint, &publish_audit);
+                    audit.mirror(&mut status);
+                }
                 self.publish(&paths, &mut status, &logs);
                 next_tick = Instant::now() + self.cfg.tick;
             }
@@ -388,6 +482,188 @@ impl Supervisor {
 
         hotspot.shutdown(&mut status, &logs);
         self.stop(paths, &mut lease, core, &mut status, &logs)
+    }
+
+    /// Execute a consented patch (J4) and record the outcome. Never reached without a request file: the
+    /// window writes one only from an explicit button, so nothing here runs on its own (J6/U6).
+    fn handle_patch(
+        &self,
+        paths: &AppPaths,
+        settings: &LocalEgressConfig,
+        status: &mut StatusSnapshot,
+        logs: &Logs,
+        audit: &mut AuditRuntime,
+        core: &mut Option<CoreProcess>,
+        stop: &AtomicBool,
+        tun_baseline: &mut Option<TunnelId>,
+        tun_healed: &mut bool,
+        request: &audit_runner::RequestFile,
+    ) {
+        let item = if request.item.trim().is_empty() { "j4.1" } else { request.item.trim() };
+        let by = if request.requested_by.trim().is_empty() { "unknown" } else { request.requested_by.trim() };
+        logs.guard(&format!(
+            "patch requested: item {item} by {by} at {} (consent recorded)",
+            if request.requested_at.trim().is_empty() { "unknown" } else { &request.requested_at }
+        ));
+
+        let publish_with = |status: &StatusSnapshot, audit: &AuditRuntime, logs: &Logs| {
+            let mut snap = status.clone();
+            audit.mirror(&mut snap);
+            self.publish(paths, &mut snap, logs);
+        };
+
+        match item {
+            "j4.1" => {
+                // The declared mechanism (U10): the consented takeover starts the core exactly like a normal
+                // start — same heal, same verifier — and the re-check decides whether the leak is gone.
+                audit.patch_enter("j4.1", by, &logs.watcher);
+                publish_with(status, audit, logs);
+                logs.watcher
+                    .write_line(&format!(
+                        "patch-before item=j4.1 core={} health={} adapter={}",
+                        if core.is_some() { "running" } else { "none" },
+                        status.health,
+                        status.adapter
+                    ))
+                    .ok();
+                let started = self.apply_tun_patch(paths, settings, status, logs, core, stop, tun_baseline, tun_healed);
+                let audit_base = status.clone();
+                let audit_publish = |state: &le_core::audit::AuditStatus| {
+                    let mut snap = audit_base.clone();
+                    snap.audit = state.clone();
+                    self.publish(paths, &mut snap, &logs);
+                };
+                let recovered = started
+                    && audit.recheck_after_patch(
+                        settings,
+                        &logs.watcher,
+                        le_core::audit::ProbeId::P2,
+                        &audit_publish,
+                    );
+                let note = if !started {
+                    "the core did not come up, so nothing was changed"
+                } else if recovered {
+                    "P2 no longer sees the local IPv6 prefix after the takeover"
+                } else {
+                    "the takeover did not clear P2"
+                };
+                if started && !recovered {
+                    // J4's rollback rule: a patch that did not help must leave the machine as it was.
+                    if let Some(mut old) = core.take() {
+                        let pid = old.pid();
+                        old.terminate();
+                        logs.guard(&format!("patch j4.1 rolled back: core {pid} terminated"));
+                    }
+                    status.controller = false;
+                    status.health = false;
+                    status.service = "running".to_string();
+                    status.mihomo_pid = 0;
+                    logs.watcher
+                        .write_line("patch-rollback item=j4.1 core=terminated adapter=released routes=untouched")
+                        .ok();
+                }
+                audit.patch_finish(
+                    "j4.1",
+                    if recovered { "ok" } else { "rolled-back" },
+                    note,
+                    &logs.watcher,
+                    recovered,
+                );
+                publish_with(status, audit, logs);
+            }
+            "j4.3" => {
+                // The residue itself is cleared by the window (it runs in the user's session and can notify
+                // WinINET); the service records the consent and verifies with its own re-check.
+                audit.patch_enter("j4.3", by, &logs.watcher);
+                publish_with(status, audit, logs);
+                let audit_base = status.clone();
+                let audit_publish = |state: &le_core::audit::AuditStatus| {
+                    let mut snap = audit_base.clone();
+                    snap.audit = state.clone();
+                    self.publish(paths, &mut snap, &logs);
+                };
+                let recovered = audit.recheck_after_patch(
+                    settings,
+                    &logs.watcher,
+                    le_core::audit::ProbeId::P6,
+                    &audit_publish,
+                );
+                audit.patch_finish(
+                    "j4.3",
+                    if recovered { "ok" } else { "failed" },
+                    if recovered {
+                        "the dead loopback proxy is gone"
+                    } else {
+                        "P6 still sees a system proxy that does not answer"
+                    },
+                    &logs.watcher,
+                    recovered,
+                );
+                publish_with(status, audit, logs);
+            }
+            other => {
+                audit.patch_enter(other, by, &logs.watcher);
+                audit.patch_refuse(
+                    other,
+                    "this mechanism is a proposal and is not in this build (U10)",
+                    &logs.watcher,
+                );
+                publish_with(status, audit, logs);
+            }
+        }
+    }
+
+    /// j4.1's takeover, with the same cleanup and verifier a normal start uses. Returns true only when the
+    /// controller answered **and** the tunnel was verified up.
+    fn apply_tun_patch(
+        &self,
+        paths: &AppPaths,
+        settings: &LocalEgressConfig,
+        status: &mut StatusSnapshot,
+        logs: &Logs,
+        core: &mut Option<CoreProcess>,
+        stop: &AtomicBool,
+        tun_baseline: &mut Option<TunnelId>,
+        tun_healed: &mut bool,
+    ) -> bool {
+        let heal = self.heal_before_start(paths, settings, logs);
+        *tun_baseline = heal.baseline;
+        *tun_healed = heal.healed;
+        if let Some(reason) = heal.blocked {
+            self.record_tun_failure(paths, status, logs, reason);
+            return false;
+        }
+        *core = self.start_core(paths, status, logs);
+        let log_mark = core_proc::log_size(paths.root());
+        if core.is_none() {
+            return false;
+        }
+        if !self.wait_for_controller(paths, stop, status, logs, core.as_ref()) {
+            return false;
+        }
+        let ready = self.verify_core_ready(
+            stop,
+            core,
+            ReadyCheck {
+                paths,
+                settings,
+                status,
+                logs,
+                log_offset: log_mark,
+                tun_baseline: tun_baseline.clone(),
+                tun_healed: *tun_healed,
+            },
+        );
+        if !ready {
+            return false;
+        }
+        status.controller = true;
+        status.health = true;
+        status.service = "running".to_string();
+        status.recovery_blocked = false;
+        status.recovery_blocked_reason.clear();
+        logs.guard("patch j4.1: the core answered and the TUN adapter is up");
+        true
     }
 
     /// Render `bin\mihomo\config.generated.yaml` from the live config and the live adapter table.
@@ -1595,9 +1871,13 @@ struct ReadyCheck<'a> {
 
 fn read_settings(paths: &AppPaths) -> LocalEgressConfig {
     // A missing or unreadable config is normal for a lab root: the defaults are the contract's defaults.
-    read_text(&paths.config_file())
+    // The clamp runs on every load, not only when the window writes: a hand edit of `wait_seconds: 0` or
+    // `debounce_seconds: 0` must not turn the gate into a spin or a refusal.
+    let mut settings = read_text(&paths.config_file())
         .and_then(|text| LocalEgressConfig::from_json(&text).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    settings.normalize();
+    settings
 }
 
 /// Read and delete `data\recovery-request.json`. A request that cannot be parsed is still consumed: it was
@@ -1788,9 +2068,19 @@ mod tests {
         }
     }
 
+    /// A lab root that should reach core startup must switch the audit gate off: with it on (the shipped
+    /// default) a root with no upstream stands by by design, so the core never starts.
+    fn audit_off(root: &Path) {
+        fs::create_dir_all(root.join("config")).expect("config dir");
+        atomic_write(
+            &root.join("config").join("localegress.json"),
+            br#"{"audit":{"enabled":false}}"#,
+        )
+        .expect("audit off");
+    }
+
     #[test]
-    fn a_config_that_defaults_hotspot_compat_on_does_not_skip_the_tun_check() {
-        // The shipped `localegress.json` never writes `supervisor.hotspot_compat`, and the accessor defaults
+    fn a_config_that_defaults_hotspot_compat_on_does_not_skip_the_tun_check() {        // The shipped `localegress.json` never writes `supervisor.hotspot_compat`, and the accessor defaults
         // it to true. Reading that accessor inside the verifier is what let 2.2.13 and 2.2.14 call a dead TUN
         // healthy one second after the controller answered: the whole check was skipped, so `tun_baseline`
         // never ran and the `Start TUN listening error` line was never read.
@@ -1996,6 +2286,7 @@ mod tests {
         let root = lab("nocore");
         let mut cfg = lab_cfg(&root, "nocore");
         cfg.core_command = Some(format!("\"{}\"", root.join("missing-stub.exe").display()));
+        audit_off(&root);
         let stop = AtomicBool::new(false);
 
         let outcome = std::thread::scope(|scope| {
@@ -2107,6 +2398,37 @@ mod tests {
         // The mark claims a far larger file; the file on disk is smaller, so it was rotated.
         let line = tun_error_line(&paths, 1_000_000).expect("the rotated file is still scanned");
         assert!(line.contains("Start TUN listening error"), "{line}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The gate really waits, then stands by with the reason the handshake gave — and never spawns a core.
+    #[test]
+    fn a_dead_upstream_waits_then_stands_by_with_the_reason() {
+        let root = lab("gate-dead-upstream");
+        let cfg = lab_cfg(&root, "gate-dead-upstream");
+        fs::create_dir_all(root.join("config")).expect("config dir");
+        atomic_write(
+            &root.join("config").join("localegress.json"),
+            br#"{"upstream":{"type":"socks5","host":"127.0.0.1","port":41119},"audit":{"wait_seconds":1}}"#,
+        )
+        .expect("config");
+        let stop = AtomicBool::new(false);
+
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(|| Supervisor::new(cfg.clone()).run(&stop));
+            std::thread::sleep(Duration::from_millis(2500));
+
+            let status = StatusSnapshot::from_json(
+                &read_text(&root.join("data").join("status.json")).expect("status written"),
+            )
+            .expect("parses");
+            assert_eq!(status.audit.state, "upstream-down", "{status:?}");
+            assert!(!status.health);
+            assert_eq!(status.mihomo_pid, 0, "a failed gate never spawns a core");
+
+            stop.store(true, Ordering::SeqCst);
+            handle.join().expect("supervisor thread")
+        });
         let _ = fs::remove_dir_all(&root);
     }
 }
