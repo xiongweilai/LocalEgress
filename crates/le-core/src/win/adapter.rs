@@ -55,6 +55,24 @@ pub fn is_hotspot_ip(ip: Ipv4Addr) -> bool {
     octets[..3] == HOTSPOT_PREFIX
 }
 
+/// A leftover adapter that is *ours* but not serving: it carries the configured TUN name, its driver
+/// description names Wintun, and it is down or has no IPv4 address. Installing the core over one of these
+/// is what produces `configure tun interface: Cannot create a file when that file already exists`.
+///
+/// All three conditions are required on purpose. A physical NIC, a Tailscale or WireGuard adapter, or any
+/// adapter with a different name is never called stale, so a cleanup can never touch something that is not
+/// this project's own Wintun remnant.
+pub fn is_stale_wintun(info: &AdapterInfo, tun_name: &str) -> bool {
+    let wanted = tun_name.trim();
+    if wanted.is_empty() || !info.name.eq_ignore_ascii_case(wanted) {
+        return false;
+    }
+    if !info.description.to_ascii_lowercase().contains("wintun") {
+        return false;
+    }
+    !(info.is_up && info.ipv4.is_some())
+}
+
 /// Every IPv4-capable adapter, including ones that are down, in system order.
 pub fn list() -> Result<Vec<AdapterInfo>, WinError> {
     let flags = GAA_FLAG_INCLUDE_GATEWAYS
@@ -234,6 +252,42 @@ mod tests {
         assert!(!adapter.is_hotspot());
         adapter.ipv4 = None;
         assert!(!adapter.is_hotspot());
+    }
+
+    #[test]
+    fn only_our_own_down_wintun_namesake_is_stale() {
+        let wintun = AdapterInfo {
+            name: "Meta".to_string(),
+            description: "Wintun Userspace Tunnel".to_string(),
+            if_index: 41,
+            is_up: false,
+            is_wireless: false,
+            ipv4: None,
+            prefix_len: 0,
+            gateway: None,
+        };
+        // Down and address-less: a leftover that blocks the next create.
+        assert!(is_stale_wintun(&wintun, "Meta"));
+        assert!(is_stale_wintun(&wintun, "  meta "));
+
+        // Serving normally: not stale, hands off.
+        let mut healthy = wintun.clone();
+        healthy.is_up = true;
+        healthy.ipv4 = Some(Ipv4Addr::new(198, 18, 0, 1));
+        assert!(!is_stale_wintun(&healthy, "Meta"));
+
+        // Someone else's adapter, whatever its state.
+        let mut other_name = wintun.clone();
+        other_name.name = "Tailscale".to_string();
+        assert!(!is_stale_wintun(&other_name, "Meta"));
+
+        // Our name, but not a Wintun driver — never ours to remove.
+        let mut other_driver = wintun.clone();
+        other_driver.description = "Realtek Gaming 2.5GbE Family Controller".to_string();
+        assert!(!is_stale_wintun(&other_driver, "Meta"));
+
+        // No configured name: nothing can match.
+        assert!(!is_stale_wintun(&wintun, "   "));
     }
 
     #[test]

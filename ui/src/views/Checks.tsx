@@ -44,11 +44,14 @@ function detailFor(check: CheckDto, t: Translate): string {
     case "tun":
       if (raw === "TUN adapter present") return t("ck.detail.tunOk");
       if (raw.startsWith("hotspot compatibility")) return t("ck.detail.tunHotspot");
+      if (raw.startsWith("TUN adapter missing: the core answered")) return t("ck.detail.tunStartFailed");
       if (raw === "TUN adapter missing") return t("ck.detail.tunBad");
       return raw;
     case "upstream":
       return raw === "no active upstream recorded" ? t("ck.detail.upstreamNone") : raw;
     case "recovery":
+      // The failed-TUN reason is machine text ("tun-start-failed: …"); say it in the UI's language.
+      if (raw.startsWith("tun-start-failed")) return t("ck.detail.tunStartFailed");
       return raw === "not blocked" ? t("ck.detail.recoveryOk") : raw;
     case "hotspot":
       return raw === "off" ? t("ck.detail.hotspotOff") : raw;
@@ -82,6 +85,7 @@ export function Checks({
   diagError,
   onOpenRoot,
   onOpenSettings,
+  onRetryRecovery,
 }: {
   checks: CheckDto[];
   checksError: string;
@@ -93,6 +97,8 @@ export function Checks({
   diagError: string;
   onOpenRoot: () => void;
   onOpenSettings: () => void;
+  /** Re-run recovery once the operator has seen the failed-TUN reason; the service re-heals before starting. */
+  onRetryRecovery: () => void;
 }) {
   const { t } = useI18n();
   const [active, setActive] = useState<ActiveResult | null>(null);
@@ -160,6 +166,11 @@ export function Checks({
             {check.id === "agent-compat" && check.state === "warn" ? (
               <GhostButton onClick={onOpenSettings} title={t("set.agentCompat")} className="whitespace-nowrap">
                 {t("set.agentCompatEnable")}
+              </GhostButton>
+            ) : null}
+            {check.id === "tun" && check.state === "bad" ? (
+              <GhostButton onClick={onRetryRecovery} title={t("ck.repairTunTitle")} className="whitespace-nowrap">
+                {t("ck.repairTun")}
               </GhostButton>
             ) : null}
           </div>

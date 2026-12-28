@@ -29,6 +29,7 @@ use windows_sys::Win32::System::Services::{
 mod core_proc;
 mod hotspot;
 mod supervisor;
+mod tun_heal;
 
 use supervisor::{RunOutcome, Supervisor, SupervisorConfig};
 

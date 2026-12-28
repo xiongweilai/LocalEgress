@@ -140,6 +140,63 @@ pub fn find_by_path(path: &Path) -> Result<Option<ProcessIdentity>, WinError> {
     Ok(None)
 }
 
+/// Every live process whose image path sits inside `dir`, with the full `(pid, startTicks, path)` identity.
+///
+/// A crash-recovery sweep may stop these and nothing else: the filter is "the image lives under this
+/// project's own directory", never "the image is called mihomo.exe", so another application's binary
+/// that happens to share the name is never a candidate.
+pub fn pids_under(dir: &Path) -> Result<Vec<ProcessIdentity>, WinError> {
+    let mut out = Vec::new();
+    let root = dir.to_string_lossy();
+    let root = root.trim().trim_end_matches(['\\', '/']);
+    if root.is_empty() {
+        return Ok(out);
+    }
+
+    // SAFETY: TH32CS_SNAPPROCESS takes no pid argument; the handle is owned by `_snapshot`.
+    let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(WinError::last("CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS)"));
+    }
+    let _snapshot = OwnedHandle(raw);
+
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `entry.dwSize` is set, which the API requires; the handle is a live snapshot.
+    let mut has_entry = unsafe { Process32FirstW(raw, &mut entry) } != 0;
+    while has_entry {
+        let pid = entry.th32ProcessID;
+        if pid != 0 {
+            if let Some(candidate) = path_of(pid) {
+                if path_is_under(&candidate, root) {
+                    if let Some(ticks) = start_ticks(pid) {
+                        out.push(ProcessIdentity::new(pid, ticks, candidate));
+                    }
+                }
+            }
+        }
+        // SAFETY: same struct size, same live snapshot handle.
+        has_entry = unsafe { Process32NextW(raw, &mut entry) } != 0;
+    }
+    Ok(out)
+}
+
+/// True when `candidate` is a path strictly below `root`, compared case-insensitively with a separator
+/// boundary (`...\bin\mihomo2` is not under `...\bin\mihomo`). Pure, so the boundary is testable.
+pub fn path_is_under(candidate: &str, root: &str) -> bool {
+    let candidate = candidate.trim().to_ascii_lowercase();
+    let root = root.trim().trim_end_matches(['\\', '/']).to_ascii_lowercase();
+    if root.is_empty() || candidate.len() <= root.len() {
+        return false;
+    }
+    if !candidate.starts_with(&root) {
+        return false;
+    }
+    matches!(candidate.as_bytes().get(root.len()), Some(b'\\') | Some(b'/'))
+}
+
 /// Number of live processes whose parent is `parent_pid`.
 ///
 /// Used by the lab probe to prove that the native layer starts nothing: the count is 0 from inside the
@@ -221,6 +278,25 @@ mod tests {
         assert!(path_of(0).is_none());
         assert!(start_ticks(0).is_none());
         assert!(process_name(0).is_none());
+    }
+
+    #[test]
+    fn path_is_under_honours_the_separator_boundary() {
+        let root = r"C:\ProgramData\LocalEgress\bin\mihomo";
+        assert!(path_is_under(r"C:\ProgramData\LocalEgress\bin\mihomo\mihomo.exe", root));
+        assert!(path_is_under(r"c:\programdata\localegress\bin\mihomo\sub\mihomo.exe", root));
+        // A sibling directory that shares the prefix is not inside it.
+        assert!(!path_is_under(r"C:\ProgramData\LocalEgress\bin\mihomo2\mihomo.exe", root));
+        assert!(!path_is_under(r"C:\ProgramData\LocalEgress\bin\mihomo", root));
+        assert!(!path_is_under(r"D:\Other\mihomo.exe", root));
+        assert!(!path_is_under(r"C:\ProgramData\LocalEgress\bin\mihomo\x", ""));
+    }
+
+    #[test]
+    fn pids_under_an_absent_directory_is_empty_not_an_error() {
+        let ghost = Path::new(r"C:\definitely\not\here\le-r13-nowhere");
+        assert!(pids_under(ghost).expect("snapshot works").is_empty());
+        assert!(pids_under(Path::new("")).expect("empty root is not an error").is_empty());
     }
 
     #[test]

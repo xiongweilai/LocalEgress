@@ -87,6 +87,29 @@ pub fn tail_log(path: &Path, lines: usize) -> Vec<String> {
     all[start..].iter().map(|line| (*line).to_string()).collect()
 }
 
+/// Byte length of the core log right now — the mark a start-time verifier reads forward from.
+///
+/// The log is opened in append mode, so anything before this mark belongs to an earlier run and must not
+/// be blamed on the core starting now. A missing file reads as 0.
+pub fn log_size(root: &Path) -> u64 {
+    std::fs::metadata(log_path(root)).map(|meta| meta.len()).unwrap_or(0)
+}
+
+/// Lines the core appended after `offset`, decoded lossily. A file shorter than the offset was rotated
+/// between the mark and the read, so every line it holds now is new and all of it is returned.
+pub fn log_since(root: &Path, offset: u64) -> Vec<String> {
+    let path = log_path(root);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return Vec::new();
+    };
+    let start = if bytes.len() as u64 >= offset { offset as usize } else { 0 };
+    String::from_utf8_lossy(&bytes[start..])
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| line.to_string())
+        .collect()
+}
+
 /// What to start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoreSpec {

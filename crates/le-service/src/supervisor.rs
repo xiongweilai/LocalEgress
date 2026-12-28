@@ -28,15 +28,34 @@ use le_core::shutdown::{consume_clean, mark_clean, ExitKind};
 use le_core::status::StatusSnapshot;
 use le_core::win::adapter;
 use le_core::win::listeners::{list_tcp_listeners, TcpListenerInfo};
-use le_core::win::process::{path_of, start_ticks};
+use le_core::win::process::{path_of, pids_under, start_ticks};
 use le_core::{AppPaths, LocalEgressConfig};
 
 /// Bound on the upstream socket check. A listening socket answers in microseconds; anything slower is a
 /// fact worth reporting as "not reachable" rather than blocking the heartbeat.
 const UPSTREAM_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 
+/// What mihomo writes when it cannot create its tunnel. Any of these in the lines this start appended
+/// means the core is alive and answering on 9090 with no TUN — the exact state that used to be reported
+/// as "recovery finished: controller answered" while `/connections` stayed at zero forever.
+const TUN_START_ERROR_MARKERS: [&str; 3] = [
+    "Start TUN listening error",
+    "Cannot create a file when that file already exists",
+    "configure tun interface",
+];
+
+/// The state word written when the controller answers but the tunnel never came up. Distinct from the
+/// generic `recovery-required` so a view can say "TUN did not take over" instead of "something failed".
+const TUN_START_FAILED: &str = "tun-start-failed";
+
+/// How long to wait, after the controller answers, for the tunnel to appear or its failure to be logged.
+/// mihomo creates the TUN before it binds the controller, so this only absorbs file-write ordering and a
+/// slow adapter address assignment; being generous keeps a healthy start from being misread as a failure.
+const TUN_SETTLE: Duration = Duration::from_secs(5);
+
 use crate::core_proc::{self, CoreProcess, CoreSpec};
 use crate::hotspot::{self, Action as HotspotAction, Binding, Machine as HotspotMachine, Phase};
+use crate::tun_heal;
 
 /// Lab override for the core command line; unset in production.
 pub const CORE_CMD_ENV: &str = "LOCALEGRESS_CORE_CMD";
@@ -185,9 +204,27 @@ impl Supervisor {
         live.observe(&paths, &settings, &mut status);
         self.publish(&paths, &mut status, &logs);
 
+        // Before a core can create its tunnel, the machine has to be free of the previous attempt: an
+        // orphan core of ours still holding the adapter, and the adapter itself when a crash left it down.
+        self.heal_before_start(&paths, &settings, &logs);
+        let core_log_mark = core_proc::log_size(paths.root());
         let mut core = self.start_core(&paths, &mut status, &logs);
-        // A core that failed to start, or one that does not answer, must not be reported as running.
-        if core.is_some() && self.wait_for_controller(&paths, stop, &mut status, &logs, core.as_ref()) {
+        // A core that failed to start, or one that does not answer, must not be reported as running. Nor
+        // may one that answers while its TUN create failed: that one is alive but carries nothing.
+        if core.is_some()
+            && self.wait_for_controller(&paths, stop, &mut status, &logs, core.as_ref())
+            && self.verify_core_ready(
+                stop,
+                &mut core,
+                ReadyCheck {
+                    paths: &paths,
+                    settings: &settings,
+                    status: &mut status,
+                    logs: &logs,
+                    log_offset: core_log_mark,
+                },
+            )
+        {
             if let Err(err) = lease.activate() {
                 logs.guard(&format!("activating the lease failed: {err}"));
             }
@@ -198,7 +235,7 @@ impl Supervisor {
             status.recovery_blocked = false;
             status.recovery_blocked_reason.clear();
             logs.guard(&format!(
-                "core {} answered on the controller port",
+                "core {} answered on the controller port and the TUN adapter is up",
                 core.as_ref().map_or(0, CoreProcess::pid)
             ));
         }
@@ -243,14 +280,29 @@ impl Supervisor {
                 status.recovery_blocked = true;
                 status.recovery_blocked_reason = "recovery in progress".to_string();
                 self.publish(&paths, &mut status, &logs);
+                self.heal_before_start(&paths, &settings, &logs);
+                let core_log_mark = core_proc::log_size(paths.root());
                 core = self.start_core(&paths, &mut status, &logs);
-                if core.is_some() && self.wait_for_controller(&paths, stop, &mut status, &logs, core.as_ref()) {
+                if core.is_some()
+                    && self.wait_for_controller(&paths, stop, &mut status, &logs, core.as_ref())
+                    && self.verify_core_ready(
+                        stop,
+                        &mut core,
+                        ReadyCheck {
+                            paths: &paths,
+                            settings: &settings,
+                            status: &mut status,
+                            logs: &logs,
+                            log_offset: core_log_mark,
+                        },
+                    )
+                {
                     status.controller = true;
                     status.health = true;
                     status.service = "running".to_string();
                     status.recovery_blocked = false;
                     status.recovery_blocked_reason.clear();
-                    logs.guard("recovery finished: controller answered");
+                    logs.guard("recovery finished: controller answered and the TUN adapter is up");
                 }
             }
 
@@ -266,6 +318,12 @@ impl Supervisor {
                     ));
                 }
                 hotspot.tick(&mut status, &logs);
+                // A running core whose tunnel went away is not healthy, whatever the controller says. The
+                // `adapter` flag in this same snapshot is the measurement (live.observe just took it), so
+                // this costs no extra IO; it lifts again by itself when the adapter comes back.
+                if status.service == "running" && settings.tun.enabled && !status.hotspot_compat {
+                    status.health = status.adapter;
+                }
                 self.tick_follow(&paths, &mut follow, &mut status, &logs);
                 self.publish(&paths, &mut status, &logs);
                 next_tick = Instant::now() + self.cfg.tick;
@@ -632,6 +690,152 @@ impl Supervisor {
         // Still alive but mute: the core's own log says whether it is binding, parsing, or stuck on the TUN.
         self.dump_core_log(paths, logs);
         false
+    }
+
+    /// Prove the core is *carrying* traffic before anything is allowed to say "running".
+    ///
+    /// The controller answering is not enough. mihomo binds its 9090 listener even when the TUN create
+    /// failed (`configure tun interface: Cannot create a file when that file already exists`), so the
+    /// shipped check logged `recovery finished: controller answered` while the tunnel was absent and the
+    /// connections list stayed at zero. Two independent facts are required now, both read from the machine:
+    ///
+    /// * the lines **this start** appended to `mihomo.log` (from the byte mark taken just before the
+    ///   spawn, so an older run's error is never blamed on this one) carry no TUN start error;
+    /// * the configured TUN adapter exists, is up, and holds an IPv4 address.
+    ///
+    /// A failed verification terminates the useless core and writes [`TUN_START_FAILED`] with a reason —
+    /// never `running`, never `health: true`.
+    fn verify_core_ready(
+        &self,
+        stop: &AtomicBool,
+        core: &mut Option<CoreProcess>,
+        check: ReadyCheck<'_>,
+    ) -> bool {
+        let ReadyCheck { paths, settings, status, logs, log_offset } = check;
+        // Hotspot compatibility deliberately yields the tunnel; no TUN create is expected there.
+        if settings.hotspot_compat_enabled() {
+            return true;
+        }
+        let tun_name = settings.tun.adapter_name.trim().to_string();
+        if !settings.tun.enabled || tun_name.is_empty() {
+            return true;
+        }
+
+        let deadline = Instant::now() + TUN_SETTLE;
+        loop {
+            if let Some(running) = core.as_ref() {
+                if !running.is_running() {
+                    let code = running.exit_code().map_or_else(|| "unknown".to_string(), |c| c.to_string());
+                    self.fail_tun(
+                        paths,
+                        status,
+                        logs,
+                        core,
+                        format!("{TUN_START_FAILED}: the core exited while creating the TUN adapter (code {code})"),
+                    );
+                    return false;
+                }
+            }
+            if let Some(line) = tun_error_line(paths, log_offset) {
+                let reason = format!(
+                    "{TUN_START_FAILED}: the core could not create the TUN adapter ({line}); \
+                     a leftover adapter of the same name or a Wintun conflict blocks it"
+                );
+                self.dump_core_log(paths, logs);
+                self.fail_tun(paths, status, logs, core, reason);
+                return false;
+            }
+            if adapter_is_ready(&tun_name) {
+                return true;
+            }
+            if Instant::now() >= deadline || stop.load(Ordering::SeqCst) {
+                break;
+            }
+            sleep_unless_stopped(self.cfg.poll, stop);
+        }
+
+        let reason = format!(
+            "{TUN_START_FAILED}: the TUN adapter '{tun_name}' never came up after the controller answered \
+             (a leftover adapter with that name, or a Wintun create that silently failed, would do this)"
+        );
+        self.dump_core_log(paths, logs);
+        self.fail_tun(paths, status, logs, core, reason);
+        false
+    }
+
+    /// Terminate a core that is up but serves no tunnel, and record the honest failure.
+    ///
+    /// `controller` is deliberately left alone: it really did answer, and hiding that would send the next
+    /// reader hunting a dead port instead of the missing adapter. The state word and `lastError` carry the
+    /// fault, and no view can read "running" out of the snapshot it publishes here.
+    fn fail_tun(
+        &self,
+        paths: &AppPaths,
+        status: &mut StatusSnapshot,
+        logs: &Logs,
+        core: &mut Option<CoreProcess>,
+        reason: String,
+    ) {
+        if let Some(mut useless) = core.take() {
+            let pid = useless.pid();
+            useless.terminate();
+            logs.guard(&format!("core {pid} terminated: it answered the controller but never served the TUN"));
+        }
+        status.mihomo_pid = 0;
+        status.health = false;
+        status.service = TUN_START_FAILED.to_string();
+        status.recovery_blocked = true;
+        status.recovery_blocked_reason = reason.clone();
+        status.last_error = reason;
+        self.publish(paths, status, logs);
+    }
+
+    /// Clear the two leftovers that make the next core start fail: an orphan core of ours still holding
+    /// the TUN adapter, and the adapter itself when a crash left it down or address-less.
+    fn heal_before_start(&self, paths: &AppPaths, settings: &LocalEgressConfig, logs: &Logs) {
+        self.reap_stray_cores(paths, logs);
+        if !settings.tun.enabled {
+            return;
+        }
+        let name = settings.tun.adapter_name.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        match adapter::find_by_name(&name) {
+            Ok(Some(info)) if adapter::is_stale_wintun(&info, &name) => {
+                logs.guard(&format!(
+                    "a leftover Wintun adapter '{}' is present but not serving (up={}, ipv4={:?}); \
+                     removing it before the core starts",
+                    info.name, info.is_up, info.ipv4
+                ));
+                logs.guard(&format!("adapter cleanup: {}", tun_heal::remove_stale_adapter(&name).describe()));
+            }
+            Ok(_) => {}
+            Err(err) => logs.guard(&format!("adapter check before start failed: {err}")),
+        }
+    }
+
+    /// Stop every live core whose image lives under this install's `bin\mihomo`, by exact path identity.
+    ///
+    /// The filter is the **path**, never the image name: another product's `mihomo.exe` outside this
+    /// project's directory is not ours and is never touched. A pid that cannot be read is skipped.
+    fn reap_stray_cores(&self, paths: &AppPaths, logs: &Logs) {
+        let dir = paths.root().join("bin").join("mihomo");
+        match pids_under(&dir) {
+            Ok(found) => {
+                for identity in found {
+                    if !identity.process_path.to_ascii_lowercase().ends_with("mihomo.exe") {
+                        continue;
+                    }
+                    logs.guard(&format!(
+                        "reaping stray core pid {} ({}) left behind by an earlier run",
+                        identity.process_id, identity.process_path
+                    ));
+                    terminate_pid(identity.process_id);
+                }
+            }
+            Err(err) => logs.guard(&format!("stray core sweep failed: {err}")),
+        }
     }
 
     fn block(&self, status: &mut StatusSnapshot, logs: &Logs, reason: String) {
@@ -1091,6 +1295,17 @@ impl Logs {
     }
 }
 
+/// The facts a start-time verification needs, bundled so the call site reads as one operation and the
+/// argument list stays inside clippy's limit.
+struct ReadyCheck<'a> {
+    paths: &'a AppPaths,
+    settings: &'a LocalEgressConfig,
+    status: &'a mut StatusSnapshot,
+    logs: &'a Logs,
+    /// Byte mark in `mihomo.log` taken just before the spawn: only lines after it belong to this start.
+    log_offset: u64,
+}
+
 fn read_settings(paths: &AppPaths) -> LocalEgressConfig {
     // A missing or unreadable config is normal for a lab root: the defaults are the contract's defaults.
     read_text(&paths.config_file())
@@ -1118,6 +1333,21 @@ fn sleep_unless_stopped(total: Duration, stop: &AtomicBool) {
         }
         std::thread::sleep(Duration::from_millis(25).min(total));
     }
+}
+
+/// The first line this start appended to the core log that names a TUN create failure, if any.
+fn tun_error_line(paths: &AppPaths, log_offset: u64) -> Option<String> {
+    core_proc::log_since(paths.root(), log_offset)
+        .into_iter()
+        .find(|line| TUN_START_ERROR_MARKERS.iter().any(|marker| line.contains(marker)))
+}
+
+/// True when the named adapter exists, is up and carries an IPv4 address — i.e. the tunnel is serving.
+fn adapter_is_ready(name: &str) -> bool {
+    matches!(
+        adapter::find_by_name(name),
+        Ok(Some(info)) if info.is_up && info.ipv4.is_some()
+    )
 }
 
 /// Confirm the active `Upstream` node really names the candidate endpoint. `/configs` does not carry the
@@ -1392,5 +1622,47 @@ mod tests {
         };
         assert!(Supervisor::is_system_endpoint(&system));
         assert!(!Supervisor::is_system_endpoint(&other));
+    }
+
+    /// The false-green this release fixes: a crashed run's TUN error stays in `mihomo.log` forever, so the
+    /// verifier must read only the bytes this start appended. A mark taken before the spawn is the boundary.
+    #[test]
+    fn a_failed_tun_is_read_from_this_start_only_never_from_an_earlier_run() {
+        let root = lab("r13-tunlog");
+        let paths = AppPaths::from_root(root.clone());
+        let log = crate::core_proc::log_path(&root);
+        fs::create_dir_all(log.parent().expect("log dir")).expect("log dir");
+        fs::write(&log, "level=error msg=\"Start TUN listening error: configure tun interface\"\n")
+            .expect("seed the old failure");
+
+        let mark = crate::core_proc::log_size(&root);
+        assert!(
+            tun_error_line(&paths, mark).is_none(),
+            "an earlier run's failure must never be blamed on the core started now"
+        );
+
+        let mut file = std::fs::OpenOptions::new().append(true).open(&log).expect("open for append");
+        use std::io::Write as _;
+        file.write_all(b"level=error msg=\"configure tun interface: Cannot create a file when that file already exists\"\n")
+            .expect("append this start's failure");
+        let line = tun_error_line(&paths, mark).expect("this start's failure is detected");
+        assert!(line.contains("configure tun interface"), "{line}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A rotated log is shorter than the mark; every line in it is new and must be scanned, not skipped.
+    #[test]
+    fn a_rotated_log_is_read_from_the_top() {
+        let root = lab("r13-rotate");
+        let paths = AppPaths::from_root(root.clone());
+        let log = crate::core_proc::log_path(&root);
+        fs::create_dir_all(log.parent().expect("log dir")).expect("log dir");
+        fs::write(&log, "Start TUN listening error\n").expect("write");
+
+        // The mark claims a far larger file; the file on disk is smaller, so it was rotated.
+        let line = tun_error_line(&paths, 1_000_000).expect("the rotated file is still scanned");
+        assert!(line.contains("Start TUN listening error"), "{line}");
+        let _ = fs::remove_dir_all(&root);
     }
 }

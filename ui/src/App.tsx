@@ -439,8 +439,10 @@ export default function App() {
               <Connections
                 data={connections}
                 error={connectionsError}
+                snapshot={snapshot}
                 onFeedback={setFeedback}
                 onRefresh={() => setEpoch((value) => value + 1)}
+                onOpenChecks={() => setView("checks")}
               />
             ) : null}
             {view === "rules" ? (
@@ -460,6 +462,7 @@ export default function App() {
                 diagError={diagError}
                 onOpenRoot={onOpenRoot}
                 onOpenSettings={() => setView("settings")}
+                onRetryRecovery={() => void onRecovery()}
               />
             ) : null}
             {view === "settings" ? <Settings config={config} actions={actions} /> : null}

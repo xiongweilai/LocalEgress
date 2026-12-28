@@ -22,6 +22,7 @@ import {
   probeTone,
   serviceIsRunning,
   shortLease,
+  tunStartFailed,
   upstreamLabel,
 } from "../lib/derive";
 import { useI18n } from "../lib/i18n";
@@ -328,11 +329,13 @@ export function Overview({
       {status?.recoveryBlocked ? (
         <div className="mt-6 flex items-start gap-3">
           <span className="mt-[5px]">
-            <Dot tone="warn" />
+            <Dot tone={status && tunStartFailed(status) ? "bad" : "warn"} />
           </span>
           <div className="min-w-0">
             <div className="text-[12.5px] leading-5 text-muted">
-              {status.recoveryBlockedReason || t("ov.recoveryRefused")}
+              {status && tunStartFailed(status)
+                ? t("ov.tunStartFailed")
+                : status.recoveryBlockedReason || t("ov.recoveryRefused")}
             </div>
             <div className="mt-1 flex items-center gap-2">
               <GhostButton onClick={onRecovery} title={t("ov.retryRecoveryTitle")}>

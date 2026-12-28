@@ -210,6 +210,13 @@ pub fn read_checks(state: State<'_, AppState>) -> Vec<CheckDto> {
         ("ok", "TUN adapter present".to_string())
     } else if status.hotspot_compat {
         ("warn", "hotspot compatibility mode, TUN off by design".to_string())
+    } else if status.service == "tun-start-failed" {
+        (
+            "bad",
+            "TUN adapter missing: the core answered the controller but could not create the adapter \
+             (a stale adapter of the same name or a Wintun create failure); restart the service to retry"
+                .to_string(),
+        )
     } else {
         ("bad", "TUN adapter missing".to_string())
     };

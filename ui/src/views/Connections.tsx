@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { MouseEvent as ReactMouseEvent } from "react";
-import type { ConnectionsDto, ProcessRuleAction, WriteReportDto } from "../lib/ipc";
+import type { ConnectionsDto, ProcessRuleAction, SnapshotDto, WriteReportDto } from "../lib/ipc";
 import * as ipc from "../lib/ipc";
-import { formatBytes, formatStamp } from "../lib/derive";
+import { formatBytes, formatStamp, tunnelNotServing } from "../lib/derive";
 import { useI18n } from "../lib/i18n";
 import type { MessageKey } from "../lib/i18n";
-import { SearchBox, Segmented, Tag } from "../components/Primitives";
+import { GhostButton, SearchBox, Segmented, Tag } from "../components/Primitives";
 import type { Feedback } from "../App";
 
 /**
@@ -48,15 +48,20 @@ interface Toast {
 export function Connections({
   data,
   error,
+  snapshot,
   onFeedback,
   onRefresh,
+  onOpenChecks,
 }: {
   data: ConnectionsDto | null;
   error: string;
+  /** The service's own state word; a failed TUN start means zero rows has a reason worth naming. */
+  snapshot: SnapshotDto | null;
   /** The one place a write result is announced, so Connections speaks with the same voice as the rest. */
   onFeedback: (feedback: Feedback) => void;
   /** Bumped after a write: the list re-reads now instead of up to two seconds later. */
   onRefresh: () => void;
+  onOpenChecks: () => void;
 }) {
   const { t } = useI18n();
   const [query, setQuery] = useState("");
@@ -122,6 +127,10 @@ export function Connections({
     if (needle.length === 0) return list;
     return list.filter((item) => item.process.toLowerCase().includes(needle));
   }, [data, query]);
+
+  // The snapshot can say, provably, that no traffic *can* arrive: the supervisor recorded a failed TUN
+  // start, or the adapter is down while the service claims to run. Zero rows then has a cause worth naming.
+  const tunnelBroken = snapshot ? tunnelNotServing(snapshot.status) : false;
 
   const rows = useMemo(() => {
     const list = data?.rows ?? [];
@@ -265,12 +274,21 @@ export function Connections({
               </div>
             ))}
             {processes.length === 0 ? (
-              <div className="px-2 py-3 text-[12px] text-faint">
-                {error
-                  ? t("conn.controllerUnavailable")
-                  : query
-                    ? t("conn.noMatchingProcess")
-                    : t("conn.noActive")}
+              <div className="px-2 py-3 text-[12px]">
+                {error ? (
+                  <span className="text-faint">{t("conn.controllerUnavailable")}</span>
+                ) : query ? (
+                  <span className="text-faint">{t("conn.noMatchingProcess")}</span>
+                ) : tunnelBroken ? (
+                  <span className="flex flex-wrap items-center gap-2">
+                    <span className="text-warn">{t("conn.tunNotServing")}</span>
+                    <GhostButton onClick={onOpenChecks} className="whitespace-nowrap">
+                      {t("conn.tunNotServingAction")}
+                    </GhostButton>
+                  </span>
+                ) : (
+                  <span className="text-faint">{t("conn.noActive")}</span>
+                )}
               </div>
             ) : null}
           </>

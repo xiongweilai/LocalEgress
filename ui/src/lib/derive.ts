@@ -23,6 +23,9 @@ export function headline(
 ): { tone: Tone; text: string } {
   const { present, status } = input;
   if (!present) return { tone: "idle", text: t("head.noSnapshot") };
+  // Order matters: a core that answers the controller but never created its tunnel is neither healthy nor a
+  // generic recovery problem, and the lease can still be ACTIVE, so this must sit ahead of the carrying branch.
+  if (tunStartFailed(status)) return { tone: "bad", text: t("head.tunStartFailed") };
   if (status.recoveryBlocked) return { tone: "warn", text: t("head.recoveryBlocked") };
   if (status.service === "recovery-required") return { tone: "warn", text: t("head.waitingRecovery") };
   if (status.service === "stopped") return { tone: "idle", text: t("head.serviceStopped") };
@@ -159,6 +162,25 @@ export function egressPath(
 /** True only when the snapshot says the service is actively running; every other word is a transitional or stopped state. */
 export function serviceIsRunning(service: string): boolean {
   return service.trim().toLowerCase() === "running";
+}
+
+/** The service word the supervisor writes when the controller answers but the TUN adapter never came up. */
+export const TUN_START_FAILED = "tun-start-failed";
+
+/** True when the snapshot's own state word says the tunnel never took over. */
+export function tunStartFailed(status: StatusSnapshot): boolean {
+  return status.service.trim().toLowerCase() === TUN_START_FAILED;
+}
+
+/**
+ * Traffic cannot reach the core even though it may be alive: either the supervisor recorded a failed TUN
+ * start, or the service claims to run while the adapter is down outside hotspot mode. Used to replace the
+ * flat "nothing active right now" sentence with the real reason no connection ever appears.
+ */
+export function tunnelNotServing(status: Pick<StatusSnapshot, "service" | "adapter" | "hotspotCompat">): boolean {
+  if (status.hotspotCompat) return false;
+  if (status.service.trim().toLowerCase() === TUN_START_FAILED) return true;
+  return serviceIsRunning(status.service) && !status.adapter;
 }
 
 /**

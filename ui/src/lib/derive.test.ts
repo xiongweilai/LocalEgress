@@ -11,8 +11,13 @@ import {
   isFakeIpv4,
   serviceIsRunning,
   shouldSeedDraft,
+  tunStartFailed,
+  tunnelNotServing,
+  TUN_START_FAILED,
+  headline,
 } from "./derive.ts";
 import type { ConfigDto, StatusSnapshot } from "./ipc";
+import type { Translate } from "./i18n";
 
 function snapshot(over: Partial<StatusSnapshot>): StatusSnapshot {
   return {
@@ -185,6 +190,47 @@ test("filterCustomCompatDomains strips built-ins and keeps the custom extras de-
   assert.deepEqual(out, ["+.deepseek.com"]);
   assert.deepEqual(filterCustomCompatDomains(undefined), []);
   assert.deepEqual(filterCustomCompatDomains([]), []);
+});
+
+test("tunStartFailed reads only the supervisor's own state word", () => {
+  assert.ok(tunStartFailed(snapshot({ service: TUN_START_FAILED, adapter: false })));
+  assert.ok(tunStartFailed(snapshot({ service: " TUN-START-FAILED " })));
+  assert.ok(!tunStartFailed(snapshot({ service: "running" })));
+  assert.ok(!tunStartFailed(snapshot({ service: "recovery-required" })));
+});
+
+test("tunnelNotServing names a provably dead tunnel, never hotspot or a healthy run", () => {
+  // The false-green case: core answers, adapter absent, state word says nothing came up.
+  assert.ok(tunnelNotServing(snapshot({ service: TUN_START_FAILED, adapter: false })));
+  // Running but the adapter dropped: traffic cannot enter either.
+  assert.ok(tunnelNotServing(snapshot({ service: "running", adapter: false })));
+  // Healthy run: adapter up.
+  assert.ok(!tunnelNotServing(snapshot({ service: "running", adapter: true })));
+  // Hotspot compatibility turns the TUN off by design; that is not a fault.
+  assert.ok(!tunnelNotServing(snapshot({ service: "running", adapter: false, hotspotCompat: true })));
+  // Stopped service is a different problem, already named by its own wording.
+  assert.ok(!tunnelNotServing(snapshot({ service: "stopped", adapter: false })));
+});
+
+test("headline names the failed TUN ahead of an ACTIVE lease", () => {
+  // The lease can still be ACTIVE after a failed restart. The headline must not read "carrying traffic".
+  const t = ((key: string) => key) as unknown as Translate;
+  const out = headline(
+    {
+      present: true,
+      status: snapshot({
+        service: TUN_START_FAILED,
+        adapter: false,
+        health: false,
+        leasePhase: "ACTIVE",
+        recoveryBlocked: true,
+        recoveryBlockedReason: "tun-start-failed: could not create the TUN adapter",
+      }),
+    },
+    t,
+  );
+  assert.equal(out.tone, "bad");
+  assert.equal(out.text, "head.tunStartFailed");
 });
 
 test("shouldSeedDraft keeps the local draft while unsaved edits are dirty", () => {

@@ -52,6 +52,7 @@ const en = {
   // -- headline / derivations ------------------------------------------------
   "head.noSnapshot": "no snapshot yet",
   "head.recoveryBlocked": "recovery blocked",
+  "head.tunStartFailed": "TUN did not take over · the core answers but no traffic can enter",
   "head.waitingRecovery": "waiting for recovery",
   "head.serviceStopped": "service stopped",
   "head.carrying": "carrying traffic · {path}",
@@ -131,6 +132,8 @@ const en = {
   "ov.hotspotCopyTitle": "Click to copy the hotspot proxy address",
   "ov.hotspotHint": "hotspot compatible · phone can connect",
   "ov.recoveryRefused": "recovery was refused",
+  "ov.tunStartFailed":
+    "The TUN adapter could not be created: the core answers the controller but no traffic can enter. Retry recovery; if it repeats, restart the service (a leftover adapter of the same name may be blocking it).",
   "ov.retryRecovery": "Retry recovery",
   "ov.retryRecoveryTitle": "Write a recovery request for the service to consume",
   "ov.unreachable": "unreachable",
@@ -204,6 +207,8 @@ const en = {
   "conn.controllerUnavailable": "controller unavailable",
   "conn.noMatchingProcess": "no matching process",
   "conn.noActive": "no active connections",
+  "conn.tunNotServing": "the TUN adapter is not carrying traffic — nothing can reach the core yet",
+  "conn.tunNotServingAction": "Open checks",
   "conn.detail": "Connection detail",
   "conn.rows": "{shown} / {total}  rows",
   "conn.colTarget": "Target",
@@ -362,6 +367,10 @@ const en = {
   "ck.detail.tunOk": "TUN adapter present",
   "ck.detail.tunHotspot": "hotspot compatibility mode, TUN off by design",
   "ck.detail.tunBad": "TUN adapter missing",
+  "ck.detail.tunStartFailed":
+    "TUN creation failed: the core answers the controller but no adapter was created — the state is not healthy; retry recovery, restart the service if it repeats",
+  "ck.repairTun": "Retry recovery",
+  "ck.repairTunTitle": "Clear the leftover adapter and restart the core, then re-verify the TUN",
   "ck.detail.upstreamNone": "no active upstream recorded",
   "ck.detail.recoveryOk": "not blocked",
   "ck.detail.hotspotOff": "off",
@@ -479,6 +488,7 @@ const zhCN: Record<MessageKey, string> = {
 
   "head.noSnapshot": "尚无状态快照",
   "head.recoveryBlocked": "恢复受阻",
+  "head.tunStartFailed": "TUN 未接管 · 核心在应答但流量进不来",
   "head.waitingRecovery": "等待恢复",
   "head.serviceStopped": "服务已停止",
   "head.carrying": "正在承载流量 · {path}",
@@ -556,6 +566,8 @@ const zhCN: Record<MessageKey, string> = {
   "ov.hotspotCopyTitle": "点击复制热点代理地址",
   "ov.hotspotHint": "热点兼容 · 手机可连接",
   "ov.recoveryRefused": "恢复被拒绝",
+  "ov.tunStartFailed":
+    "TUN 虚拟网卡没能建起来：核心还在应答控制器，但流量进不来。点「重试恢复」再试一次；反复失败请重启服务（可能是同名残留网卡挡住了创建）。",
   "ov.retryRecovery": "重试恢复",
   "ov.retryRecoveryTitle": "写入恢复请求，交由服务消费",
   "ov.unreachable": "不可达",
@@ -627,6 +639,8 @@ const zhCN: Record<MessageKey, string> = {
   "conn.controllerUnavailable": "控制器不可用",
   "conn.noMatchingProcess": "无匹配进程",
   "conn.noActive": "当前无活动连接",
+  "conn.tunNotServing": "TUN 未正常接管，暂无流量进入",
+  "conn.tunNotServingAction": "查看检查页",
   "conn.detail": "连接明细",
   "conn.rows": "{shown} / {total} 行",
   "conn.colTarget": "目标",
@@ -781,6 +795,10 @@ const zhCN: Record<MessageKey, string> = {
   "ck.detail.tunOk": "TUN 网卡在位",
   "ck.detail.tunHotspot": "热点兼容模式，按设计关闭 TUN",
   "ck.detail.tunBad": "缺少 TUN 网卡",
+  "ck.detail.tunStartFailed":
+    "TUN 虚拟网卡创建失败：核心在应答控制器，但网卡没建起来——这不是健康态；可点右侧重试恢复，反复出现请重启服务",
+  "ck.repairTun": "重试恢复",
+  "ck.repairTunTitle": "清理残留网卡并重启核心，然后重新校验 TUN",
   "ck.detail.upstreamNone": "未记录活动上游",
   "ck.detail.recoveryOk": "未受阻",
   "ck.detail.hotspotOff": "关闭",
