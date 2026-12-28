@@ -233,6 +233,71 @@ test("headline names the failed TUN ahead of an ACTIVE lease", () => {
   assert.equal(out.text, "head.tunStartFailed");
 });
 
+test("headline refuses the golden pill when the tunnel is not serving", () => {
+  // The field screenshot: `running` service, ACTIVE lease, adapter down, 0 connections, exit IP unreachable
+  // — and the pill still said "carrying traffic · upstream".
+  const t = ((key: string) => key) as unknown as Translate;
+  const out = headline(
+    {
+      present: true,
+      status: snapshot({
+        service: "running",
+        adapter: false,
+        health: false,
+        leasePhase: "ACTIVE",
+        upstream: true,
+        hotspotCompat: false,
+      }),
+    },
+    t,
+    "upstream",
+  );
+  assert.equal(out.tone, "warn");
+  assert.equal(out.text, "head.tunNotServing");
+});
+
+test("headline refuses the golden pill when health is false even with the adapter up", () => {
+  // An adapter that exists is not the same claim as "traffic is flowing": the service's own health verdict
+  // gates the green pill.
+  const t = ((key: string) => key) as unknown as Translate;
+  const out = headline(
+    {
+      present: true,
+      status: snapshot({
+        service: "running",
+        adapter: true,
+        health: false,
+        leasePhase: "ACTIVE",
+        upstream: true,
+      }),
+    },
+    t,
+    "upstream",
+  );
+  assert.equal(out.tone, "warn");
+  assert.equal(out.text, "head.notHealthy");
+});
+
+test("headline still carries traffic when the service is healthy", () => {
+  const t = ((key: string) => key) as unknown as Translate;
+  const out = headline(
+    {
+      present: true,
+      status: snapshot({
+        service: "running",
+        adapter: true,
+        health: true,
+        leasePhase: "ACTIVE",
+        upstream: true,
+      }),
+    },
+    t,
+    "upstream",
+  );
+  assert.equal(out.tone, "ok");
+  assert.equal(out.text, "head.carrying");
+});
+
 test("shouldSeedDraft keeps the local draft while unsaved edits are dirty", () => {
   // A polled snapshot must not clobber an in-progress edit: dirty draft blocks the seed.
   assert.ok(!shouldSeedDraft(configuredUpstream, true));

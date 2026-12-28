@@ -217,9 +217,18 @@ impl Supervisor {
 
         // Before a core can create its tunnel, the machine has to be free of the previous attempt: an
         // orphan core of ours still holding the adapter, and the adapter itself when a crash left it behind.
-        let tun_baseline = self.heal_before_start(&paths, &settings, &logs);
+        let heal = self.heal_before_start(&paths, &settings, &logs);
+        let tun_baseline = heal.baseline;
+        // A leftover adapter that could not be removed is a hard stop: the core would bind 9090, fail to
+        // create the TUN and carry nothing, which is exactly the false green this release is about.
+        let mut core = match heal.blocked {
+            Some(reason) => {
+                self.record_tun_failure(&paths, &mut status, &logs, reason);
+                None
+            }
+            None => self.start_core(&paths, &mut status, &logs),
+        };
         let core_log_mark = core_proc::log_size(paths.root());
-        let mut core = self.start_core(&paths, &mut status, &logs);
         // A core that failed to start, or one that does not answer, must not be reported as running. Nor
         // may one that answers while its TUN create failed: that one is alive but carries nothing.
         if core.is_some()
@@ -292,9 +301,16 @@ impl Supervisor {
                 status.recovery_blocked = true;
                 status.recovery_blocked_reason = "recovery in progress".to_string();
                 self.publish(&paths, &mut status, &logs);
-                let tun_baseline = self.heal_before_start(&paths, &settings, &logs);
+                let heal = self.heal_before_start(&paths, &settings, &logs);
+                let tun_baseline = heal.baseline;
+                core = match heal.blocked {
+                    Some(reason) => {
+                        self.record_tun_failure(&paths, &mut status, &logs, reason);
+                        None
+                    }
+                    None => self.start_core(&paths, &mut status, &logs),
+                };
                 let core_log_mark = core_proc::log_size(paths.root());
-                core = self.start_core(&paths, &mut status, &logs);
                 if core.is_some()
                     && self.wait_for_controller(&paths, stop, &mut status, &logs, core.as_ref())
                     && self.verify_core_ready(
@@ -730,12 +746,13 @@ impl Supervisor {
         if self.cfg.hermetic {
             return true;
         }
-        // Hotspot compatibility deliberately yields the tunnel; no TUN create is expected there.
-        if settings.hotspot_compat_enabled() {
-            return true;
-        }
+        // Hotspot compatibility yields the tunnel, but only *while it is yielding right now*. The config flag
+        // (`supervisor.hotspot_compat`) says the feature is available and **defaults to on**, so reading it
+        // here short-circuited this whole check on every install that never wrote the field — the core was
+        // declared healthy within a second of answering 9090, one second before mihomo logged its TUN error.
+        // The runtime flag is the only honest answer to "is the tunnel expected right now".
         let tun_name = settings.tun.adapter_name.trim().to_string();
-        if !settings.tun.enabled || tun_name.is_empty() {
+        if !tun_check_applies(status.hotspot_compat, settings.tun.enabled, &tun_name) {
             return true;
         }
 
@@ -743,6 +760,7 @@ impl Supervisor {
         // looks — only counts when it is not the one that was already on the machine before the spawn.
         let deadline = Instant::now() + TUN_SETTLE;
         let healthy_at = Instant::now() + TUN_LOG_SETTLE;
+        let mut last_core_tun: Option<bool> = None;
         loop {
             if let Some(running) = core.as_ref() {
                 if !running.is_running() {
@@ -766,8 +784,32 @@ impl Supervisor {
                 self.fail_tun(paths, status, logs, core, reason);
                 return false;
             }
-            if Instant::now() >= healthy_at && tunnel_is_fresh(&tun_name, tun_baseline) {
-                return true;
+            // The core's own answer is the primary truth: mihomo rolls its TUN back when the create fails and
+            // keeps serving 9090, so `/configs -> tun.enable=false` is the exact field signature of a core that
+            // answers but carries nothing. The adapter table is the fallback when the controller is unreachable.
+            let core_tun = core_tun_enabled(paths);
+            if core_tun.is_some() {
+                last_core_tun = core_tun;
+            }
+            if Instant::now() >= healthy_at {
+                let now = adapter::find_by_name(&tun_name).ok().flatten();
+                let current = now.as_ref().map(|info| info.if_index);
+                let is_up = now.as_ref().is_some_and(|info| info.is_up);
+                let has_ipv4 = now.as_ref().is_some_and(|info| info.ipv4.is_some());
+                let fresh = current.is_some() && current != tun_baseline;
+                if tun_serving(tun_baseline, current, is_up, has_ipv4, core_tun) {
+                    return true;
+                }
+                if core_tun == Some(false) && !fresh {
+                    let reason = format!(
+                        "{TUN_START_FAILED}: the core answers on the controller port but its own /configs \
+                         reports tun.enable=false — the TUN inbound never came up (leftover adapter or a \
+                         Wintun conflict), so no traffic can enter it"
+                    );
+                    self.dump_core_log(paths, logs);
+                    self.fail_tun(paths, status, logs, core, reason);
+                    return false;
+                }
             }
             if Instant::now() >= deadline || stop.load(Ordering::SeqCst) {
                 break;
@@ -775,20 +817,26 @@ impl Supervisor {
             sleep_unless_stopped(self.cfg.poll, stop);
         }
 
+        let tun_word = match last_core_tun {
+            Some(true) => "tun.enable=true".to_string(),
+            Some(false) => "tun.enable=false".to_string(),
+            None => "controller /configs unreachable".to_string(),
+        };
         let reason = match adapter::find_by_name(&tun_name) {
             Ok(Some(info)) if tun_baseline == Some(info.if_index) => format!(
                 "{TUN_START_FAILED}: adapters still shows the tunnel that existed before the start \
-                 ('{tun_name}', ifIndex {}, up={}); the core never rebuilt it, so the log is the only \
-                 place the create failure is recorded",
+                 ('{tun_name}', ifIndex {}, up={}) and the core reports {tun_word}; the core never rebuilt \
+                 the adapter, so the log is the only place the create failure is recorded",
                 info.if_index, info.is_up
             ),
             Ok(Some(info)) => format!(
                 "{TUN_START_FAILED}: the TUN adapter '{tun_name}' appeared (ifIndex {}) but is not serving \
-                 (up={}, ipv4={:?})",
+                 (up={}, ipv4={:?}, {tun_word})",
                 info.if_index, info.is_up, info.ipv4
             ),
             _ => format!(
-                "{TUN_START_FAILED}: no TUN adapter named '{tun_name}' exists after the controller answered"
+                "{TUN_START_FAILED}: no TUN adapter named '{tun_name}' exists after the controller answered \
+                 ({tun_word})"
             ),
         };
         self.dump_core_log(paths, logs);
@@ -823,48 +871,94 @@ impl Supervisor {
         self.publish(paths, status, logs);
     }
 
+    /// Record a TUN failure that happened **before** any core was spawned, so the snapshot never claims a
+    /// tunnel that was never attempted. Used when a leftover adapter could not be removed.
+    fn record_tun_failure(
+        &self,
+        paths: &AppPaths,
+        status: &mut StatusSnapshot,
+        logs: &Logs,
+        reason: String,
+    ) {
+        logs.guard(&format!("start refused: {reason}"));
+        status.mihomo_pid = 0;
+        status.controller = false;
+        status.health = false;
+        status.service = TUN_START_FAILED.to_string();
+        status.recovery_blocked = true;
+        status.recovery_blocked_reason = reason.clone();
+        status.last_error = reason;
+        self.publish(paths, status, logs);
+    }
+
     /// Clear the leftovers that make the next core start fail, and report what is still there.
     ///
     /// Two leftovers exist, and the field log showed both at once: an orphan core of ours still holding the
     /// adapter, and the adapter itself (`Meta Tunnel`, `Up`, ifIndex 35) that a crash left behind. The core
     /// cannot reuse it — `CreateAdapter` fails with "file already exists" — so it is removed here, but only
     /// after proving no core of ours is running, and only when it is provably ours (exact name + a userspace
-    /// tunnel description). The returned index is the baseline the verifier compares against.
+    /// tunnel description). Its stale default route goes first: the device will not leave while a route still
+    /// pins it, and a `0.0.0.0/0` at metric 0 pointing at a dead tunnel is the reason half the machine's
+    /// traffic disappears.
+    ///
+    /// A cleanup that was attempted and failed is **fatal to this start**: `blocked` carries the reason, and
+    /// the caller must not spawn a core that is guaranteed to answer the controller while carrying nothing.
     fn heal_before_start(
         &self,
         paths: &AppPaths,
         settings: &LocalEgressConfig,
         logs: &Logs,
-    ) -> Option<u32> {
+    ) -> HealReport {
         self.reap_stray_cores(paths, logs);
         // The adapter table belongs to the machine, not to this run. A lab root (tests, a stub core) must not
         // pull an adapter out from under a real install that happens to be serving the same tunnel name.
         if self.cfg.hermetic || !has_shipped_core(paths) {
-            return if settings.tun.enabled { adapter_index(settings.tun.adapter_name.trim()) } else { None };
+            return HealReport {
+                baseline: if settings.tun.enabled {
+                    adapter_index(settings.tun.adapter_name.trim())
+                } else {
+                    None
+                },
+                blocked: None,
+            };
         }
         if !settings.tun.enabled {
-            return None;
+            return HealReport::empty();
         }
         let name = settings.tun.adapter_name.trim().to_string();
         if name.is_empty() {
-            return None;
+            return HealReport::empty();
         }
 
         // A core of ours that survived the reap still owns whatever adapter it created; touching that adapter
         // would cut a live tunnel. Report the index and leave it alone.
         if !stray_cores(paths).is_empty() {
             logs.guard("a core of ours is still running after the reap; the adapter is left untouched");
-            return adapter_index(&name);
+            return HealReport {
+                baseline: adapter_index(&name),
+                blocked: None,
+            };
         }
 
+        let mut blocked = None;
         match adapter::find_by_name(&name) {
             Ok(Some(info)) if adapter::is_our_tunnel(&info, &name) => {
                 logs.guard(&format!(
                     "leftover tunnel '{}' present before the start (ifIndex {}, up={}, ipv4={:?}); \
-                     removing it so the core can create a fresh one",
+                     removing its default route and the adapter so the core can create a fresh one",
                     info.name, info.if_index, info.is_up, info.ipv4
                 ));
-                logs.guard(&format!("adapter cleanup: {}", tun_heal::remove_stale_adapter(&name).describe()));
+                let routes = tun_heal::remove_stale_default_routes(info.if_index);
+                logs.guard(&format!("route cleanup: {}", routes.describe()));
+                let removal = tun_heal::remove_stale_adapter(&name);
+                logs.guard(&format!("adapter cleanup: {}", removal.describe()));
+                if let tun_heal::HealOutcome::Failed(why) = removal {
+                    blocked = Some(format!(
+                        "{TUN_START_FAILED}: the leftover tunnel adapter '{name}' (ifIndex {}) could not be \
+                         removed, so a new core would only answer while carrying nothing: {why}",
+                        info.if_index
+                    ));
+                }
             }
             Ok(Some(info)) => logs.guard(&format!(
                 "an adapter named '{}' exists but is not a userspace tunnel ({}); leaving it alone",
@@ -873,7 +967,10 @@ impl Supervisor {
             Ok(None) => {}
             Err(err) => logs.guard(&format!("adapter check before start failed: {err}")),
         }
-        adapter_index(&name)
+        HealReport {
+            baseline: adapter_index(&name),
+            blocked,
+        }
     }
 
     /// Stop every live core whose image lives under this install's `bin\mihomo`, by exact path identity.
@@ -1340,11 +1437,25 @@ impl HotspotRuntime {
     }
 }
 
+/// What the pre-start cleanup leaves behind, and whether a core may be spawned at all.
+struct HealReport {
+    /// The adapter's `if_index` after the cleanup: the verifier only accepts a different one.
+    baseline: Option<u32>,
+    /// Set when a leftover that blocks the create could not be removed. The start must then be refused instead
+    /// of spawning a core that is guaranteed to answer the controller while carrying nothing.
+    blocked: Option<String>,
+}
+
+impl HealReport {
+    fn empty() -> Self {
+        Self { baseline: None, blocked: None }
+    }
+}
+
 /// The three log areas this component writes. Both use the clamped `log_rotate_mb` / `log_keep`.
 struct Logs {    guard: RotatingLogger,
     watcher: RotatingLogger,
 }
-
 impl Logs {
     fn guard(&self, message: &str) {
         let _ = self.guard.write_line(message);
@@ -1405,12 +1516,50 @@ fn tun_error_line(paths: &AppPaths, log_offset: u64) -> Option<String> {
         .find(|line| TUN_START_ERROR_MARKERS.iter().any(|marker| line.contains(marker)))
 }
 
-/// True when the named adapter exists and is not the one that was already there before the start.
-fn tunnel_is_fresh(name: &str, baseline: Option<u32>) -> bool {
-    match adapter::find_by_name(name) {
-        Ok(Some(info)) => adapter::tun_is_fresh(baseline, Some(info.if_index), info.is_up, info.ipv4.is_some()),
-        _ => false,
+/// Whether the tunnel check applies at all to this start.
+///
+/// The only way to skip it is **the runtime** hotspot-compat flag — the one that means "the phone owns the
+/// tunnel right now". The config-level accessor (`hotspot_compat_enabled()`) is deliberately not consulted:
+/// it says the feature is available and defaults to `true`, which is not the same statement.
+fn tun_check_applies(runtime_hotspot_compat: bool, tun_enabled: bool, tun_name: &str) -> bool {
+    !runtime_hotspot_compat && tun_enabled && !tun_name.trim().is_empty()
+}
+
+/// Whether the tunnel is genuinely serving, from two independent witnesses.
+///
+/// The core's own `/configs` answer wins whenever it is available: `tun.enable=false` is decisive, because a
+/// core that failed its TUN create rolls the inbound back and keeps answering on 9090 — the exact field state
+/// that produced "0 connections" behind a healthy-looking service. Only when the controller cannot be reached
+/// does the adapter table become the witness, and then a serving tunnel must be **fresh** (`if_index` differs
+/// from the pre-start baseline, so a crash remnant that is `Up` with an address can never count) and must be
+/// `Up` with an IPv4 address.
+fn tun_serving(
+    baseline: Option<u32>,
+    current: Option<u32>,
+    is_up: bool,
+    has_ipv4: bool,
+    core_tun: Option<bool>,
+) -> bool {
+    match core_tun {
+        // The core rolled its TUN back: decisive, whatever the adapter table still shows.
+        Some(false) => false,
+        // The core says the inbound is up, and it is the one that created the adapter: a new `if_index` is
+        // enough. Addresses may still be settling, so `Up`/IPv4 are not demanded of this witness.
+        Some(true) => current.is_some_and(|index| baseline != Some(index)),
+        // Controller unreachable — the adapter table is all there is, with the same freshness rule.
+        None => adapter::tun_is_fresh(baseline, current, is_up, has_ipv4),
     }
+}
+
+/// The core's own TUN switch: `Some(true)` when `/configs` says the inbound is up, `Some(false)` when the core
+/// answers but has rolled it back, `None` when the controller record or the endpoint is unusable.
+fn core_tun_enabled(paths: &AppPaths) -> Option<bool> {
+    let client = ControllerClient::load(&paths.controller_file()).ok()?;
+    let configs = client.get_configs().ok()?;
+    configs
+        .get("tun")
+        .and_then(|tun| tun.get("enable"))
+        .and_then(serde_json::Value::as_bool)
 }
 
 /// The `if_index` of the named adapter right now, if it exists.
@@ -1518,6 +1667,52 @@ mod tests {
             // A stub core never builds the tunnel, and the real service may own the same adapter name.
             hermetic: true,
         }
+    }
+
+    #[test]
+    fn a_config_that_defaults_hotspot_compat_on_does_not_skip_the_tun_check() {
+        // The shipped `localegress.json` never writes `supervisor.hotspot_compat`, and the accessor defaults
+        // it to true. Reading that accessor inside the verifier is what let 2.2.13 and 2.2.14 call a dead TUN
+        // healthy one second after the controller answered: the whole check was skipped, so `tun_baseline`
+        // never ran and the `Start TUN listening error` line was never read.
+        let settings = LocalEgressConfig::default();
+        assert!(
+            settings.hotspot_compat_enabled(),
+            "the accessor really does default to on; that is why it must not gate the verifier"
+        );
+        assert!(settings.supervisor.hotspot_compat.is_none(), "the field is absent in a default config");
+        // Only the runtime flag may skip the check, and with compat idle (false) verification still applies.
+        assert!(tun_check_applies(false, true, "Meta"));
+        assert!(!tun_check_applies(true, true, "Meta"));
+        assert!(!tun_check_applies(false, false, "Meta"));
+        assert!(!tun_check_applies(false, true, "   "));
+    }
+
+    #[test]
+    fn a_core_that_rolled_its_tun_back_is_never_serving() {
+        // The field state: `/configs -> tun.enable=false` while the leftover adapter is still `Up` with an
+        // address. Adapter evidence of any age or index is worthless against the core's own answer.
+        assert!(!tun_serving(Some(35), Some(35), true, true, Some(false)));
+        assert!(!tun_serving(None, Some(35), true, true, Some(false)));
+        assert!(!tun_serving(Some(35), Some(41), true, true, Some(false)));
+    }
+
+    #[test]
+    fn a_core_that_reports_its_tun_up_still_needs_a_new_adapter_index() {
+        assert!(tun_serving(Some(35), Some(41), false, false, Some(true)));
+        assert!(tun_serving(None, Some(35), true, true, Some(true)));
+        // The pre-start index is the leftover itself, however healthy it looks.
+        assert!(!tun_serving(Some(35), Some(35), true, true, Some(true)));
+        assert!(!tun_serving(Some(35), None, false, false, Some(true)));
+    }
+
+    #[test]
+    fn without_the_controller_the_adapter_table_decides() {
+        assert!(tun_serving(None, Some(41), true, true, None));
+        assert!(!tun_serving(Some(35), Some(35), true, true, None));
+        assert!(!tun_serving(None, Some(41), false, true, None));
+        assert!(!tun_serving(None, Some(41), true, false, None));
+        assert!(!tun_serving(None, None, true, true, None));
     }
 
     #[test]

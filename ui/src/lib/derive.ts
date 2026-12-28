@@ -26,6 +26,10 @@ export function headline(
   // Order matters: a core that answers the controller but never created its tunnel is neither healthy nor a
   // generic recovery problem, and the lease can still be ACTIVE, so this must sit ahead of the carrying branch.
   if (tunStartFailed(status)) return { tone: "bad", text: t("head.tunStartFailed") };
+  // Same reason, one step earlier: a `running` service whose adapter is down is a core carrying nothing. The
+  // lease stays ACTIVE across a failed restart, so without this the green "carrying traffic" pill outlives
+  // the tunnel itself — the field screenshot showed "0 connections · exit IP unreachable" under it.
+  if (tunnelNotServing(status)) return { tone: "warn", text: t("head.tunNotServing") };
   if (status.recoveryBlocked) return { tone: "warn", text: t("head.recoveryBlocked") };
   if (status.service === "recovery-required") return { tone: "warn", text: t("head.waitingRecovery") };
   if (status.service === "stopped") return { tone: "idle", text: t("head.serviceStopped") };
@@ -34,8 +38,12 @@ export function headline(
   }
   const route = path ?? (status.upstream ? "upstream" : "direct");
   const routeLabel = route === "upstream" ? t("head.upstreamRelay") : t("head.cnDirect");
-  if (status.leasePhase.toUpperCase() === "ACTIVE") {
+  // The golden pill is a claim about traffic. It needs the service's own end-to-end verdict, not only a lease.
+  if (status.leasePhase.toUpperCase() === "ACTIVE" && status.health) {
     return { tone: "ok", text: t("head.carrying", { path: routeLabel }) };
+  }
+  if (status.leasePhase.toUpperCase() === "ACTIVE") {
+    return { tone: "warn", text: t("head.notHealthy", { path: routeLabel }) };
   }
   if (status.service === "starting") return { tone: "idle", text: t("head.starting", { path: routeLabel }) };
   return { tone: "idle", text: routeLabel };
