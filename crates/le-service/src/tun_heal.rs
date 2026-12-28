@@ -54,19 +54,18 @@ pub fn remove_stale_adapter(tun_name: &str) -> HealOutcome {
         return HealOutcome::NotOurs;
     }
     let literal = name.replace('\'', "''");
-    // `-Name` is a wildcard pattern, so the lookup is an exact `-eq` on the enumerated table instead; the
-    // removal then passes the object itself, never a name, so no pattern can widen the target.
+    // `-Name` is a wildcard pattern, so the lookup is an exact `-ceq` on the enumerated table instead; the
+    // removal then passes the object itself, never a name, so no pattern can widen the target. The only
+    // identity checks are the exact name and a userspace-tunnel description — the real leftover is `Up`
+    // with an address, so requiring "down" is what let 2.2.13 miss it. The caller has already proved no
+    // core of ours is running against this adapter.
     let script = format!(
         "$ErrorActionPreference='Stop'; \
          $n = '{literal}'; \
          $a = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {{ $_.Name -ceq $n }}); \
          if ($a.Count -eq 0) {{ exit {not_mine} }}; \
          $a = $a[0]; \
-         if ($a.InterfaceDescription -notmatch '(?i)wintun') {{ exit {not_mine} }}; \
-         if ($a.Status -eq 'Up') {{ \
-           $ip = @($a | Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue); \
-           if ($ip.Count -gt 0) {{ exit {not_mine} }} \
-         }}; \
+         if ($a.InterfaceDescription -notmatch '(?i)(wintun|meta tunnel)') {{ exit {not_mine} }}; \
          try {{ Remove-NetAdapter -InputObject $a -Confirm:$false -ErrorAction Stop; exit {removed} }} \
          catch {{ Write-Output $_.Exception.Message; exit {failed} }}",
         literal = literal,

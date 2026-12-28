@@ -133,7 +133,7 @@ const en = {
   "ov.hotspotHint": "hotspot compatible · phone can connect",
   "ov.recoveryRefused": "recovery was refused",
   "ov.tunStartFailed":
-    "The TUN adapter could not be created: the core answers the controller but no traffic can enter. Retry recovery; if it repeats, restart the service (a leftover adapter of the same name may be blocking it).",
+    "The TUN adapter did not take over: the core answers the controller but traffic cannot enter. A leftover adapter with the same name (usually still Up after a crash) blocks the create. Retry recovery clears it and restarts the core; if that fails, restart the service.",
   "ov.retryRecovery": "Retry recovery",
   "ov.retryRecoveryTitle": "Write a recovery request for the service to consume",
   "ov.unreachable": "unreachable",
@@ -368,7 +368,7 @@ const en = {
   "ck.detail.tunHotspot": "hotspot compatibility mode, TUN off by design",
   "ck.detail.tunBad": "TUN adapter missing",
   "ck.detail.tunStartFailed":
-    "TUN creation failed: the core answers the controller but no adapter was created — the state is not healthy; retry recovery, restart the service if it repeats",
+    "TUN creation failed: the core answers the controller but no working adapter exists. Usually an old adapter with the same name survived a crash and blocks the create; Retry recovery removes it and restarts the core first",
   "ck.repairTun": "Retry recovery",
   "ck.repairTunTitle": "Clear the leftover adapter and restart the core, then re-verify the TUN",
   "ck.detail.upstreamNone": "no active upstream recorded",
@@ -567,7 +567,7 @@ const zhCN: Record<MessageKey, string> = {
   "ov.hotspotHint": "热点兼容 · 手机可连接",
   "ov.recoveryRefused": "恢复被拒绝",
   "ov.tunStartFailed":
-    "TUN 虚拟网卡没能建起来：核心还在应答控制器，但流量进不来。点「重试恢复」再试一次；反复失败请重启服务（可能是同名残留网卡挡住了创建）。",
+    "TUN 网卡没能接管：核心还在应答控制器，但流量进不来。常见是上次崩溃残留的同名旧网卡（状态通常仍是 Up）挡住了创建。点「重试恢复」会先清掉它再重启核心；仍失败请重启服务。",
   "ov.retryRecovery": "重试恢复",
   "ov.retryRecoveryTitle": "写入恢复请求，交由服务消费",
   "ov.unreachable": "不可达",
@@ -796,7 +796,7 @@ const zhCN: Record<MessageKey, string> = {
   "ck.detail.tunHotspot": "热点兼容模式，按设计关闭 TUN",
   "ck.detail.tunBad": "缺少 TUN 网卡",
   "ck.detail.tunStartFailed":
-    "TUN 虚拟网卡创建失败：核心在应答控制器，但网卡没建起来——这不是健康态；可点右侧重试恢复，反复出现请重启服务",
+    "TUN 虚拟网卡创建失败：核心在应答控制器，但没有能用的网卡。常见是上次崩溃残留的同名旧网卡（状态通常还是 Up）挡住了创建；点「重试恢复」会先定向清理旧网卡再重启核心",
   "ck.repairTun": "重试恢复",
   "ck.repairTunTitle": "清理残留网卡并重启核心，然后重新校验 TUN",
   "ck.detail.upstreamNone": "未记录活动上游",

@@ -48,10 +48,17 @@ const TUN_START_ERROR_MARKERS: [&str; 3] = [
 /// generic `recovery-required` so a view can say "TUN did not take over" instead of "something failed".
 const TUN_START_FAILED: &str = "tun-start-failed";
 
-/// How long to wait, after the controller answers, for the tunnel to appear or its failure to be logged.
-/// mihomo creates the TUN before it binds the controller, so this only absorbs file-write ordering and a
-/// slow adapter address assignment; being generous keeps a healthy start from being misread as a failure.
-const TUN_SETTLE: Duration = Duration::from_secs(5);
+/// How long the verifier waits before it is willing to call a start healthy.
+///
+/// The core writes its TUN complaint to stderr, which is appended to `mihomo.log` by the parent's handle;
+/// the line can land slightly *after* the controller answers. 2.2.13 read the log once, accepted a
+/// pre-existing adapter as proof, and returned before the complaint was on disk. Nothing is accepted as
+/// healthy until this window has passed, so the log always gets a fair look.
+const TUN_LOG_SETTLE: Duration = Duration::from_millis(1500);
+
+/// Total budget for the tunnel to appear after the controller answers. Generous on purpose: a healthy
+/// start must never be misread as a failure, while a stale adapter is caught by the index test, not time.
+const TUN_SETTLE: Duration = Duration::from_secs(8);
 
 use crate::core_proc::{self, CoreProcess, CoreSpec};
 use crate::hotspot::{self, Action as HotspotAction, Binding, Machine as HotspotMachine, Phase};
@@ -75,6 +82,9 @@ pub struct SupervisorConfig {
     pub mutex_name: String,
     /// `Some` when `LOCALEGRESS_CORE_CMD` is set.
     pub core_command: Option<String>,
+    /// A lab / test run. The adapter table on the machine belongs to the real service, so a hermetic run
+    /// never removes an adapter and never treats one as proof: it is a stub core, not the shipped one.
+    pub hermetic: bool,
 }
 
 impl SupervisorConfig {
@@ -92,6 +102,7 @@ impl SupervisorConfig {
             stale_after: DEFAULT_STALE_AFTER,
             mutex_name: le_core::lease::DEFAULT_MUTEX_NAME.to_string(),
             core_command,
+            hermetic: false,
         }
     }
 }
@@ -205,8 +216,8 @@ impl Supervisor {
         self.publish(&paths, &mut status, &logs);
 
         // Before a core can create its tunnel, the machine has to be free of the previous attempt: an
-        // orphan core of ours still holding the adapter, and the adapter itself when a crash left it down.
-        self.heal_before_start(&paths, &settings, &logs);
+        // orphan core of ours still holding the adapter, and the adapter itself when a crash left it behind.
+        let tun_baseline = self.heal_before_start(&paths, &settings, &logs);
         let core_log_mark = core_proc::log_size(paths.root());
         let mut core = self.start_core(&paths, &mut status, &logs);
         // A core that failed to start, or one that does not answer, must not be reported as running. Nor
@@ -222,6 +233,7 @@ impl Supervisor {
                     status: &mut status,
                     logs: &logs,
                     log_offset: core_log_mark,
+                    tun_baseline,
                 },
             )
         {
@@ -280,7 +292,7 @@ impl Supervisor {
                 status.recovery_blocked = true;
                 status.recovery_blocked_reason = "recovery in progress".to_string();
                 self.publish(&paths, &mut status, &logs);
-                self.heal_before_start(&paths, &settings, &logs);
+                let tun_baseline = self.heal_before_start(&paths, &settings, &logs);
                 let core_log_mark = core_proc::log_size(paths.root());
                 core = self.start_core(&paths, &mut status, &logs);
                 if core.is_some()
@@ -294,6 +306,7 @@ impl Supervisor {
                             status: &mut status,
                             logs: &logs,
                             log_offset: core_log_mark,
+                            tun_baseline,
                         },
                     )
                 {
@@ -711,7 +724,12 @@ impl Supervisor {
         core: &mut Option<CoreProcess>,
         check: ReadyCheck<'_>,
     ) -> bool {
-        let ReadyCheck { paths, settings, status, logs, log_offset } = check;
+        let ReadyCheck { paths, settings, status, logs, log_offset, tun_baseline } = check;
+        // A hermetic run spawns a stub core: it will never build the tunnel, and the adapter already on the
+        // machine belongs to whatever real service is installed. Both rules are about the shipped core.
+        if self.cfg.hermetic {
+            return true;
+        }
         // Hotspot compatibility deliberately yields the tunnel; no TUN create is expected there.
         if settings.hotspot_compat_enabled() {
             return true;
@@ -721,7 +739,10 @@ impl Supervisor {
             return true;
         }
 
+        // Nothing is accepted as healthy before the settle window ends, and the adapter — however healthy it
+        // looks — only counts when it is not the one that was already on the machine before the spawn.
         let deadline = Instant::now() + TUN_SETTLE;
+        let healthy_at = Instant::now() + TUN_LOG_SETTLE;
         loop {
             if let Some(running) = core.as_ref() {
                 if !running.is_running() {
@@ -745,7 +766,7 @@ impl Supervisor {
                 self.fail_tun(paths, status, logs, core, reason);
                 return false;
             }
-            if adapter_is_ready(&tun_name) {
+            if Instant::now() >= healthy_at && tunnel_is_fresh(&tun_name, tun_baseline) {
                 return true;
             }
             if Instant::now() >= deadline || stop.load(Ordering::SeqCst) {
@@ -754,10 +775,22 @@ impl Supervisor {
             sleep_unless_stopped(self.cfg.poll, stop);
         }
 
-        let reason = format!(
-            "{TUN_START_FAILED}: the TUN adapter '{tun_name}' never came up after the controller answered \
-             (a leftover adapter with that name, or a Wintun create that silently failed, would do this)"
-        );
+        let reason = match adapter::find_by_name(&tun_name) {
+            Ok(Some(info)) if tun_baseline == Some(info.if_index) => format!(
+                "{TUN_START_FAILED}: adapters still shows the tunnel that existed before the start \
+                 ('{tun_name}', ifIndex {}, up={}); the core never rebuilt it, so the log is the only \
+                 place the create failure is recorded",
+                info.if_index, info.is_up
+            ),
+            Ok(Some(info)) => format!(
+                "{TUN_START_FAILED}: the TUN adapter '{tun_name}' appeared (ifIndex {}) but is not serving \
+                 (up={}, ipv4={:?})",
+                info.if_index, info.is_up, info.ipv4
+            ),
+            _ => format!(
+                "{TUN_START_FAILED}: no TUN adapter named '{tun_name}' exists after the controller answered"
+            ),
+        };
         self.dump_core_log(paths, logs);
         self.fail_tun(paths, status, logs, core, reason);
         false
@@ -790,29 +823,57 @@ impl Supervisor {
         self.publish(paths, status, logs);
     }
 
-    /// Clear the two leftovers that make the next core start fail: an orphan core of ours still holding
-    /// the TUN adapter, and the adapter itself when a crash left it down or address-less.
-    fn heal_before_start(&self, paths: &AppPaths, settings: &LocalEgressConfig, logs: &Logs) {
+    /// Clear the leftovers that make the next core start fail, and report what is still there.
+    ///
+    /// Two leftovers exist, and the field log showed both at once: an orphan core of ours still holding the
+    /// adapter, and the adapter itself (`Meta Tunnel`, `Up`, ifIndex 35) that a crash left behind. The core
+    /// cannot reuse it — `CreateAdapter` fails with "file already exists" — so it is removed here, but only
+    /// after proving no core of ours is running, and only when it is provably ours (exact name + a userspace
+    /// tunnel description). The returned index is the baseline the verifier compares against.
+    fn heal_before_start(
+        &self,
+        paths: &AppPaths,
+        settings: &LocalEgressConfig,
+        logs: &Logs,
+    ) -> Option<u32> {
         self.reap_stray_cores(paths, logs);
+        // The adapter table belongs to the machine, not to this run. A lab root (tests, a stub core) must not
+        // pull an adapter out from under a real install that happens to be serving the same tunnel name.
+        if self.cfg.hermetic || !has_shipped_core(paths) {
+            return if settings.tun.enabled { adapter_index(settings.tun.adapter_name.trim()) } else { None };
+        }
         if !settings.tun.enabled {
-            return;
+            return None;
         }
         let name = settings.tun.adapter_name.trim().to_string();
         if name.is_empty() {
-            return;
+            return None;
         }
+
+        // A core of ours that survived the reap still owns whatever adapter it created; touching that adapter
+        // would cut a live tunnel. Report the index and leave it alone.
+        if !stray_cores(paths).is_empty() {
+            logs.guard("a core of ours is still running after the reap; the adapter is left untouched");
+            return adapter_index(&name);
+        }
+
         match adapter::find_by_name(&name) {
-            Ok(Some(info)) if adapter::is_stale_wintun(&info, &name) => {
+            Ok(Some(info)) if adapter::is_our_tunnel(&info, &name) => {
                 logs.guard(&format!(
-                    "a leftover Wintun adapter '{}' is present but not serving (up={}, ipv4={:?}); \
-                     removing it before the core starts",
-                    info.name, info.is_up, info.ipv4
+                    "leftover tunnel '{}' present before the start (ifIndex {}, up={}, ipv4={:?}); \
+                     removing it so the core can create a fresh one",
+                    info.name, info.if_index, info.is_up, info.ipv4
                 ));
                 logs.guard(&format!("adapter cleanup: {}", tun_heal::remove_stale_adapter(&name).describe()));
             }
-            Ok(_) => {}
+            Ok(Some(info)) => logs.guard(&format!(
+                "an adapter named '{}' exists but is not a userspace tunnel ({}); leaving it alone",
+                info.name, info.description
+            )),
+            Ok(None) => {}
             Err(err) => logs.guard(&format!("adapter check before start failed: {err}")),
         }
+        adapter_index(&name)
     }
 
     /// Stop every live core whose image lives under this install's `bin\mihomo`, by exact path identity.
@@ -820,21 +881,20 @@ impl Supervisor {
     /// The filter is the **path**, never the image name: another product's `mihomo.exe` outside this
     /// project's directory is not ours and is never touched. A pid that cannot be read is skipped.
     fn reap_stray_cores(&self, paths: &AppPaths, logs: &Logs) {
-        let dir = paths.root().join("bin").join("mihomo");
-        match pids_under(&dir) {
-            Ok(found) => {
-                for identity in found {
-                    if !identity.process_path.to_ascii_lowercase().ends_with("mihomo.exe") {
-                        continue;
-                    }
-                    logs.guard(&format!(
-                        "reaping stray core pid {} ({}) left behind by an earlier run",
-                        identity.process_id, identity.process_path
-                    ));
-                    terminate_pid(identity.process_id);
-                }
+        for identity in stray_cores(paths) {
+            logs.guard(&format!(
+                "reaping stray core pid {} ({}) left behind by an earlier run",
+                identity.process_id, identity.process_path
+            ));
+            terminate_pid(identity.process_id);
+        }
+        // A killed process lingers while its handles unwind; the adapter check that follows must not mistake
+        // that for a core of ours still running, or the leftover adapter would be left in place.
+        for _ in 0..10 {
+            if stray_cores(paths).is_empty() {
+                return;
             }
-            Err(err) => logs.guard(&format!("stray core sweep failed: {err}")),
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
 
@@ -1304,6 +1364,9 @@ struct ReadyCheck<'a> {
     logs: &'a Logs,
     /// Byte mark in `mihomo.log` taken just before the spawn: only lines after it belong to this start.
     log_offset: u64,
+    /// The TUN adapter's `if_index` recorded before the spawn. A serving adapter with the same index is the
+    /// leftover that was already there, not something this core created.
+    tun_baseline: Option<u32>,
 }
 
 fn read_settings(paths: &AppPaths) -> LocalEgressConfig {
@@ -1342,12 +1405,43 @@ fn tun_error_line(paths: &AppPaths, log_offset: u64) -> Option<String> {
         .find(|line| TUN_START_ERROR_MARKERS.iter().any(|marker| line.contains(marker)))
 }
 
-/// True when the named adapter exists, is up and carries an IPv4 address — i.e. the tunnel is serving.
-fn adapter_is_ready(name: &str) -> bool {
-    matches!(
-        adapter::find_by_name(name),
-        Ok(Some(info)) if info.is_up && info.ipv4.is_some()
-    )
+/// True when the named adapter exists and is not the one that was already there before the start.
+fn tunnel_is_fresh(name: &str, baseline: Option<u32>) -> bool {
+    match adapter::find_by_name(name) {
+        Ok(Some(info)) => adapter::tun_is_fresh(baseline, Some(info.if_index), info.is_up, info.ipv4.is_some()),
+        _ => false,
+    }
+}
+
+/// The `if_index` of the named adapter right now, if it exists.
+fn adapter_index(name: &str) -> Option<u32> {
+    match adapter::find_by_name(name) {
+        Ok(Some(info)) => Some(info.if_index),
+        _ => None,
+    }
+}
+
+/// True when this root carries the core binary a shipped install spawns. Only such a root may touch the
+/// machine's adapter table: a lab root has no core of its own and would be acting on someone else's tunnel.
+fn has_shipped_core(paths: &AppPaths) -> bool {
+    paths
+        .root()
+        .join("bin")
+        .join("mihomo")
+        .join("mihomo.exe")
+        .is_file()
+}
+
+/// Live cores of ours: images under this install's `bin\mihomo` whose file name is `mihomo.exe`.
+fn stray_cores(paths: &AppPaths) -> Vec<le_core::journal::ProcessIdentity> {
+    let dir = paths.root().join("bin").join("mihomo");
+    match pids_under(&dir) {
+        Ok(found) => found
+            .into_iter()
+            .filter(|id| id.process_path.to_ascii_lowercase().ends_with("mihomo.exe"))
+            .collect(),
+        Err(_) => Vec::new(),
+    }
 }
 
 /// Confirm the active `Upstream` node really names the candidate endpoint. `/configs` does not carry the
@@ -1421,6 +1515,8 @@ mod tests {
             liveness_timeout: Duration::from_millis(300),
             poll: Duration::from_millis(10),
             stale_after: Duration::from_secs(90),
+            // A stub core never builds the tunnel, and the real service may own the same adapter name.
+            hermetic: true,
         }
     }
 

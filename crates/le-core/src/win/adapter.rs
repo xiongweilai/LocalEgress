@@ -55,22 +55,44 @@ pub fn is_hotspot_ip(ip: Ipv4Addr) -> bool {
     octets[..3] == HOTSPOT_PREFIX
 }
 
-/// A leftover adapter that is *ours* but not serving: it carries the configured TUN name, its driver
-/// description names Wintun, and it is down or has no IPv4 address. Installing the core over one of these
-/// is what produces `configure tun interface: Cannot create a file when that file already exists`.
+/// Whether this adapter is *this project's own tunnel adapter*: it carries the configured TUN name and
+/// its driver description names a userspace tunnel.
 ///
-/// All three conditions are required on purpose. A physical NIC, a Tailscale or WireGuard adapter, or any
-/// adapter with a different name is never called stale, so a cleanup can never touch something that is not
-/// this project's own Wintun remnant.
-pub fn is_stale_wintun(info: &AdapterInfo, tun_name: &str) -> bool {
+/// The real machine reports `"Meta Tunnel"` for the Wintun adapter mihomo creates — the description never
+/// contains the word "Wintun" — so both spellings are accepted. A physical NIC, a Tailscale or WireGuard
+/// adapter, or any adapter with a different name is never ours.
+///
+/// **State is deliberately not part of this test.** The leftover that blocks a restart can be `Up` with an
+/// address, exactly as the field log showed (`Name=Meta Status=Up ifIndex=35 "Meta Tunnel"`); insisting on
+/// "down or address-less" is what let 2.2.13 miss it. Whether it may be removed is the caller's decision,
+/// taken only when no core of ours is running.
+pub fn is_our_tunnel(info: &AdapterInfo, tun_name: &str) -> bool {
     let wanted = tun_name.trim();
     if wanted.is_empty() || !info.name.eq_ignore_ascii_case(wanted) {
         return false;
     }
-    if !info.description.to_ascii_lowercase().contains("wintun") {
+    let description = info.description.to_ascii_lowercase();
+    description.contains("wintun") || description.contains("meta tunnel")
+}
+
+/// Whether the tunnel in the snapshot is one *this* core created, rather than an adapter already present
+/// before the spawn.
+///
+/// `baseline` is the adapter's `if_index` recorded immediately before the start (after any cleanup). A core
+/// cannot take over an existing Wintun adapter — `CreateAdapter` fails with "file already exists" — so a
+/// serving tunnel must carry a different index. A pre-existing adapter that happens to be `Up` with an
+/// address is therefore *not* proof of a working start; it is the leftover itself.
+pub fn tun_is_fresh(baseline: Option<u32>, current: Option<u32>, is_up: bool, has_ipv4: bool) -> bool {
+    let Some(index) = current else {
+        return false;
+    };
+    if !is_up || !has_ipv4 {
         return false;
     }
-    !(info.is_up && info.ipv4.is_some())
+    match baseline {
+        Some(old) => index != old,
+        None => true,
+    }
 }
 
 /// Every IPv4-capable adapter, including ones that are down, in system order.
@@ -255,39 +277,56 @@ mod tests {
     }
 
     #[test]
-    fn only_our_own_down_wintun_namesake_is_stale() {
-        let wintun = AdapterInfo {
+    fn only_our_own_tunnel_namesake_counts_as_ours() {
+        // The field machine's real leftover: Up, addressed, description "Meta Tunnel" with no "Wintun".
+        let meta_tunnel = AdapterInfo {
             name: "Meta".to_string(),
-            description: "Wintun Userspace Tunnel".to_string(),
-            if_index: 41,
-            is_up: false,
+            description: "Meta Tunnel".to_string(),
+            if_index: 35,
+            is_up: true,
             is_wireless: false,
-            ipv4: None,
-            prefix_len: 0,
+            ipv4: Some(Ipv4Addr::new(198, 18, 0, 1)),
+            prefix_len: 30,
             gateway: None,
         };
-        // Down and address-less: a leftover that blocks the next create.
-        assert!(is_stale_wintun(&wintun, "Meta"));
-        assert!(is_stale_wintun(&wintun, "  meta "));
+        assert!(is_our_tunnel(&meta_tunnel, "Meta"));
+        assert!(is_our_tunnel(&meta_tunnel, "  meta "));
 
-        // Serving normally: not stale, hands off.
-        let mut healthy = wintun.clone();
-        healthy.is_up = true;
-        healthy.ipv4 = Some(Ipv4Addr::new(198, 18, 0, 1));
-        assert!(!is_stale_wintun(&healthy, "Meta"));
+        // Older images name the driver explicitly; that spelling must keep working.
+        let mut wintun = meta_tunnel.clone();
+        wintun.description = "Wintun Userspace Tunnel".to_string();
+        assert!(is_our_tunnel(&wintun, "Meta"));
 
-        // Someone else's adapter, whatever its state.
-        let mut other_name = wintun.clone();
+        // Someone else's adapter, whatever its state or description.
+        let mut other_name = meta_tunnel.clone();
         other_name.name = "Tailscale".to_string();
-        assert!(!is_stale_wintun(&other_name, "Meta"));
+        other_name.description = "Tailscale Tunnel".to_string();
+        assert!(!is_our_tunnel(&other_name, "Meta"));
 
-        // Our name, but not a Wintun driver — never ours to remove.
-        let mut other_driver = wintun.clone();
-        other_driver.description = "Realtek Gaming 2.5GbE Family Controller".to_string();
-        assert!(!is_stale_wintun(&other_driver, "Meta"));
+        // Our name, but a physical NIC driver: never ours to remove.
+        let mut physical = meta_tunnel.clone();
+        physical.description = "Realtek Gaming 2.5GbE Family Controller".to_string();
+        assert!(!is_our_tunnel(&physical, "Meta"));
 
         // No configured name: nothing can match.
-        assert!(!is_stale_wintun(&wintun, "   "));
+        assert!(!is_our_tunnel(&meta_tunnel, "   "));
+    }
+
+    #[test]
+    fn a_tunnel_only_counts_as_fresh_when_it_is_not_the_pre_existing_one() {
+        // The 2.2.13 false green: the same adapter index was already there before the spawn, and it was Up
+        // with an address, so "adapter up" alone said healthy while the core had failed to create anything.
+        assert!(!tun_is_fresh(Some(35), Some(35), true, true), "same index is the leftover, not a new tunnel");
+        // A core cannot reuse a Wintun adapter, so a new index is a real create.
+        assert!(tun_is_fresh(Some(35), Some(41), true, true));
+        // No baseline (a clean machine): any serving adapter is the one this core made.
+        assert!(tun_is_fresh(None, Some(41), true, true));
+        // Not serving yet.
+        assert!(!tun_is_fresh(None, Some(41), false, true));
+        assert!(!tun_is_fresh(None, Some(41), true, false));
+        // No adapter at all.
+        assert!(!tun_is_fresh(None, None, true, true));
+        assert!(!tun_is_fresh(Some(35), None, true, true));
     }
 
     #[test]
