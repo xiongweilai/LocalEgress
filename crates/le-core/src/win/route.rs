@@ -467,6 +467,7 @@ mod tests {
         super::super::adapter::AdapterInfo {
             name: name.to_string(),
             description: description.to_string(),
+            guid: format!("{{{index:08X}-0000-0000-0000-000000000000}}"),
             if_index: index,
             is_up: true,
             is_wireless: false,

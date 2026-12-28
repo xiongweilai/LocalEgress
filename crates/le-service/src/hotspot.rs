@@ -360,6 +360,7 @@ mod tests {
         AdapterInfo {
             name: "Local Area Connection* 10".to_string(),
             description: "Microsoft Wi-Fi Direct Virtual Adapter".to_string(),
+            guid: "{AAAAAAAA-0000-0000-0000-000000000027}".to_string(),
             if_index: 27,
             is_up: true,
             is_wireless: true,

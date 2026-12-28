@@ -5,6 +5,7 @@
 //! module path is broken.
 
 use std::fmt;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, SC_HANDLE,
@@ -177,6 +178,22 @@ pub fn start(name: &str) -> Result<(), WinError> {
 
 /// `ERROR_ACCESS_DENIED` code exposed so a caller can tell "need elevation" apart from a real failure.
 pub const ACCESS_DENIED: u32 = ERROR_ACCESS_DENIED;
+
+/// Poll the SCM until the service reports `Running`, or the deadline passes.
+///
+/// `StartServiceW` only *asks*: it returns while the service is still `StartPending`, and a service that dies
+/// in its own startup leaves the SCM at `Stopped`. A caller that reports success right after `start()` is
+/// therefore reporting a request, not a running service. The returned state is the last one observed, so a
+/// timeout can name what the machine actually said.
+pub fn wait_running(name: &str, timeout: Duration) -> Result<ServiceState, WinError> {
+    let deadline = Instant::now() + timeout;
+    let mut last = query(name)?;
+    while last != ServiceState::Running && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(250).min(timeout));
+        last = query(name)?;
+    }
+    Ok(last)
+}
 
 #[cfg(test)]
 mod tests {

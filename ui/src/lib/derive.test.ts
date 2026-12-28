@@ -15,6 +15,7 @@ import {
   tunnelNotServing,
   TUN_START_FAILED,
   headline,
+  recoveryOutcome,
 } from "./derive.ts";
 import type { ConfigDto, StatusSnapshot } from "./ipc";
 import type { Translate } from "./i18n";
@@ -296,6 +297,23 @@ test("headline still carries traffic when the service is healthy", () => {
   );
   assert.equal(out.tone, "ok");
   assert.equal(out.text, "head.carrying");
+});
+
+test("a submitted recovery reports what it produced, never the mere submission", () => {
+  const t = ((key: string) => key) as unknown as Translate;
+  // A healthy service is the only success reading; `submitted` alone must never be sold as one.
+  assert.equal(recoveryOutcome(snapshot({ health: true }), t), "app.recoveryOk");
+  // The service refused before spawning: the reason it wrote is the sentence, not a generic "submitted".
+  assert.equal(
+    recoveryOutcome(
+      snapshot({ health: false, recoveryBlocked: true, recoveryBlockedReason: "another program holds it" }),
+      t,
+    ),
+    "app.recoveryBlocked",
+  );
+  // Nothing changed yet - and an empty state still says so instead of pretending.
+  assert.equal(recoveryOutcome(snapshot({ health: false, service: "tun-start-failed" }), t), "app.recoveryPending");
+  assert.equal(recoveryOutcome(snapshot({ health: false, service: "" }), t), "app.recoveryPending");
 });
 
 test("shouldSeedDraft keeps the local draft while unsaved edits are dirty", () => {

@@ -44,6 +44,8 @@ interface Actions {
   onTogglePause: (paused: boolean) => void;
   onDismissFeedback: () => void;
   onStartService: () => void;
+  /** A recovery request is in flight; the retry button shows it and refuses a second click. */
+  recovering: boolean;
 }
 
 export function Overview({
@@ -143,7 +145,9 @@ export function Overview({
                 <div className="text-[11.5px] text-warn">{t("ov.bootStuck")}</div>
                 <div className="flex gap-2">
                   <GhostButton onClick={actions.onRetryBoot}>{t("ov.bootRetry")}</GhostButton>
-                  <GhostButton onClick={actions.onStartService}>{t("ov.startService")}</GhostButton>
+                  <GhostButton onClick={actions.onStartService} disabled={startingService}>
+                    {startingService ? t("ov.startingService") : t("ov.startService")}
+                  </GhostButton>
                 </div>
               </div>
             ) : null}
@@ -338,11 +342,15 @@ export function Overview({
                 : status.recoveryBlockedReason || t("ov.recoveryRefused")}
             </div>
             <div className="mt-1 flex items-center gap-2">
-              <GhostButton onClick={onRecovery} title={t("ov.retryRecoveryTitle")}>
-                {t("ov.retryRecovery")}
+              <GhostButton
+                onClick={onRecovery}
+                disabled={actions.recovering}
+                title={t("ov.retryRecoveryTitle")}
+              >
+                {actions.recovering ? t("app.recoveryBusy") : t("ov.retryRecovery")}
               </GhostButton>
               {recoveryNote ? (
-                <span className="text-[11.5px] tabular-nums text-faint">{recoveryNote}</span>
+                <span className="text-[11.5px] leading-snug tabular-nums text-faint">{recoveryNote}</span>
               ) : null}
             </div>
           </div>

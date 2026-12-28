@@ -60,6 +60,12 @@ const TUN_LOG_SETTLE: Duration = Duration::from_millis(1500);
 /// start must never be misread as a failure, while a stale adapter is caught by the index test, not time.
 const TUN_SETTLE: Duration = Duration::from_secs(8);
 
+/// Minimum gap between a failed TUN start and the next attempt a recovery request may trigger.
+///
+/// The field run of 2.2.15 answered five recovery requests in three minutes, each spawn dying on the same
+/// name collision within half a second; the device that blocked it needed only a few seconds more to unload.
+const RECOVERY_COOLDOWN: Duration = Duration::from_secs(5);
+
 use crate::core_proc::{self, CoreProcess, CoreSpec};
 use crate::hotspot::{self, Action as HotspotAction, Binding, Machine as HotspotMachine, Phase};
 use crate::tun_heal;
@@ -218,7 +224,7 @@ impl Supervisor {
         // Before a core can create its tunnel, the machine has to be free of the previous attempt: an
         // orphan core of ours still holding the adapter, and the adapter itself when a crash left it behind.
         let heal = self.heal_before_start(&paths, &settings, &logs);
-        let tun_baseline = heal.baseline;
+        let (tun_baseline, tun_healed) = (heal.baseline, heal.healed);
         // A leftover adapter that could not be removed is a hard stop: the core would bind 9090, fail to
         // create the TUN and carry nothing, which is exactly the false green this release is about.
         let mut core = match heal.blocked {
@@ -243,6 +249,7 @@ impl Supervisor {
                     logs: &logs,
                     log_offset: core_log_mark,
                     tun_baseline,
+                    tun_healed,
                 },
             )
         {
@@ -260,6 +267,9 @@ impl Supervisor {
                 core.as_ref().map_or(0, CoreProcess::pid)
             ));
         }
+        // Remember when a start ended in a TUN failure, so a recovery asked for seconds later does not spawn
+        // straight back into the same wall.
+        let mut last_tun_fail = (status.service == TUN_START_FAILED).then(Instant::now);
 
         let mut next_tick = Instant::now();
         loop {
@@ -301,8 +311,21 @@ impl Supervisor {
                 status.recovery_blocked = true;
                 status.recovery_blocked_reason = "recovery in progress".to_string();
                 self.publish(&paths, &mut status, &logs);
+                // A start that failed seconds ago must not be answered with another spawn into the same wall:
+                // the leftover device needs time to unload before a retry can mean anything, and the field log
+                // shows five spawns 20 s apart all dying on the same "file already exists".
+                if let Some(failed_at) = last_tun_fail {
+                    let cooling = RECOVERY_COOLDOWN.saturating_sub(failed_at.elapsed());
+                    if !cooling.is_zero() {
+                        logs.guard(&format!(
+                            "recovery cooling down for {:.1} s after the last TUN failure",
+                            cooling.as_secs_f32()
+                        ));
+                        sleep_unless_stopped(cooling, stop);
+                    }
+                }
                 let heal = self.heal_before_start(&paths, &settings, &logs);
-                let tun_baseline = heal.baseline;
+                let (tun_baseline, tun_healed) = (heal.baseline, heal.healed);
                 core = match heal.blocked {
                     Some(reason) => {
                         self.record_tun_failure(&paths, &mut status, &logs, reason);
@@ -323,6 +346,7 @@ impl Supervisor {
                             logs: &logs,
                             log_offset: core_log_mark,
                             tun_baseline,
+                            tun_healed,
                         },
                     )
                 {
@@ -333,6 +357,7 @@ impl Supervisor {
                     status.recovery_blocked_reason.clear();
                     logs.guard("recovery finished: controller answered and the TUN adapter is up");
                 }
+                last_tun_fail = (status.service == TUN_START_FAILED).then(Instant::now);
             }
 
             // 3. The heartbeat, and with it the hotspot debounce: two ticks to yield the tunnel, five to
@@ -740,7 +765,7 @@ impl Supervisor {
         core: &mut Option<CoreProcess>,
         check: ReadyCheck<'_>,
     ) -> bool {
-        let ReadyCheck { paths, settings, status, logs, log_offset, tun_baseline } = check;
+        let ReadyCheck { paths, settings, status, logs, log_offset, tun_baseline, tun_healed } = check;
         // A hermetic run spawns a stub core: it will never build the tunnel, and the adapter already on the
         // machine belongs to whatever real service is installed. Both rules are about the shipped core.
         if self.cfg.hermetic {
@@ -793,11 +818,13 @@ impl Supervisor {
             }
             if Instant::now() >= healthy_at {
                 let now = adapter::find_by_name(&tun_name).ok().flatten();
-                let current = now.as_ref().map(|info| info.if_index);
+                let current = now.as_ref().map(TunnelId::of);
                 let is_up = now.as_ref().is_some_and(|info| info.is_up);
                 let has_ipv4 = now.as_ref().is_some_and(|info| info.ipv4.is_some());
-                let fresh = current.is_some() && current != tun_baseline;
-                if tun_serving(tun_baseline, current, is_up, has_ipv4, core_tun) {
+                let fresh = current
+                    .as_ref()
+                    .is_some_and(|id| tun_healed || !same_tunnel(tun_baseline.as_ref(), id));
+                if tun_serving(tun_baseline.as_ref(), tun_healed, current.as_ref(), is_up, has_ipv4, core_tun) {
                     return true;
                 }
                 if core_tun == Some(false) && !fresh {
@@ -823,7 +850,7 @@ impl Supervisor {
             None => "controller /configs unreachable".to_string(),
         };
         let reason = match adapter::find_by_name(&tun_name) {
-            Ok(Some(info)) if tun_baseline == Some(info.if_index) => format!(
+            Ok(Some(info)) if same_tunnel(tun_baseline.as_ref(), &TunnelId::of(&info)) => format!(
                 "{TUN_START_FAILED}: adapters still shows the tunnel that existed before the start \
                  ('{tun_name}', ifIndex {}, up={}) and the core reports {tun_word}; the core never rebuilt \
                  the adapter, so the log is the only place the create failure is recorded",
@@ -915,10 +942,11 @@ impl Supervisor {
         if self.cfg.hermetic || !has_shipped_core(paths) {
             return HealReport {
                 baseline: if settings.tun.enabled {
-                    adapter_index(settings.tun.adapter_name.trim())
+                    tunnel_id(settings.tun.adapter_name.trim())
                 } else {
                     None
                 },
+                healed: false,
                 blocked: None,
             };
         }
@@ -931,46 +959,98 @@ impl Supervisor {
         }
 
         // A core of ours that survived the reap still owns whatever adapter it created; touching that adapter
-        // would cut a live tunnel. Report the index and leave it alone.
+        // would cut a live tunnel. Report it and leave it alone.
         if !stray_cores(paths).is_empty() {
             logs.guard("a core of ours is still running after the reap; the adapter is left untouched");
-            return HealReport {
-                baseline: adapter_index(&name),
-                blocked: None,
-            };
+            return HealReport { baseline: tunnel_id(&name), healed: false, blocked: None };
         }
 
-        let mut blocked = None;
-        match adapter::find_by_name(&name) {
-            Ok(Some(info)) if adapter::is_our_tunnel(&info, &name) => {
-                logs.guard(&format!(
-                    "leftover tunnel '{}' present before the start (ifIndex {}, up={}, ipv4={:?}); \
-                     removing its default route and the adapter so the core can create a fresh one",
-                    info.name, info.if_index, info.is_up, info.ipv4
-                ));
-                let routes = tun_heal::remove_stale_default_routes(info.if_index);
-                logs.guard(&format!("route cleanup: {}", routes.describe()));
-                let removal = tun_heal::remove_stale_adapter(&name);
-                logs.guard(&format!("adapter cleanup: {}", removal.describe()));
-                if let tun_heal::HealOutcome::Failed(why) = removal {
-                    blocked = Some(format!(
-                        "{TUN_START_FAILED}: the leftover tunnel adapter '{name}' (ifIndex {}) could not be \
-                         removed, so a new core would only answer while carrying nothing: {why}",
-                        info.if_index
-                    ));
-                }
+        let present = match adapter::find_by_name(&name) {
+            Ok(found) => found,
+            Err(err) => {
+                logs.guard(&format!("adapter check before start failed: {err}"));
+                None
             }
-            Ok(Some(info)) => logs.guard(&format!(
-                "an adapter named '{}' exists but is not a userspace tunnel ({}); leaving it alone",
-                info.name, info.description
+        };
+        // The PnP table outlives the IP stack: a device node whose adapter already disappeared still holds the
+        // name, and that is the state 2.2.15 walked straight into four times. Ask both tables.
+        let device = match tun_heal::find_wintun_device(&name) {
+            Ok(found) => found,
+            Err(err) => {
+                logs.guard(&format!("PnP check before the start failed: {err}"));
+                None
+            }
+        };
+
+        // A same-named adapter that is not a userspace tunnel is never ours to remove.
+        if let Some(info) = present.as_ref() {
+            if !adapter::is_our_tunnel(info, &name) {
+                logs.guard(&format!(
+                    "an adapter named '{}' exists but is not a userspace tunnel ({}); leaving it alone",
+                    info.name, info.description
+                ));
+                return HealReport { baseline: Some(TunnelId::of(info)), healed: false, blocked: None };
+            }
+        }
+
+        if present.is_none() && device.is_none() {
+            return HealReport { baseline: None, healed: false, blocked: None };
+        }
+
+        // A live core of another product holds the Wintun session: the name stays taken however often the
+        // device node is removed, and killing that process is not this program's decision. Refuse and name it.
+        let holders = tun_heal::foreign_core_holders(paths.root());
+        if !holders.is_empty() {
+            let reason = format!(
+                "{TUN_START_FAILED}: another program holds the TUN adapter '{name}' ({}) and LocalEgress never \
+                 kills it; stop that program, or give this install its own TUN name",
+                holders.join("; ")
+            );
+            logs.guard(&format!("start refused: {reason}"));
+            return HealReport { baseline: present.as_ref().map(TunnelId::of), healed: false, blocked: Some(reason) };
+        }
+
+        match (present.as_ref(), device.as_ref()) {
+            (Some(info), _) => logs.guard(&format!(
+                "leftover tunnel '{}' present before the start (ifIndex {}, up={}, ipv4={:?}); removing its \
+                 default route and the adapter so the core can create a fresh one",
+                info.name, info.if_index, info.is_up, info.ipv4
             )),
-            Ok(None) => {}
-            Err(err) => logs.guard(&format!("adapter check before start failed: {err}")),
+            (None, Some(dev)) => logs.guard(&format!(
+                "leftover tunnel '{name}' is still enumerated in PnP ({}, status {}) although the IP stack no \
+                 longer lists it; removing that device node",
+                dev.instance_id, dev.status
+            )),
+            (None, None) => {}
         }
-        HealReport {
-            baseline: adapter_index(&name),
-            blocked,
+
+        if let Some(info) = present.as_ref() {
+            let routes = tun_heal::remove_stale_default_routes(info.if_index);
+            logs.guard(&format!("route cleanup: {}", routes.describe()));
         }
+        let removal = tun_heal::remove_stale_adapter(&name);
+        logs.guard(&format!("adapter cleanup: {}", removal.describe()));
+        let mut healed = false;
+        let mut blocked = None;
+        match removal {
+            // Only a removal whose device node is confirmed gone counts: anything less and the next core hits
+            // "file already exists" while the log claims the cleanup worked.
+            tun_heal::HealOutcome::Removed => healed = true,
+            tun_heal::HealOutcome::Failed(why) => {
+                blocked = Some(format!(
+                    "{TUN_START_FAILED}: the leftover tunnel adapter '{name}' could not be removed, so a new core \
+                     would only answer while carrying nothing: {why}"
+                ));
+            }
+            tun_heal::HealOutcome::NotOurs => {
+                blocked = Some(format!(
+                    "{TUN_START_FAILED}: an adapter or device named '{name}' is still present and LocalEgress \
+                     cannot prove it is this install's Wintun tunnel; nothing was removed — check the Adapters \
+                     page, then reboot or give this install its own TUN name"
+                ));
+            }
+        }
+        HealReport { baseline: tunnel_id(&name), healed, blocked }
     }
 
     /// Stop every live core whose image lives under this install's `bin\mihomo`, by exact path identity.
@@ -1437,18 +1517,49 @@ impl HotspotRuntime {
     }
 }
 
+/// Identity of the machine's tunnel adapter: the PnP guid and the `if_index`.
+///
+/// `if_index` alone is not identity — Windows reuses the number (the field machine kept handing out 35 to
+/// every rebuild), so a leftover and a fresh adapter looked the same and the verifier kept believing the
+/// pre-existing adapter was the one this core had just created. The guid is stable per adapter, which is what
+/// the PnP `SWD\WINTUN\{…}` instance id also ends with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TunnelId {
+    guid: String,
+    if_index: u32,
+}
+
+impl TunnelId {
+    fn of(info: &adapter::AdapterInfo) -> Self {
+        Self { guid: info.guid.clone(), if_index: info.if_index }
+    }
+}
+
+/// True when `current` is the very adapter the baseline recorded.
+///
+/// A Wintun adapter re-created from the same name reuses the same guid, so a removal that was **confirmed**
+/// (`HealReport::healed`) is the only honest way to call a same-guid adapter new; without that proof the
+/// caller must treat it as the leftover.
+fn same_tunnel(baseline: Option<&TunnelId>, current: &TunnelId) -> bool {
+    baseline.is_some_and(|old| old.guid.eq_ignore_ascii_case(&current.guid) && old.if_index == current.if_index)
+}
+
 /// What the pre-start cleanup leaves behind, and whether a core may be spawned at all.
 struct HealReport {
-    /// The adapter's `if_index` after the cleanup: the verifier only accepts a different one.
-    baseline: Option<u32>,
-    /// Set when a leftover that blocks the create could not be removed. The start must then be refused instead
-    /// of spawning a core that is guaranteed to answer the controller while carrying nothing.
+    /// The tunnel adapter present after the cleanup, by guid **and** index.
+    baseline: Option<TunnelId>,
+    /// True only when the adapter that carried this name was removed **and its device node was confirmed
+    /// gone**. A re-created adapter with the same guid is then provably new.
+    healed: bool,
+    /// Set when a leftover that blocks the create could not be removed, or when another program holds it. The
+    /// start must then be refused instead of spawning a core that is guaranteed to answer the controller
+    /// while carrying nothing.
     blocked: Option<String>,
 }
 
 impl HealReport {
     fn empty() -> Self {
-        Self { baseline: None, blocked: None }
+        Self { baseline: None, healed: false, blocked: None }
     }
 }
 
@@ -1475,9 +1586,11 @@ struct ReadyCheck<'a> {
     logs: &'a Logs,
     /// Byte mark in `mihomo.log` taken just before the spawn: only lines after it belong to this start.
     log_offset: u64,
-    /// The TUN adapter's `if_index` recorded before the spawn. A serving adapter with the same index is the
-    /// leftover that was already there, not something this core created.
-    tun_baseline: Option<u32>,
+    /// The tunnel adapter present before the spawn, by guid and index. A serving adapter that is this very one
+    /// is the leftover that was already there, not something this core created.
+    tun_baseline: Option<TunnelId>,
+    /// True when the cleanup confirmed the old adapter's device node is gone; a same-guid adapter is then new.
+    tun_healed: bool,
 }
 
 fn read_settings(paths: &AppPaths) -> LocalEgressConfig {
@@ -1530,24 +1643,30 @@ fn tun_check_applies(runtime_hotspot_compat: bool, tun_enabled: bool, tun_name: 
 /// The core's own `/configs` answer wins whenever it is available: `tun.enable=false` is decisive, because a
 /// core that failed its TUN create rolls the inbound back and keeps answering on 9090 — the exact field state
 /// that produced "0 connections" behind a healthy-looking service. Only when the controller cannot be reached
-/// does the adapter table become the witness, and then a serving tunnel must be **fresh** (`if_index` differs
-/// from the pre-start baseline, so a crash remnant that is `Up` with an address can never count) and must be
-/// `Up` with an IPv4 address.
+/// does the adapter table become the witness, and then a serving tunnel must be **fresh** and must be `Up`
+/// with an IPv4 address.
+///
+/// "Fresh" is `healed` **or** a different guid/index. `if_index` equality alone was not identity: the field
+/// machine handed 35 to every rebuild, and a Wintun adapter re-created from the same name reuses its guid,
+/// so the only proof of a new adapter is a removal that was confirmed to have taken the device node away.
+#[allow(clippy::too_many_arguments)]
 fn tun_serving(
-    baseline: Option<u32>,
-    current: Option<u32>,
+    baseline: Option<&TunnelId>,
+    healed: bool,
+    current: Option<&TunnelId>,
     is_up: bool,
     has_ipv4: bool,
     core_tun: Option<bool>,
 ) -> bool {
+    let fresh = |id: &TunnelId| healed || !same_tunnel(baseline, id);
     match core_tun {
         // The core rolled its TUN back: decisive, whatever the adapter table still shows.
         Some(false) => false,
-        // The core says the inbound is up, and it is the one that created the adapter: a new `if_index` is
-        // enough. Addresses may still be settling, so `Up`/IPv4 are not demanded of this witness.
-        Some(true) => current.is_some_and(|index| baseline != Some(index)),
+        // The core says the inbound is up, and it is the one that created the adapter. Addresses may still be
+        // settling, so `Up`/IPv4 are not demanded of this witness.
+        Some(true) => current.is_some_and(fresh),
         // Controller unreachable — the adapter table is all there is, with the same freshness rule.
-        None => adapter::tun_is_fresh(baseline, current, is_up, has_ipv4),
+        None => current.is_some_and(|id| fresh(id) && is_up && has_ipv4),
     }
 }
 
@@ -1562,10 +1681,10 @@ fn core_tun_enabled(paths: &AppPaths) -> Option<bool> {
         .and_then(serde_json::Value::as_bool)
 }
 
-/// The `if_index` of the named adapter right now, if it exists.
-fn adapter_index(name: &str) -> Option<u32> {
+/// The tunnel adapter present right now, by guid and index, if it exists.
+fn tunnel_id(name: &str) -> Option<TunnelId> {
     match adapter::find_by_name(name) {
-        Ok(Some(info)) => Some(info.if_index),
+        Ok(Some(info)) => Some(TunnelId::of(&info)),
         _ => None,
     }
 }
@@ -1688,31 +1807,65 @@ mod tests {
         assert!(!tun_check_applies(false, true, "   "));
     }
 
+    fn tunnel(guid: &str, if_index: u32) -> TunnelId {
+        TunnelId { guid: guid.to_string(), if_index }
+    }
+
+    const META_GUID: &str = "{0AFD3ED9-02C8-0811-124D-1682118B6574}";
+
     #[test]
     fn a_core_that_rolled_its_tun_back_is_never_serving() {
         // The field state: `/configs -> tun.enable=false` while the leftover adapter is still `Up` with an
-        // address. Adapter evidence of any age or index is worthless against the core's own answer.
-        assert!(!tun_serving(Some(35), Some(35), true, true, Some(false)));
-        assert!(!tun_serving(None, Some(35), true, true, Some(false)));
-        assert!(!tun_serving(Some(35), Some(41), true, true, Some(false)));
+        // address. Adapter evidence of any age or identity is worthless against the core's own answer.
+        let old = tunnel(META_GUID, 35);
+        assert!(!tun_serving(Some(&old), false, Some(&old), true, true, Some(false)));
+        assert!(!tun_serving(None, false, Some(&old), true, true, Some(false)));
+        assert!(!tun_serving(Some(&old), true, Some(&tunnel(META_GUID, 41)), true, true, Some(false)));
     }
 
     #[test]
-    fn a_core_that_reports_its_tun_up_still_needs_a_new_adapter_index() {
-        assert!(tun_serving(Some(35), Some(41), false, false, Some(true)));
-        assert!(tun_serving(None, Some(35), true, true, Some(true)));
-        // The pre-start index is the leftover itself, however healthy it looks.
-        assert!(!tun_serving(Some(35), Some(35), true, true, Some(true)));
-        assert!(!tun_serving(Some(35), None, false, false, Some(true)));
+    fn the_tunnel_counts_as_serving_only_when_it_is_provably_new() {
+        let old = tunnel(META_GUID, 35);
+        // A confirmed removal is the only proof a same-guid adapter is new: Wintun reuses the guid for a
+        // rebuild from the same name, and Windows reuses the index (the field machine handed out 35 every time).
+        assert!(tun_serving(Some(&old), true, Some(&tunnel(META_GUID, 35)), true, true, Some(true)));
+        // Same guid, same index, no confirmed removal: that is the 2.2.15 false green, not a fresh adapter.
+        assert!(!tun_serving(Some(&old), false, Some(&tunnel(META_GUID, 35)), true, true, Some(true)));
+        // A different index is still a different adapter, even without the removal proof.
+        assert!(tun_serving(Some(&old), false, Some(&tunnel(META_GUID, 41)), true, true, Some(true)));
+        // Nothing appeared at all.
+        assert!(!tun_serving(Some(&old), false, None, false, false, Some(true)));
+        assert!(!tun_serving(None, false, None, false, false, Some(true)));
     }
 
     #[test]
     fn without_the_controller_the_adapter_table_decides() {
-        assert!(tun_serving(None, Some(41), true, true, None));
-        assert!(!tun_serving(Some(35), Some(35), true, true, None));
-        assert!(!tun_serving(None, Some(41), false, true, None));
-        assert!(!tun_serving(None, Some(41), true, false, None));
-        assert!(!tun_serving(None, None, true, true, None));
+        let old = tunnel(META_GUID, 35);
+        // A clean machine: any serving adapter is the one this core made.
+        assert!(tun_serving(None, false, Some(&tunnel(META_GUID, 41)), true, true, None));
+        // The pre-start adapter is the leftover itself, however healthy it looks.
+        assert!(!tun_serving(Some(&old), false, Some(&old), true, true, None));
+        // A confirmed removal makes a same-identity adapter believable again.
+        assert!(tun_serving(Some(&old), true, Some(&old), true, true, None));
+        // Not serving yet.
+        assert!(!tun_serving(None, false, Some(&tunnel(META_GUID, 41)), false, true, None));
+        assert!(!tun_serving(None, false, Some(&tunnel(META_GUID, 41)), true, false, None));
+        assert!(!tun_serving(None, false, None, true, true, None));
+    }
+
+    #[test]
+    fn identity_is_the_guid_and_the_index_together() {
+        let old = tunnel(META_GUID, 35);
+        assert!(same_tunnel(Some(&old), &old), "the very same id");
+        assert!(
+            !same_tunnel(Some(&old), &tunnel("{11111111-2222-3333-4444-555555555555}", 35)),
+            "a different adapter on the recycled index is not the leftover"
+        );
+        assert!(
+            !same_tunnel(Some(&old), &tunnel(META_GUID, 41)),
+            "the same guid that came back on a new index is not the leftover"
+        );
+        assert!(!same_tunnel(None, &old), "no baseline is not a match");
     }
 
     #[test]

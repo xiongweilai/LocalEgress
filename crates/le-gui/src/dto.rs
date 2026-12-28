@@ -333,6 +333,7 @@ mod tests {
         AdapterInfo {
             name: name.to_string(),
             description: description.to_string(),
+            guid: "{BBBBBBBB-0000-0000-0000-000000000007}".to_string(),
             if_index: 7,
             is_up: up,
             is_wireless: wireless,

@@ -324,23 +324,38 @@ fn compat_test_domain(cfg: &LocalEgressConfig) -> String {
 ///
 /// The direct SCM call works when the GUI is already elevated. If the SCM denies access because this caller
 /// is not elevated, the action is handed to the on-disk CLI helper (`LocalEgress.exe service start`) through an
-/// elevated `runas` launch: UAC prompts once, and the CLI waits out the Running transition. The window polls
-/// the snapshot and refreshes once the controller answers; this command only proves the start was requested.
+/// elevated `runas` launch: UAC prompts once, and the CLI waits out the Running transition.
+///
+/// The answer says what actually happened, because `StartServiceW` only *asks*: a service that dies in its own
+/// startup leaves the SCM at `Stopped` while the call itself succeeded. The old version returned `Ok(())` the
+/// moment the request was accepted, so the window printed "starting…" and nothing else ever confirmed it.
 #[tauri::command]
-pub fn start_service() -> Result<(), String> {
+pub fn start_service() -> Result<String, String> {
     match service::query(SERVICE_NAME) {
-        Ok(service::ServiceState::Running) => return Ok(()),
+        Ok(service::ServiceState::Running) => return Ok("running".to_string()),
         Ok(service::ServiceState::NotInstalled) => return Err("service is not installed".to_string()),
         Ok(_) => {}
         Err(err) => return Err(err.to_string()),
     }
 
     match service::start(SERVICE_NAME) {
-        Ok(()) => Ok(()),
-        Err(err) if err.code() == service::ACCESS_DENIED => launch_elevated_cli_helper(),
+        Ok(()) => {}
+        Err(err) if err.code() == service::ACCESS_DENIED => return launch_elevated_cli_helper(),
+        Err(err) => return Err(err.to_string()),
+    }
+
+    match service::wait_running(SERVICE_NAME, SERVICE_START_TIMEOUT) {
+        Ok(service::ServiceState::Running) => Ok("running".to_string()),
+        Ok(other) => Err(format!(
+            "the service did not reach Running within {} s (last state: {other})",
+            SERVICE_START_TIMEOUT.as_secs()
+        )),
         Err(err) => Err(err.to_string()),
     }
 }
+
+/// How long a start from this window may take before the answer becomes "it did not come up".
+const SERVICE_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Flush the OS DNS resolver cache after agent-compat settings are applied.
 ///
@@ -353,7 +368,7 @@ pub fn flush_dns_cache() -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn launch_elevated_cli_helper() -> Result<(), String> {
+fn launch_elevated_cli_helper() -> Result<String, String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -379,14 +394,16 @@ fn launch_elevated_cli_helper() -> Result<(), String> {
         )
     };
     if result as isize > 32 {
-        Ok(())
+        // The prompt is in front of the user; this window cannot know whether they accept it. Saying so is the
+        // only honest answer — the view keeps polling the snapshot for the Running transition either way.
+        Ok("elevation-requested".to_string())
     } else {
         Err(format!("elevated launch was refused (ShellExecuteW {})", result as isize))
     }
 }
 
 #[cfg(not(windows))]
-fn launch_elevated_cli_helper() -> Result<(), String> {
+fn launch_elevated_cli_helper() -> Result<String, String> {
     Err("starting the service is only supported on Windows".to_string())
 }
 

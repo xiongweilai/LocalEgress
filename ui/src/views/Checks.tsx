@@ -86,6 +86,8 @@ export function Checks({
   onOpenRoot,
   onOpenSettings,
   onRetryRecovery,
+  recovering,
+  recoveryNote,
 }: {
   checks: CheckDto[];
   checksError: string;
@@ -99,6 +101,10 @@ export function Checks({
   onOpenSettings: () => void;
   /** Re-run recovery once the operator has seen the failed-TUN reason; the service re-heals before starting. */
   onRetryRecovery: () => void;
+  /** True while a request is in flight: the button says so and refuses a second click. */
+  recovering: boolean;
+  /** What the last recovery produced, read back from the snapshot. Rendered here, right under the TUN row. */
+  recoveryNote: string;
 }) {
   const { t } = useI18n();
   const [active, setActive] = useState<ActiveResult | null>(null);
@@ -155,23 +161,33 @@ export function Checks({
         </div>
         <div className="mt-1">
         {checks.map((check) => (
-          <div key={check.id} className="reveal flex items-center gap-3 px-2 py-1.5 text-[12.5px]">
-            <Dot tone={check.state} size={6} />
-            <span className="w-[92px] shrink-0 text-ink">
-              {LABEL_KEY[check.id] ? t(LABEL_KEY[check.id]) : check.label}
-            </span>
-            <span className="truncate text-muted" title={check.detail}>
-              {detailFor(check, t) || "—"}
-            </span>
-            {check.id === "agent-compat" && check.state === "warn" ? (
-              <GhostButton onClick={onOpenSettings} title={t("set.agentCompat")} className="whitespace-nowrap">
-                {t("set.agentCompatEnable")}
-              </GhostButton>
-            ) : null}
-            {check.id === "tun" && check.state === "bad" ? (
-              <GhostButton onClick={onRetryRecovery} title={t("ck.repairTunTitle")} className="whitespace-nowrap">
-                {t("ck.repairTun")}
-              </GhostButton>
+          <div key={check.id}>
+            <div className="reveal flex items-center gap-3 px-2 py-1.5 text-[12.5px]">
+              <Dot tone={check.state} size={6} />
+              <span className="w-[92px] shrink-0 text-ink">
+                {LABEL_KEY[check.id] ? t(LABEL_KEY[check.id]) : check.label}
+              </span>
+              <span className="truncate text-muted" title={check.detail}>
+                {detailFor(check, t) || "—"}
+              </span>
+              {check.id === "agent-compat" && check.state === "warn" ? (
+                <GhostButton onClick={onOpenSettings} title={t("set.agentCompat")} className="whitespace-nowrap">
+                  {t("set.agentCompatEnable")}
+                </GhostButton>
+              ) : null}
+              {check.id === "tun" && check.state === "bad" ? (
+                <GhostButton
+                  onClick={onRetryRecovery}
+                  disabled={recovering}
+                  title={t("ck.repairTunTitle")}
+                  className="whitespace-nowrap"
+                >
+                  {recovering ? t("app.recoveryBusy") : t("ck.repairTun")}
+                </GhostButton>
+              ) : null}
+            </div>
+            {check.id === "tun" && recoveryNote ? (
+              <div className="pb-1.5 pl-[108px] text-[11.5px] leading-snug text-muted">{recoveryNote}</div>
             ) : null}
           </div>
         ))}

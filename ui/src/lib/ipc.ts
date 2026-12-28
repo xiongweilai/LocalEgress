@@ -405,7 +405,9 @@ export const saveSettings = (edit: SettingsEditDto) =>
 export const setPreset = (preset: string) => invoke<WriteReportDto>("set_preset", { preset });
 export const setPaused = (paused: boolean) => invoke<WriteReportDto>("set_paused", { paused });
 export const reloadConfigs = () => invoke<ReloadReportDto>("reload_configs");
-export const startService = () => invoke<void>("start_service");
+/** `start_service` answers `running` (proved by polling the SCM) or `elevation-requested` (the UAC prompt is
+ * in front of the user and only they can accept it). A service that never reaches Running is an error. */
+export const startService = () => invoke<string>("start_service");
 export const flushDnsCache = () => invoke<void>("flush_dns_cache");
 
 export const readRules = () => invoke<RulesDto>("read_rules");

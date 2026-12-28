@@ -6,7 +6,7 @@ import { TopNav, NAV_ITEMS } from "./components/TopNav";
 import type { ViewId } from "./components/TopNav";
 import { TitleBar } from "./components/TitleBar";
 import { AmbientCanvas } from "./components/AmbientCanvas";
-import { formatStamp, presetLabel } from "./lib/derive";
+import { formatStamp, presetLabel, recoveryOutcome } from "./lib/derive";
 import { useI18n } from "./lib/i18n";
 import type { Translate } from "./lib/i18n";
 import { usePolled } from "./lib/usePolled";
@@ -62,6 +62,10 @@ export function feedbackOf(report: WriteReportDto, t: Translate): Feedback {
   };
 }
 
+/**
+ * What a submitted recovery actually produced, read back from the snapshot instead of assumed; the pure
+ * function lives in `derive.ts` so the three answers stay testable.
+ */
 export default function App() {
   const { t } = useI18n();
   const [view, setView] = useState<ViewId>("overview");
@@ -69,6 +73,8 @@ export default function App() {
   const [diagError, setDiagError] = useState("");
   const [exporting, setExporting] = useState(false);
   const [recoveryNote, setRecoveryNote] = useState("");
+  /** True while a recovery request is being submitted and its outcome read back; blocks a second click. */
+  const [recovering, setRecovering] = useState(false);
   const [feedback, setFeedback] = useState<Feedback | null>(null);
   const [busyAction, setBusyAction] = useState("");
   const [probe, setProbe] = useState<ProbeDto | null>(null);
@@ -325,27 +331,48 @@ export default function App() {
     }
   };
 
+  // The service answers a request on its own tick, and a recovery that unloads a leftover device sleeps a
+  // couple of seconds before the core can start. Six seconds covers one tick plus that wait; the answer is
+  // then read from the snapshot, never assumed.
+  const RECOVERY_SETTLE_MS = 6000;
+
   const onRecovery = async () => {
+    if (recovering) return;
+    setRecovering(true);
+    setRecoveryNote(t("app.recoveryWaiting"));
     try {
-      const request = await ipc.requestRecovery();
-      setRecoveryNote(t("app.submitted", { at: formatStamp(request.requestedAt) }));
+      await ipc.requestRecovery();
+      await new Promise((resolve) => window.setTimeout(resolve, RECOVERY_SETTLE_MS));
+      setEpoch((value) => value + 1);
+      try {
+        const after = await ipc.readSnapshot();
+        setRecoveryNote(recoveryOutcome(after.status, t));
+      } catch {
+        setRecoveryNote(t("app.recoveryUnread"));
+      }
     } catch (err) {
       setRecoveryNote(ipc.errorText(err));
+    } finally {
+      setRecovering(false);
     }
   };
 
   // Self-help: the service is stopped or the controller did not answer, and the user should not have to open
-  // an elevated shell. The command requests the start (elevating through the CLI helper if needed); the
-  // snapshot poller then picks up the Running transition, and the probe is refreshed once the controller is up.
+  // an elevated shell. The command now polls the SCM itself, so the reply is the truth: `running`, or
+  // `elevation-requested` while the UAC prompt waits for the user, or an error saying it never came up.
   const onStartService = async () => {
     setBusyAction("service");
     try {
-      await ipc.startService();
+      const answer = await ipc.startService();
       setEpoch((value) => value + 1);
       await refreshProbe(true);
-      setFeedback({ tone: "idle", text: t("ov.startingService") });
+      setFeedback(
+        answer === "running"
+          ? { tone: "ok", text: t("ov.serviceRunning") }
+          : { tone: "idle", text: t("ov.serviceElevated") },
+      );
     } catch (err) {
-      setFeedback({ tone: "bad", text: ipc.errorText(err) });
+      setFeedback({ tone: "bad", text: t("ov.serviceTimeout", { detail: ipc.errorText(err) }) });
       setEpoch((value) => value + 1);
     } finally {
       setBusyAction("");
@@ -389,6 +416,7 @@ export default function App() {
     onSwitchUpstream,
     switching: switchBusy,
     onStartService,
+    recovering,
     onDismissFeedback: () => setFeedback(null),
   };
 
@@ -463,6 +491,8 @@ export default function App() {
                 onOpenRoot={onOpenRoot}
                 onOpenSettings={() => setView("settings")}
                 onRetryRecovery={() => void onRecovery()}
+                recovering={recovering}
+                recoveryNote={recoveryNote}
               />
             ) : null}
             {view === "settings" ? <Settings config={config} actions={actions} /> : null}

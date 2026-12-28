@@ -124,6 +124,28 @@ pub unsafe fn from_wide(ptr: *const u16) -> String {
     }
 }
 
+/// Read a NUL-terminated ANSI string (`PSTR`), as `GetAdaptersAddresses` reports `AdapterName`.
+///
+/// The adapter name is a GUID in braces; it is pure ASCII on every machine this ships to. Invalid bytes are
+/// replaced rather than dropped, so an odd OEM string can never make two adapters collide.
+///
+/// # Safety
+/// `ptr` must be null or point at a readable, NUL-terminated byte buffer.
+pub unsafe fn from_ansi(ptr: *const u8) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    const LIMIT: usize = 1024;
+    let mut len = 0usize;
+    // SAFETY: the caller guarantees a readable buffer; the loop stops at the terminator or LIMIT.
+    unsafe {
+        while len < LIMIT && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len)).into_owned()
+    }
+}
+
 /// The four octets of an IPv4 address held in a `u32` in network byte order.
 pub fn ipv4_from_network_order(value: u32) -> [u8; 4] {
     value.to_ne_bytes()

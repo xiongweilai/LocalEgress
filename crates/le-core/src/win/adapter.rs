@@ -17,7 +17,7 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
 use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_INET};
 
-use super::{from_wide, ipv4_from_network_order, WinError};
+use super::{from_ansi, from_wide, ipv4_from_network_order, WinError};
 
 /// `IF_TYPE_IEEE80211` — Wi-Fi. Declared here because `windows-sys` does not export it.
 const IF_TYPE_IEEE80211: u32 = 71;
@@ -33,6 +33,12 @@ pub struct AdapterInfo {
     pub name: String,
     /// Driver description, the fallback when two adapters share a friendly name.
     pub description: String,
+    /// `AdapterName`, the adapter's stable id in braces (the GUID the PnP `InstanceId` ends with).
+    ///
+    /// A Wintun adapter created from the same name reuses the same GUID, so this is **not** proof of a new
+    /// adapter on its own; it is the identity a reader needs to tie an `SWD\WINTUN\{…}` device node to the
+    /// adapter the IP stack shows.
+    pub guid: String,
     /// `Ipv4IfIndex`, the index `route add ... if <n>` uses.
     pub if_index: u32,
     pub is_up: bool,
@@ -147,6 +153,7 @@ unsafe fn collect(head: *const IP_ADAPTER_ADDRESSES_LH) -> Vec<AdapterInfo> {
             // SAFETY: the API fills these pointers with NUL-terminated strings owned by the buffer.
             name: unsafe { from_wide(entry.FriendlyName) },
             description: unsafe { from_wide(entry.Description) },
+            guid: unsafe { from_ansi(entry.AdapterName.cast::<u8>()) },
             if_index: unsafe { entry.Anonymous1.Anonymous.IfIndex },
             is_up: entry.OperStatus == IfOperStatusUp,
             is_wireless: entry.IfType == IF_TYPE_IEEE80211,
@@ -262,6 +269,7 @@ mod tests {
         let mut adapter = AdapterInfo {
             name: "Local Area Connection* 1".to_string(),
             description: "Microsoft Wi-Fi Direct Virtual Adapter".to_string(),
+            guid: "{11111111-2222-3333-4444-555555555555}".to_string(),
             if_index: 17,
             is_up: true,
             is_wireless: true,
@@ -282,6 +290,7 @@ mod tests {
         let meta_tunnel = AdapterInfo {
             name: "Meta".to_string(),
             description: "Meta Tunnel".to_string(),
+            guid: "{0AFD3ED9-02C8-0811-124D-1682118B6574}".to_string(),
             if_index: 35,
             is_up: true,
             is_wireless: false,

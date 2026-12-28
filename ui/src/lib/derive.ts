@@ -4,6 +4,23 @@ import type { Translate } from "./i18n";
 
 export type Tone = "ok" | "warn" | "bad" | "idle";
 
+/**
+ * What a submitted recovery actually produced, read back from a fresh snapshot.
+ *
+ * "submitted" alone is not an outcome: 2.2.15 printed it and stopped, so a recovery refused by a leftover
+ * device read exactly like one that healed. Only these three readings are honest, and the healthy one is
+ * the service's own verdict (`status.health`), never the mere absence of a blocked reason.
+ */
+export function recoveryOutcome(status: StatusSnapshot, t: Translate): string {
+  if (status.health) return t("app.recoveryOk");
+  if (status.recoveryBlocked) {
+    return t("app.recoveryBlocked", {
+      reason: status.recoveryBlockedReason || status.lastError || status.service,
+    });
+  }
+  return t("app.recoveryPending", { state: status.lastError || status.service || "unknown" });
+}
+
 export const toneDot: Record<Tone, string> = {
   ok: "bg-ok",
   warn: "bg-warn",
