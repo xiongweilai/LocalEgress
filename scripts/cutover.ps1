@@ -41,11 +41,12 @@
     Default for -Apply is <InstallRoot>\backup\cutover-<stamp>.
 
 .PARAMETER KeepVersion
-    Do not touch <InstallRoot>\VERSION. By default the switch writes the release version (2.3.0) into it,
+    Do not touch <InstallRoot>\VERSION. By default the switch writes the release folder's own version into it,
     because the file is what the install reports and the C# build wrote 1.1.7 there.
 
 .PARAMETER Version
-    The version string written on -Apply. Default: 2.3.0.
+    The version string written on -Apply. Default: whatever the release folder's VERSION file says (2.3.1 for
+    dist\release-2.3.1), so the file the install reports can never lag behind the binaries that were copied.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File scripts\cutover.ps1
@@ -67,7 +68,7 @@ param(
     [string]$InstallRoot = 'C:\ProgramData\LocalEgress',
     [string]$Backup,
     [switch]$KeepVersion,
-    [string]$Version = '2.3.0'
+    [string]$Version = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -299,6 +300,20 @@ function Show-Current([string]$appDir) {
 # ---------------------------------------------------------------------------
 # Preview (also the body of -Apply, which prints it before doing anything)
 # ---------------------------------------------------------------------------
+
+# The version the install will report. -Version wins; otherwise the release folder's own VERSION file, so the
+# number written into <InstallRoot>\VERSION cannot lag behind the binaries that were just copied (2.3.0 shipped
+# with a hardcoded default and wrote 2.3.0 over a 2.3.1 install - the service then logged version=2.3.0).
+function Get-ReleaseVersion([string]$releaseDir) {
+    if ($Version) { return $Version.Trim() }
+    $file = Join-Path $releaseDir 'VERSION'
+    if (Test-Path -LiteralPath $file) {
+        $text = (Get-Content -LiteralPath $file -TotalCount 1).Trim()
+        if ($text) { return $text }
+    }
+    return '0.0.0'
+}
+
 function Show-Plan([string]$releaseDir, [string]$appDir, [string]$backupDir, [bool]$writable) {
     Write-Head 'release'
     Write-Note "folder : $releaseDir"
@@ -342,7 +357,7 @@ function Show-Plan([string]$releaseDir, [string]$appDir, [string]$backupDir, [bo
     if ($KeepVersion) {
         Write-Note ("{0,-10} {1}  (stays {2}, -KeepVersion)" -f 'keep', 'VERSION', $currentVersion)
     } else {
-        Write-Note ("{0,-10} {1}  ({2} -> {3})" -f 'set', 'VERSION', $currentVersion, $Version)
+        Write-Note ("{0,-10} {1}  ({2} -> {3})" -f 'set', 'VERSION', $currentVersion, (Get-ReleaseVersion $releaseDir))
     }
 
     Write-Head 'backup'
@@ -473,8 +488,7 @@ function Invoke-Apply([string]$releaseDir, [string]$appDir, [string]$backupDir) 
     Repair-InstallShortcuts -AppDir $appDir
 
     if (-not $KeepVersion) {
-        $newVersion = $Version
-        if (-not $newVersion) { throw '-Version needs a value (or pass -KeepVersion to leave VERSION alone)' }
+        $newVersion = Get-ReleaseVersion $releaseDir
         Set-Content -LiteralPath (Join-Path $InstallRoot 'VERSION') -Value $newVersion -Encoding ASCII
         Write-Note ("VERSION set to " + $newVersion)
     } else {
