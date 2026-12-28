@@ -76,6 +76,27 @@ impl HealOutcome {
     }
 }
 
+/// What the removal helper itself saw (review R2.3): the `pnputil` exit code, whether the device node was
+/// confirmed gone, how long the poll waited, and the helper's own last words. Recorded so a failed start can be
+/// read back without guessing — an exit code alone was what made 2.2.15 look successful while the device stayed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HealDetail {
+    pub exit: Option<i32>,
+    pub gone: bool,
+    pub waited_ms: u64,
+    pub output: String,
+}
+
+/// One running `mihomo.exe`, with the rule that decided whose it is (review R2.4: our own is recorded too).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreHolder {
+    pub pid: u32,
+    pub path: String,
+    pub foreign: bool,
+    /// `outside-root` for a core of another install, `own-root` for ours.
+    pub rule: &'static str,
+}
+
 /// True when `tun_name` names another product's tunnel, which this project must never touch.
 pub fn is_foreign_tunnel_name(tun_name: &str) -> bool {
     let lowered = tun_name.trim().to_ascii_lowercase();
@@ -133,31 +154,49 @@ pub fn find_wintun_device(tun_name: &str) -> Result<Option<WintunDevice>, String
     }))
 }
 
-/// Every running `mihomo.exe` whose image lives outside `root`, as `pid <n> — <path>`.
+/// Every running `mihomo.exe`, ours and everyone else's, with the rule that classified it.
 ///
-/// A foreign core holds a Wintun session: the name stays taken and the create fails with "file already exists"
-/// even after the device node was removed. The supervisor refuses to start in that state and names these
-/// processes; killing them is the user's decision, never this program's.
-pub fn foreign_core_holders(root: &Path) -> Vec<String> {
+/// The foreign ones hold the Wintun session and make the name stay taken; ours are reaped by the supervisor.
+/// Both are recorded (R2.4): a log that only names the refusals cannot tell "someone else held it" from "our own
+/// leftover did".
+pub fn core_holders(root: &Path) -> Vec<CoreHolder> {
     let script = "$ErrorActionPreference='SilentlyContinue'; \
          Get-CimInstance Win32_Process -Filter \"Name='mihomo.exe'\" | \
            ForEach-Object { \"$($_.ProcessId)|$($_.ExecutablePath)\" }";
     let Ok((_, text)) = run_powershell(script) else {
         return Vec::new();
     };
-    text
-        .lines()
+    text.lines()
         .filter_map(|line| {
             let (pid, path) = line.split_once('|')?;
-            let pid = pid.trim();
-            if pid.is_empty() {
-                return None;
-            }
-            let path = path.trim();
-            if !is_foreign_core_path(path, root) {
-                return None;
-            }
-            Some(format!("pid {pid} — {}", if path.is_empty() { "(path unavailable)" } else { path }))
+            let pid: u32 = pid.trim().parse().ok()?;
+            let path = path.trim().to_string();
+            let foreign = is_foreign_core_path(&path, root);
+            Some(CoreHolder {
+                pid,
+                path,
+                foreign,
+                rule: if foreign { "outside-root" } else { "own-root" },
+            })
+        })
+        .collect()
+}
+
+/// Every running `mihomo.exe` whose image lives outside `root`, as `pid <n> — <path>`.
+///
+/// A foreign core holds a Wintun session: the name stays taken and the create fails with "file already exists"
+/// even after the device node was removed. The supervisor refuses to start in that state and names these
+/// processes; killing them is the user's decision, never this program's.
+pub fn foreign_core_holders(root: &Path) -> Vec<String> {
+    core_holders(root)
+        .into_iter()
+        .filter(|holder| holder.foreign)
+        .map(|holder| {
+            format!(
+                "pid {} — {}",
+                holder.pid,
+                if holder.path.is_empty() { "(path unavailable)" } else { &holder.path }
+            )
         })
         .collect()
 }
@@ -174,16 +213,26 @@ pub fn foreign_core_holders(root: &Path) -> Vec<String> {
 /// have fixed it answered "not mine" and the core was spawned into the same wall. The PnP match (class Net,
 /// `SWD\WINTUN\*`, exact `<name>` / `<name> Tunnel`) is already proof of ownership; a *present* adapter with a
 /// non-tunnel description still refuses, so a physical NIC that merely shares the name is never touched.
+/// The same removal as [`remove_stale_adapter_detailed`], when the caller only needs the decision.
+#[cfg(test)]
 pub fn remove_stale_adapter(tun_name: &str) -> HealOutcome {
+    remove_stale_adapter_detailed(tun_name).0
+}
+
+/// The same removal, plus what the helper saw — the `pnputil` exit code, the poll result and its words
+/// (review R2.3). The decision itself is unchanged: success is still decided by the PnP table, never by the
+/// exit code.
+pub fn remove_stale_adapter_detailed(tun_name: &str) -> (HealOutcome, HealDetail) {
     let name = tun_name.trim();
     if name.is_empty() {
-        return HealOutcome::NotOurs;
+        return (HealOutcome::NotOurs, HealDetail::default());
     }
     if is_foreign_tunnel_name(name) {
-        return HealOutcome::NotOurs;
+        return (HealOutcome::NotOurs, HealDetail::default());
     }
     let literal = name.replace('\'', "''");
     // `pnputil`'s exit code is captured for the failure message only; success is decided by the PnP table.
+    // The trailer line is always printed so the caller can log what the helper saw, success included.
     let script = format!(
         "$ErrorActionPreference='Stop'; \
          $n = '{literal}'; \
@@ -198,10 +247,12 @@ pub fn remove_stale_adapter(tun_name: &str) -> HealOutcome {
          $sw = [Diagnostics.Stopwatch]::StartNew(); \
          while ($sw.ElapsedMilliseconds -lt {wait_ms}) {{ \
            $left = @(Get-PnpDevice -Class Net -ErrorAction SilentlyContinue | Where-Object {{ $_.InstanceId -ceq $id }}); \
-           if ($left.Count -eq 0) {{ exit {removed} }}; \
+           if ($left.Count -eq 0) {{ \
+             \"pnputil=$code gone=1 waited=$($sw.ElapsedMilliseconds)\"; \
+             exit {removed} }}; \
            Start-Sleep -Milliseconds 250; \
          }}; \
-         \"pnputil exited $code: $($out -join ' '); device $id is still enumerated after {wait_ms} ms\"; exit {failed}",
+         \"pnputil=$code gone=0 waited=$($sw.ElapsedMilliseconds) out=$(@($out) -join ' ')\"; exit {failed}",
         literal = literal,
         not_mine = EXIT_NOT_MINE,
         removed = EXIT_REMOVED,
@@ -209,20 +260,48 @@ pub fn remove_stale_adapter(tun_name: &str) -> HealOutcome {
         wait_ms = RELEASE_WAIT_MS,
     );
 
+    let trace = |text: &str| parse_detail(text);
     match run_powershell(&script) {
-        Ok((Some(EXIT_REMOVED), _)) => HealOutcome::Removed,
-        Ok((Some(EXIT_NOT_MINE), _)) => HealOutcome::NotOurs,
-        Ok((Some(EXIT_REMOVE_FAILED), text)) => HealOutcome::Failed(non_empty(
-            &text,
-            format!("the device node outlived {RELEASE_WAIT_MS} ms without a message"),
-        )),
-        Ok((other, text)) => HealOutcome::Failed(if text.is_empty() {
-            format!("helper exited {other:?}")
-        } else {
-            format!("helper exited {other:?}: {text}")
-        }),
-        Err(err) => HealOutcome::Failed(format!("could not run the helper: {err}")),
+        Ok((Some(EXIT_REMOVED), text)) => (HealOutcome::Removed, HealDetail { gone: true, ..trace(&text) }),
+        Ok((Some(EXIT_NOT_MINE), text)) => (HealOutcome::NotOurs, trace(&text)),
+        Ok((Some(EXIT_REMOVE_FAILED), text)) => (
+            HealOutcome::Failed(non_empty(
+                &text,
+                format!("the device node outlived {RELEASE_WAIT_MS} ms without a message"),
+            )),
+            trace(&text),
+        ),
+        Ok((other, text)) => (
+            HealOutcome::Failed(if text.is_empty() {
+                format!("helper exited {other:?}")
+            } else {
+                format!("helper exited {other:?}: {text}")
+            }),
+            HealDetail { exit: other, output: text.clone(), ..HealDetail::default() },
+        ),
+        Err(err) => (HealOutcome::Failed(format!("could not run the helper: {err}")), HealDetail::default()),
     }
+}
+
+/// Read the helper's trailer: `pnputil=<code> gone=<0|1> waited=<ms> [out=<words>]`. A missing trailer leaves
+/// the fields empty rather than inventing a zero — "the helper said nothing" is itself evidence.
+fn parse_detail(text: &str) -> HealDetail {
+    let mut detail = HealDetail { output: text.trim().to_string(), ..HealDetail::default() };
+    let Some(trailer) = text.lines().rev().find(|line| line.contains("pnputil=")) else {
+        return detail;
+    };
+    for token in trailer.split_whitespace() {
+        if let Some(code) = token.strip_prefix("pnputil=") {
+            detail.exit = code.parse().ok();
+        } else if let Some(gone) = token.strip_prefix("gone=") {
+            detail.gone = gone == "1";
+        } else if let Some(waited) = token.strip_prefix("waited=") {
+            detail.waited_ms = waited.parse().unwrap_or(0);
+        } else if let Some(out) = token.strip_prefix("out=") {
+            detail.output = out.to_string();
+        }
+    }
+    detail
 }
 
 /// Drop the `0.0.0.0/0` routes that still point at `if_index`.
@@ -338,5 +417,34 @@ mod tests {
         // Nothing readable: refusing is the safe answer.
         assert!(is_foreign_core_path("", &root()));
         assert!(is_foreign_core_path("   ", &root()));
+    }
+
+    /// R2.3: the helper's trailer is what the log line is built from, so its parsing is pinned.
+    #[test]
+    fn the_helper_trailer_is_read_back_field_by_field() {
+        let gone = parse_detail("pnputil=0 gone=1 waited=512");
+        assert_eq!(gone.exit, Some(0));
+        assert!(gone.gone);
+        assert_eq!(gone.waited_ms, 512);
+
+        let failed = parse_detail("pnputil=1168 gone=0 waited=8000 out=Deleting_device_failed");
+        assert_eq!(failed.exit, Some(1168));
+        assert!(!failed.gone);
+        assert_eq!(failed.waited_ms, 8_000);
+        assert_eq!(failed.output, "Deleting_device_failed");
+
+        // No trailer at all (the not-ours exit): nothing is invented, the words are kept.
+        let silent = parse_detail("some warning only");
+        assert_eq!(silent.exit, None);
+        assert!(!silent.gone);
+        assert_eq!(silent.waited_ms, 0);
+        assert_eq!(silent.output, "some warning only");
+    }
+
+    #[test]
+    fn a_holders_rule_says_which_side_it_is_on() {
+        let ours = root().join("bin").join("mihomo").join("mihomo.exe").to_string_lossy().to_string();
+        assert!(!is_foreign_core_path(&ours, &root()));
+        assert!(is_foreign_core_path("D:\\Other\\mihomo.exe", &root()));
     }
 }

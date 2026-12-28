@@ -45,6 +45,29 @@ export const toneDot: Record<Tone, string> = {
 /** The seven probes in table order; the service's report already comes in this order, this is the fallback. */
 export const PROBE_ORDER: ProbeId[] = ["p1", "p2", "p3", "p4", "p5", "p6", "p7"];
 
+/**
+ * The sentinel probes (R1 / U9, decided 2026-12-29): P3 only ever *proves a leak*. On a clean machine its
+ * expected reading is `untested(owner-unverified)`, so that reading must never be counted as a probe that
+ * "could not be measured" against the pass — and it must never be shown as one either: the row stays, the
+ * verdict stays honest. A sentinel `leak` keeps full weight.
+ */
+export const SENTINEL_PROBES: ProbeId[] = ["p3"];
+
+export function isSentinelProbe(id: ProbeId): boolean {
+  return SENTINEL_PROBES.includes(id);
+}
+
+/** Probes that came back `untested` and are not sentinels: the ones that really dent the gold claim. */
+function untestedBeyondSentinels(report: AuditReport | null | undefined): number {
+  return (report?.probes ?? []).filter((probe) => probe.verdict === "untested" && !isSentinelProbe(probe.probe))
+    .length;
+}
+
+/** True when the sentinel itself came back `untested` — the state the table explains instead of hiding. */
+export function sentinelUntested(report: AuditReport | null | undefined): boolean {
+  return (report?.probes ?? []).some((probe) => probe.probe === "p3" && probe.verdict === "untested");
+}
+
 export function auditState(status: StatusSnapshot | null | undefined): AuditStatus | null {
   const audit = status?.audit;
   return audit && audit.state.length > 0 ? audit : null;
@@ -89,7 +112,7 @@ export function auditSentence(
       const tier = audit.last?.tier ?? null;
       if (audit.expired) return { tone: "warn", text: t("head.auditStale") };
       if (tier === "passed") return { tone: "ok", text: t("head.auditPassed") };
-      return { tone: "warn", text: t("head.auditPartial", { n: audit.last?.probes.filter((p) => p.verdict === "untested").length ?? 0 }) };
+      return { tone: "warn", text: t("head.auditPartial", { n: untestedBeyondSentinels(audit.last) }) };
     }
     case "leak-found":
       return {
@@ -112,6 +135,8 @@ export function auditRows(report: AuditReport | null | undefined): {
   evidence: string;
   millis: number;
   path: string;
+  /** A sentinel keeps its row and its honest verdict; the view labels what the reading can and cannot prove. */
+  sentinel: boolean;
 }[] {
   const byId = new Map<ProbeId, ProbeResult>();
   for (const probe of report?.probes ?? []) byId.set(probe.probe, probe);
@@ -124,6 +149,7 @@ export function auditRows(report: AuditReport | null | undefined): {
       evidence,
       millis: probe?.millis ?? 0,
       path: probe?.path ?? "none",
+      sentinel: isSentinelProbe(id),
     };
   });
 }
@@ -132,7 +158,7 @@ export function auditRows(report: AuditReport | null | undefined): {
 export function auditTierText(report: AuditReport | null | undefined, t: Translate): string {
   if (!report || !report.tier) return t("audit.noResult");
   const leaks = report.probes.filter((probe) => probe.verdict === "leak").length;
-  const untested = report.probes.filter((probe) => probe.verdict === "untested").length;
+  const untested = untestedBeyondSentinels(report);
   switch (report.tier) {
     case "passed":
       return t("audit.tier.passed");

@@ -32,6 +32,7 @@ use le_core::win::process::{path_of, pids_under, start_ticks};
 use le_core::{AppPaths, LocalEgressConfig};
 
 use crate::audit_runner::{self, AuditRuntime, Startup};
+use crate::evidence::{self, Ledger, TunPhase};
 
 /// Bound on the upstream socket check. A listening socket answers in microseconds; anything slower is a
 /// fact worth reporting as "not reachable" rather than blocking the heartbeat.
@@ -93,6 +94,9 @@ pub struct SupervisorConfig {
     /// A lab / test run. The adapter table on the machine belongs to the real service, so a hermetic run
     /// never removes an adapter and never treats one as proof: it is a stub core, not the shipped one.
     pub hermetic: bool,
+    /// Who asked this process to stop: `scm`, `console` or `unspecified`. Recorded in the cutover line (R2.7)
+    /// so an overlay upgrade's stop request is attributable.
+    pub stop_source: &'static str,
 }
 
 impl SupervisorConfig {
@@ -111,6 +115,7 @@ impl SupervisorConfig {
             mutex_name: le_core::lease::DEFAULT_MUTEX_NAME.to_string(),
             core_command,
             hermetic: false,
+            stop_source: "unspecified",
         }
     }
 }
@@ -151,6 +156,9 @@ impl Supervisor {
             guard: RotatingLogger::from_supervisor(paths.logs_dir().join("guard.log"), &settings.supervisor),
             watcher: RotatingLogger::from_supervisor(paths.logs_dir().join("watcher.log"), &settings.supervisor),
         };
+        // The evidence layer's own memory of this run (R2/L1, L6): every tunnel transition and spawn is written
+        // here as it happens, so a later reader can count restarts instead of inferring them from gaps.
+        let mut ledger = Ledger::new();
 
         // Did the previous run stop on purpose, crash, or is this a fresh install? The shutdown flag is
         // the only signal that distinguishes a graceful exit from a kill/crash; the journal tells us whether
@@ -193,6 +201,13 @@ impl Supervisor {
             ));
         }
         logs.guard(&format!("lease {} acquired, phase {}", lease.lease_id(), lease.phase()));
+        // R2.7 / L1: one version boundary line per service start, so an overlay upgrade is visible in the log
+        // even when nothing else changed. Written after the lease, because an instance that lost the race must
+        // not leave a trace in this root.
+        ledger.boot(
+            &le_core::version::read(paths.root()).unwrap_or_else(|| "unknown".to_string()),
+            &logs.watcher,
+        );
         // The clean flag has done its job now that this instance owns the lease; remove it so a later crash
         // is recognised as a crash rather than mistaken for another graceful exit.
         if exit_kind == ExitKind::Clean {
@@ -242,7 +257,7 @@ impl Supervisor {
         };
         if startup == Startup::Stop {
             logs.guard("stopped while waiting for the upstream; no TUN was created");
-            return self.stop(paths, &mut lease, None, &mut status, &logs);
+            return self.stop(paths, &mut lease, None, &mut status, &logs, &mut ledger);
         }
         audit.set_fingerprint(&audit_runner::fingerprint(&status));
 
@@ -253,22 +268,30 @@ impl Supervisor {
             // Before a core can create its tunnel, the machine has to be free of the previous attempt: an
             // orphan core of ours still holding the adapter, and the adapter itself when a crash left it
             // behind.
-            let heal = self.heal_before_start(&paths, &settings, &logs);
+            let heal = self.heal_before_start(&paths, &settings, &logs, "boot-start");
             tun_baseline = heal.baseline;
             tun_healed = heal.healed;
             // A leftover adapter that could not be removed is a hard stop: the core would bind 9090, fail to
             // create the TUN and carry nothing, which is exactly the false green this release is about.
             core = match heal.blocked {
                 Some(reason) => {
+                    ledger.tun(TunPhase::StartRefused, "heal-blocked", &logs.watcher);
                     self.record_tun_failure(&paths, &mut status, &logs, reason);
                     None
                 }
-                None => self.start_core(&paths, &mut status, &logs),
+                None => {
+                    ledger.tun(TunPhase::Starting, "boot-core-spawn", &logs.watcher);
+                    let spawned = self.start_core(&paths, &mut status, &logs, &mut ledger);
+                    if spawned.is_none() {
+                        ledger.tun(TunPhase::NotServing, "core-did-not-start", &logs.watcher);
+                    }
+                    spawned
+                }
             };
             let core_log_mark = core_proc::log_size(paths.root());
             // A core that failed to start, or one that does not answer, must not be reported as running. Nor
             // may one that answers while its TUN create failed: that one is alive but carries nothing.
-            if core.is_some()
+            let ready = core.is_some()
                 && self.wait_for_controller(&paths, stop, &mut status, &logs, core.as_ref())
                 && self.verify_core_ready(
                     stop,
@@ -282,8 +305,9 @@ impl Supervisor {
                         tun_baseline: tun_baseline.clone(),
                         tun_healed,
                     },
-                )
-            {
+                );
+            if ready {
+                ledger.tun(TunPhase::Healthy, "verify-ok", &logs.watcher);
                 if let Err(err) = lease.activate() {
                     logs.guard(&format!("activating the lease failed: {err}"));
                 }
@@ -297,6 +321,9 @@ impl Supervisor {
                     "core {} answered on the controller port and the TUN adapter is up",
                     core.as_ref().map_or(0, CoreProcess::pid)
                 ));
+            } else if core.is_some() {
+                // Alive but not carrying: the verifier already wrote the reason, the ledger records the state.
+                ledger.tun(TunPhase::NotServing, "verify-failed", &logs.watcher);
             }
         } else {
             // Standby is a real state, not a failure: the service holds the lease, publishes, and carries
@@ -313,6 +340,25 @@ impl Supervisor {
             status.recovery_blocked_reason.clear();
             audit.mirror(&mut status);
             self.publish(&paths, &mut status, &logs);
+            // R2/L1: standby is a tunnel state too, and it must be visible in the log — "no TUN line at all"
+            // would read as "the service never decided". Same-state repeats are written here on purpose: the
+            // gate runs once per start, and the tier is what the reader wants from the line.
+            let tier = status
+                .audit
+                .last
+                .as_ref()
+                .and_then(|report| report.tier)
+                .map_or("none", |tier| tier.as_str());
+            logs.watcher
+                .write_line(&evidence::line(
+                    "tun-state",
+                    &[
+                        ("to", TunPhase::NotStarted.as_str()),
+                        ("reason", "audit-standby"),
+                        ("tier", tier),
+                    ],
+                ))
+                .ok();
             logs.guard(&format!(
                 "audit gate: standing by without a TUN (state {})",
                 if status.audit.state.is_empty() { "checking" } else { &status.audit.state }
@@ -341,6 +387,7 @@ impl Supervisor {
                     stop,
                     &mut tun_baseline,
                     &mut tun_healed,
+                    &mut ledger,
                     &request,
                 );
                 last_tun_fail = (status.service == TUN_START_FAILED).then(Instant::now);
@@ -361,6 +408,7 @@ impl Supervisor {
                     status.recovery_blocked_reason = format!("core process exited with code {code}");
                     status.last_error = status.recovery_blocked_reason.clone();
                     core = None;
+                    ledger.tun(TunPhase::NotServing, "core-exited", &logs.watcher);
                     self.publish(&paths, &mut status, &logs);
                 }
             }
@@ -402,20 +450,43 @@ impl Supervisor {
                             "recovery cooling down for {:.1} s after the last TUN failure",
                             cooling.as_secs_f32()
                         ));
+                        // R2/L6: the cooldown's two ends are evidence — a start that is asked for and delayed
+                        // must be distinguishable from one that never happened.
+                        logs.watcher
+                            .write_line(&evidence::line(
+                                "recovery",
+                                &[
+                                    ("phase", "cooldown-enter"),
+                                    ("wait_ms", &cooling.as_millis().to_string()),
+                                    ("since-tun-fail", &failed_at.elapsed().as_millis().to_string()),
+                                ],
+                            ))
+                            .ok();
                         sleep_unless_stopped(cooling, stop);
+                        logs.watcher
+                            .write_line(&evidence::line("recovery", &[("phase", "cooldown-exit")]))
+                            .ok();
                     }
                 }
-                let heal = self.heal_before_start(&paths, &settings, &logs);
+                let heal = self.heal_before_start(&paths, &settings, &logs, "recovery");
                 let (tun_baseline, tun_healed) = (heal.baseline, heal.healed);
                 core = match heal.blocked {
                     Some(reason) => {
+                        ledger.tun(TunPhase::StartRefused, "heal-blocked-recovery", &logs.watcher);
                         self.record_tun_failure(&paths, &mut status, &logs, reason);
                         None
                     }
-                    None => self.start_core(&paths, &mut status, &logs),
+                    None => {
+                        ledger.tun(TunPhase::Starting, "recovery-core-spawn", &logs.watcher);
+                        let spawned = self.start_core(&paths, &mut status, &logs, &mut ledger);
+                        if spawned.is_none() {
+                            ledger.tun(TunPhase::NotServing, "core-did-not-start", &logs.watcher);
+                        }
+                        spawned
+                    }
                 };
                 let core_log_mark = core_proc::log_size(paths.root());
-                if core.is_some()
+                let ready = core.is_some()
                     && self.wait_for_controller(&paths, stop, &mut status, &logs, core.as_ref())
                     && self.verify_core_ready(
                         stop,
@@ -429,14 +500,17 @@ impl Supervisor {
                             tun_baseline,
                             tun_healed,
                         },
-                    )
-                {
+                    );
+                if ready {
+                    ledger.tun(TunPhase::Healthy, "verify-ok", &logs.watcher);
                     status.controller = true;
                     status.health = true;
                     status.service = "running".to_string();
                     status.recovery_blocked = false;
                     status.recovery_blocked_reason.clear();
                     logs.guard("recovery finished: controller answered and the TUN adapter is up");
+                } else if core.is_some() {
+                    ledger.tun(TunPhase::NotServing, "verify-failed", &logs.watcher);
                 }
                 last_tun_fail = (status.service == TUN_START_FAILED).then(Instant::now);
             }
@@ -481,11 +555,12 @@ impl Supervisor {
         }
 
         hotspot.shutdown(&mut status, &logs);
-        self.stop(paths, &mut lease, core, &mut status, &logs)
+        self.stop(paths, &mut lease, core, &mut status, &logs, &mut ledger)
     }
 
     /// Execute a consented patch (J4) and record the outcome. Never reached without a request file: the
     /// window writes one only from an explicit button, so nothing here runs on its own (J6/U6).
+    #[allow(clippy::too_many_arguments)]
     fn handle_patch(
         &self,
         paths: &AppPaths,
@@ -497,6 +572,7 @@ impl Supervisor {
         stop: &AtomicBool,
         tun_baseline: &mut Option<TunnelId>,
         tun_healed: &mut bool,
+        ledger: &mut Ledger,
         request: &audit_runner::RequestFile,
     ) {
         let item = if request.item.trim().is_empty() { "j4.1" } else { request.item.trim() };
@@ -526,7 +602,17 @@ impl Supervisor {
                         status.adapter
                     ))
                     .ok();
-                let started = self.apply_tun_patch(paths, settings, status, logs, core, stop, tun_baseline, tun_healed);
+                let started = self.apply_tun_patch(
+                    paths,
+                    settings,
+                    status,
+                    logs,
+                    core,
+                    stop,
+                    tun_baseline,
+                    tun_healed,
+                    ledger,
+                );
                 let audit_base = status.clone();
                 let audit_publish = |state: &le_core::audit::AuditStatus| {
                     let mut snap = audit_base.clone();
@@ -615,6 +701,7 @@ impl Supervisor {
 
     /// j4.1's takeover, with the same cleanup and verifier a normal start uses. Returns true only when the
     /// controller answered **and** the tunnel was verified up.
+    #[allow(clippy::too_many_arguments)]
     fn apply_tun_patch(
         &self,
         paths: &AppPaths,
@@ -625,20 +712,25 @@ impl Supervisor {
         stop: &AtomicBool,
         tun_baseline: &mut Option<TunnelId>,
         tun_healed: &mut bool,
+        ledger: &mut Ledger,
     ) -> bool {
-        let heal = self.heal_before_start(paths, settings, logs);
+        let heal = self.heal_before_start(paths, settings, logs, "patch-j4.1");
         *tun_baseline = heal.baseline;
         *tun_healed = heal.healed;
         if let Some(reason) = heal.blocked {
+            ledger.tun(TunPhase::StartRefused, "heal-blocked-patch", &logs.watcher);
             self.record_tun_failure(paths, status, logs, reason);
             return false;
         }
-        *core = self.start_core(paths, status, logs);
+        ledger.tun(TunPhase::Starting, "patch-core-spawn", &logs.watcher);
+        *core = self.start_core(paths, status, logs, ledger);
         let log_mark = core_proc::log_size(paths.root());
         if core.is_none() {
+            ledger.tun(TunPhase::NotServing, "core-did-not-start", &logs.watcher);
             return false;
         }
         if !self.wait_for_controller(paths, stop, status, logs, core.as_ref()) {
+            ledger.tun(TunPhase::NotServing, "controller-silent", &logs.watcher);
             return false;
         }
         let ready = self.verify_core_ready(
@@ -655,8 +747,10 @@ impl Supervisor {
             },
         );
         if !ready {
+            ledger.tun(TunPhase::NotServing, "verify-failed", &logs.watcher);
             return false;
         }
+        ledger.tun(TunPhase::Healthy, "verify-ok", &logs.watcher);
         status.controller = true;
         status.health = true;
         status.service = "running".to_string();
@@ -926,7 +1020,13 @@ impl Supervisor {
         follow.set_in_flight(false);
     }
 
-    fn start_core(&self, paths: &AppPaths, status: &mut StatusSnapshot, logs: &Logs) -> Option<CoreProcess> {
+    fn start_core(
+        &self,
+        paths: &AppPaths,
+        status: &mut StatusSnapshot,
+        logs: &Logs,
+        ledger: &mut Ledger,
+    ) -> Option<CoreProcess> {
         let mut spec = match &self.cfg.core_command {
             Some(command) => match CoreSpec::from_command_line(command, paths.root()) {
                 Ok(spec) => spec,
@@ -950,6 +1050,9 @@ impl Supervisor {
             Ok(core) => {
                 status.mihomo_pid = core.pid();
                 logs.guard(&format!("core started, pid {}", core.pid()));
+                // R2/L6: every spawn is counted with the gap to the previous one, so a restart storm is a
+                // fact in the log instead of something a reader has to infer from timestamps.
+                ledger.spawned(core.pid(), &logs.watcher);
                 Some(core)
             }
             Err(err) => {
@@ -1042,9 +1145,16 @@ impl Supervisor {
         check: ReadyCheck<'_>,
     ) -> bool {
         let ReadyCheck { paths, settings, status, logs, log_offset, tun_baseline, tun_healed } = check;
+        // R2/L5: a verifier that stood down must say so and why — a missing line would read as "verified".
+        let note = |result: &str, pairs: &[(&str, &str)]| {
+            let mut all: Vec<(&str, &str)> = vec![("result", result)];
+            all.extend_from_slice(pairs);
+            logs.watcher.write_line(&evidence::line("verify", &all)).ok();
+        };
         // A hermetic run spawns a stub core: it will never build the tunnel, and the adapter already on the
         // machine belongs to whatever real service is installed. Both rules are about the shipped core.
         if self.cfg.hermetic {
+            note("skipped", &[("reason", "hermetic-run")]);
             return true;
         }
         // Hotspot compatibility yields the tunnel, but only *while it is yielding right now*. The config flag
@@ -1054,6 +1164,14 @@ impl Supervisor {
         // The runtime flag is the only honest answer to "is the tunnel expected right now".
         let tun_name = settings.tun.adapter_name.trim().to_string();
         if !tun_check_applies(status.hotspot_compat, settings.tun.enabled, &tun_name) {
+            let reason = if status.hotspot_compat {
+                "hotspot-yielding"
+            } else if !settings.tun.enabled {
+                "tun-disabled"
+            } else {
+                "no-adapter-name"
+            };
+            note("skipped", &[("reason", reason)]);
             return true;
         }
 
@@ -1066,6 +1184,7 @@ impl Supervisor {
             if let Some(running) = core.as_ref() {
                 if !running.is_running() {
                     let code = running.exit_code().map_or_else(|| "unknown".to_string(), |c| c.to_string());
+                    note("failed", &[("reason", "core-exited"), ("code", &code)]);
                     self.fail_tun(
                         paths,
                         status,
@@ -1077,6 +1196,7 @@ impl Supervisor {
                 }
             }
             if let Some(line) = tun_error_line(paths, log_offset) {
+                note("failed", &[("reason", "core-log-tun-error"), ("line", &line)]);
                 let reason = format!(
                     "{TUN_START_FAILED}: the core could not create the TUN adapter ({line}); \
                      a leftover adapter of the same name or a Wintun conflict blocks it"
@@ -1101,9 +1221,23 @@ impl Supervisor {
                     .as_ref()
                     .is_some_and(|id| tun_healed || !same_tunnel(tun_baseline.as_ref(), id));
                 if tun_serving(tun_baseline.as_ref(), tun_healed, current.as_ref(), is_up, has_ipv4, core_tun) {
+                    let identity = now.as_ref().map_or("none".to_string(), |info| format!("if{}", info.if_index));
+                    note(
+                        "ok",
+                        &[
+                            ("core-tun", core_tun.map_or("unknown", |on| if on { "true" } else { "false" })),
+                            ("adapter", &identity),
+                            ("baseline", if tun_baseline.is_some() { "present" } else { "none" }),
+                            ("healed", if tun_healed { "1" } else { "0" }),
+                        ],
+                    );
                     return true;
                 }
                 if core_tun == Some(false) && !fresh {
+                    note(
+                        "failed",
+                        &[("reason", "tun-enable-false"), ("adapter", if now.is_some() { "same-as-baseline" } else { "absent" })],
+                    );
                     let reason = format!(
                         "{TUN_START_FAILED}: the core answers on the controller port but its own /configs \
                          reports tun.enable=false — the TUN inbound never came up (leftover adapter or a \
@@ -1125,6 +1259,15 @@ impl Supervisor {
             Some(false) => "tun.enable=false".to_string(),
             None => "controller /configs unreachable".to_string(),
         };
+        note(
+            "failed",
+            &[
+                ("reason", "not-serving"),
+                ("core-tun", &tun_word),
+                ("baseline", if tun_baseline.is_some() { "present" } else { "none" }),
+                ("healed", if tun_healed { "1" } else { "0" }),
+            ],
+        );
         let reason = match adapter::find_by_name(&tun_name) {
             Ok(Some(info)) if same_tunnel(tun_baseline.as_ref(), &TunnelId::of(&info)) => format!(
                 "{TUN_START_FAILED}: adapters still shows the tunnel that existed before the start \
@@ -1211,11 +1354,24 @@ impl Supervisor {
         paths: &AppPaths,
         settings: &LocalEgressConfig,
         logs: &Logs,
+        trigger: &str,
     ) -> HealReport {
+        // R2/L2: one entry line naming the trigger and the layers this run actually looked at. The exit line is
+        // written at each decision point below, so "clean" always carries the evidence it was decided on.
+        let note = |phase: &str, verdict: &str, basis: &str| {
+            logs.watcher
+                .write_line(&evidence::line(
+                    "heal",
+                    &[("phase", phase), ("trigger", trigger), ("verdict", verdict), ("basis", basis)],
+                ))
+                .ok();
+        };
+        note("enter", "checking", "adapter-table+pnp-table");
         self.reap_stray_cores(paths, logs);
         // The adapter table belongs to the machine, not to this run. A lab root (tests, a stub core) must not
         // pull an adapter out from under a real install that happens to be serving the same tunnel name.
         if self.cfg.hermetic || !has_shipped_core(paths) {
+            note("exit", "skipped", if self.cfg.hermetic { "hermetic-run" } else { "no-shipped-core" });
             return HealReport {
                 baseline: if settings.tun.enabled {
                     tunnel_id(settings.tun.adapter_name.trim())
@@ -1227,10 +1383,12 @@ impl Supervisor {
             };
         }
         if !settings.tun.enabled {
+            note("exit", "skipped", "tun-disabled");
             return HealReport::empty();
         }
         let name = settings.tun.adapter_name.trim().to_string();
         if name.is_empty() {
+            note("exit", "skipped", "no-adapter-name");
             return HealReport::empty();
         }
 
@@ -1238,6 +1396,7 @@ impl Supervisor {
         // would cut a live tunnel. Report it and leave it alone.
         if !stray_cores(paths).is_empty() {
             logs.guard("a core of ours is still running after the reap; the adapter is left untouched");
+            note("exit", "leftover", "own-core-still-alive");
             return HealReport { baseline: tunnel_id(&name), healed: false, blocked: None };
         }
 
@@ -1265,17 +1424,40 @@ impl Supervisor {
                     "an adapter named '{}' exists but is not a userspace tunnel ({}); leaving it alone",
                     info.name, info.description
                 ));
+                note("exit", "foreign", &format!("name-held-by-non-tunnel:{}", info.description));
                 return HealReport { baseline: Some(TunnelId::of(info)), healed: false, blocked: None };
             }
         }
 
         if present.is_none() && device.is_none() {
+            // Both layers were asked and both said nothing is there — that is what "clean" is allowed to mean.
+            note("exit", "clean", "adapter-none+pnp-none");
             return HealReport { baseline: None, healed: false, blocked: None };
         }
+        let here = format!(
+            "adapter={} pnp={}",
+            present.as_ref().map_or("none".to_string(), |info| format!("if{}", info.if_index)),
+            device.as_ref().map_or("none".to_string(), |dev| dev.instance_id.clone())
+        );
 
+        // R2/L4: every running core is recorded — our own included — with the rule that classified it. A line
+        // that only named the refusals could not tell "another product held it" from "our own leftover did".
+        let holders = tun_heal::foreign_core_holders(paths.root());
+        for holder in tun_heal::core_holders(paths.root()) {
+            logs.watcher
+                .write_line(&evidence::line(
+                    "holder",
+                    &[
+                        ("pid", &holder.pid.to_string()),
+                        ("path", &holder.path),
+                        ("rule", holder.rule),
+                        ("verdict", if holder.foreign { "foreign" } else { "own" }),
+                    ],
+                ))
+                .ok();
+        }
         // A live core of another product holds the Wintun session: the name stays taken however often the
         // device node is removed, and killing that process is not this program's decision. Refuse and name it.
-        let holders = tun_heal::foreign_core_holders(paths.root());
         if !holders.is_empty() {
             let reason = format!(
                 "{TUN_START_FAILED}: another program holds the TUN adapter '{name}' ({}) and LocalEgress never \
@@ -1283,6 +1465,7 @@ impl Supervisor {
                 holders.join("; ")
             );
             logs.guard(&format!("start refused: {reason}"));
+            note("exit", "foreign", &format!("foreign-core-holds:{here}"));
             return HealReport { baseline: present.as_ref().map(TunnelId::of), healed: false, blocked: Some(reason) };
         }
 
@@ -1304,21 +1487,46 @@ impl Supervisor {
             let routes = tun_heal::remove_stale_default_routes(info.if_index);
             logs.guard(&format!("route cleanup: {}", routes.describe()));
         }
-        let removal = tun_heal::remove_stale_adapter(&name);
+        let (removal, detail) = tun_heal::remove_stale_adapter_detailed(&name);
+        // R2/L3: the `pnputil` call itself, with the exit code, the poll result and the helper's words. Account
+        // is added only when it failed — that is when "which identity ran it" answers a question.
+        let pnputil_verdict = match &removal {
+            tun_heal::HealOutcome::Removed => "removed",
+            tun_heal::HealOutcome::NotOurs => "not-ours",
+            tun_heal::HealOutcome::Failed(_) => "failed",
+        };
+        let mut pairs = vec![
+            ("cmd", format!("pnputil-remove-device:{name}")),
+            ("exit", detail.exit.map_or_else(|| "none".to_string(), |code| code.to_string())),
+            ("gone", if detail.gone { "1".to_string() } else { "0".to_string() }),
+            ("waited", format!("{}ms", detail.waited_ms)),
+            ("verdict", pnputil_verdict.to_string()),
+            ("out", detail.output.clone()),
+        ];
+        if matches!(removal, tun_heal::HealOutcome::Failed(_)) {
+            pairs.push(("account", evidence::service_account()));
+        }
+        let borrowed: Vec<(&str, &str)> = pairs.iter().map(|(key, value)| (*key, value.as_str())).collect();
+        logs.watcher.write_line(&evidence::line("pnputil", &borrowed)).ok();
         logs.guard(&format!("adapter cleanup: {}", removal.describe()));
         let mut healed = false;
         let mut blocked = None;
         match removal {
             // Only a removal whose device node is confirmed gone counts: anything less and the next core hits
             // "file already exists" while the log claims the cleanup worked.
-            tun_heal::HealOutcome::Removed => healed = true,
+            tun_heal::HealOutcome::Removed => {
+                healed = true;
+                note("exit", "clean", &format!("removed-device-gone:{here}"));
+            }
             tun_heal::HealOutcome::Failed(why) => {
+                note("exit", "leftover", &format!("remove-failed:{here}"));
                 blocked = Some(format!(
                     "{TUN_START_FAILED}: the leftover tunnel adapter '{name}' could not be removed, so a new core \
                      would only answer while carrying nothing: {why}"
                 ));
             }
             tun_heal::HealOutcome::NotOurs => {
+                note("exit", "foreign", &format!("cannot-prove-ours:{here}"));
                 blocked = Some(format!(
                     "{TUN_START_FAILED}: an adapter or device named '{name}' is still present and LocalEgress \
                      cannot prove it is this install's Wintun tunnel; nothing was removed — check the Adapters \
@@ -1334,7 +1542,13 @@ impl Supervisor {
     /// The filter is the **path**, never the image name: another product's `mihomo.exe` outside this
     /// project's directory is not ours and is never touched. A pid that cannot be read is skipped.
     fn reap_stray_cores(&self, paths: &AppPaths, logs: &Logs) {
-        for identity in stray_cores(paths) {
+        // R2/L7: a start that finds a core already running records it and leaves the decision to the heal —
+        // the line is the fact, the branch below is the action.
+        let strays = stray_cores(paths);
+        logs.watcher
+            .write_line(&evidence::line("cutover", &[("phase", "start"), ("existing-core", &strays.len().to_string())]))
+            .ok();
+        for identity in strays {
             logs.guard(&format!(
                 "reaping stray core pid {} ({}) left behind by an earlier run",
                 identity.process_id, identity.process_path
@@ -1418,8 +1632,19 @@ impl Supervisor {
         core: Option<CoreProcess>,
         status: &mut StatusSnapshot,
         logs: &Logs,
+        ledger: &mut Ledger,
     ) -> RunOutcome {
         logs.guard("stop requested: taking the core down first");
+        // R2/L7: the stop request and the way the core goes are both evidence — an overlay upgrade that was
+        // answered by the job object must be distinguishable from one where the core lingered.
+        let core_exit = core.as_ref().map_or("none", |_| "job-object");
+        logs.watcher
+            .write_line(&evidence::line(
+                "cutover",
+                &[("phase", "stop"), ("request", self.cfg.stop_source), ("core-exit", core_exit)],
+            ))
+            .ok();
+        ledger.tun(TunPhase::NotStarted, "service-stop", &logs.watcher);
         // Mark a graceful exit **before** the lease is released, and leave the flag on disk: the next
         // startup reads it and removes it. Deleting it here would make the next boot look like a crash.
         match mark_clean(&paths) {
@@ -2065,6 +2290,7 @@ mod tests {
             stale_after: Duration::from_secs(90),
             // A stub core never builds the tunnel, and the real service may own the same adapter name.
             hermetic: true,
+            stop_source: "test",
         }
     }
 

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { errorText, requestPatch } from "../lib/ipc";
 import type { AuditReport, AuditStatus } from "../lib/ipc";
-import { auditRows, auditTierText, formatMillis, formatStamp, verdictTone } from "../lib/derive";
+import { auditRows, auditTierText, formatMillis, formatStamp, sentinelUntested, verdictTone } from "../lib/derive";
 import { useI18n } from "../lib/i18n";
 import type { MessageKey } from "../lib/i18n";
 import { Dot, GhostButton, SectionLabel, Spinner, Tag } from "./Primitives";
@@ -116,6 +116,12 @@ export function AuditPanel({
           </div>
         ))}
       </div>
+
+      {/* R1: the sentinel's `untested` is the expected reading, and the table says so instead of hiding the row
+          or dressing it up as a pass. */}
+      {sentinelUntested(report) ? (
+        <div className="px-2 pb-1 text-[11px] leading-snug text-faint">{t("audit.sentinelNote")}</div>
+      ) : null}
 
       {report && report.exitIp ? (
         <div className="px-2 pt-2 text-[11.5px] tabular-nums text-muted">

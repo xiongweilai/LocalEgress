@@ -15,6 +15,7 @@ import {
   isFakeIpv4,
   probeProgress,
   serviceIsRunning,
+  sentinelUntested,
   shouldSeedDraft,
   tunStartFailed,
   tunnelNotServing,
@@ -401,10 +402,17 @@ test("a seven-probe pass is the only gold claim", () => {
   const status = withAudit({});
   assert.ok(auditGold(status));
   assert.deepEqual(auditSentence(status, counting), { tone: "ok", text: "head.auditPassed" });
-  // One untested probe is a pass, but not a gold one: the view must not borrow the stronger claim.
-  const partial = withAudit({ last: report({ tier: "passed-with-untested", probes: [probe("p1", "pass"), probe("p3", "untested")] }) });
+  // One non-sentinel untested probe is a pass, but not a gold one: the view must not borrow the stronger claim.
+  const partial = withAudit({
+    last: report({ tier: "passed-with-untested", probes: [probe("p1", "pass"), probe("p4", "untested")] }),
+  });
   assert.ok(!auditGold(partial));
   assert.deepEqual(auditSentence(partial, counting), { tone: "warn", text: "head.auditPartial#1" });
+  // The sentinel's untested reading is expected on a clean machine (R1) and is not counted against the pass.
+  const sentinelOnly = withAudit({
+    last: report({ tier: "passed-with-untested", probes: [probe("p1", "pass"), probe("p3", "untested")] }),
+  });
+  assert.deepEqual(auditSentence(sentinelOnly, counting), { tone: "warn", text: "head.auditPartial#0" });
   // An expired pass stops being gold and says why.
   const stale = withAudit({ expired: true });
   assert.ok(!auditGold(stale));
@@ -450,11 +458,26 @@ test("the table always has seven rows in probe order, missing ones blank", () =>
   assert.equal(rows[1].evidence, "");
   assert.equal(rows[6].verdict, "pass");
   assert.equal(auditRows(null).length, 7);
+  // The sentinel is labelled per row so the table can explain its reading without hiding it (R1).
+  assert.deepEqual(
+    rows.filter((row) => row.sentinel).map((row) => row.id),
+    ["p3"],
+  );
+  assert.equal(sentinelUntested(report({ probes: [probe("p3", "untested")] })), true);
+  assert.equal(sentinelUntested(report({ probes: [probe("p3", "pass")] })), false);
+  assert.equal(sentinelUntested(null), false);
 });
 
-test("the tier line speaks the tier, and a missing report is not a pass", () => {
+test("the tier line counts only the untested probes that really dent the pass", () => {
   assert.equal(auditTierText(report(), counting), "audit.tier.passed");
-  assert.equal(auditTierText(report({ tier: "passed-with-untested", probes: [probe("p3", "untested")] }), counting), "audit.tier.passed-with-untested#1");
+  assert.equal(
+    auditTierText(report({ tier: "passed-with-untested", probes: [probe("p3", "untested"), probe("p4", "untested")] }), counting),
+    "audit.tier.passed-with-untested#1",
+  );
+  assert.equal(
+    auditTierText(report({ tier: "passed-with-untested", probes: [probe("p3", "untested")] }), counting),
+    "audit.tier.passed-with-untested#0",
+  );
   assert.equal(auditTierText(report({ tier: "leak-found", probes: [probe("p2", "leak")] }), counting), "audit.tier.leak-found#1");
   assert.equal(auditTierText(report({ tier: "upstream-down", probes: [] }), counting), "audit.tier.upstream-down");
   assert.equal(auditTierText(null, counting), "audit.noResult");

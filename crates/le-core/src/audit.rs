@@ -78,6 +78,13 @@ impl ProbeId {
             ProbeId::P7 => "fake-ip",
         }
     }
+
+    /// A sentinel can only ever prove a leak. P3 is the one (U9, decided 2026-12-29): it looks for a public
+    /// Chinese resolver in the adapter's list and nothing else, so on a clean machine `untested` is its
+    /// expected answer — a tripwire that is silent, not a measurement that failed.
+    pub fn is_sentinel(&self) -> bool {
+        matches!(self, ProbeId::P3)
+    }
 }
 
 /// The three-valued result (spec P0.1). There is deliberately no `bool` anywhere in the report.
@@ -225,11 +232,18 @@ impl AuditTier {
     }
 
     /// One `leak` outranks any number of `untested`; an empty report is not a pass.
+    ///
+    /// Sentinels (P3, U9 decision 2026-12-29) are the exception on the untested side: a probe that only ever
+    /// proves a leak is *expected* to answer `untested(owner-unverified)` on a clean machine, so it must not
+    /// hold the tier below a pass. Its `leak` keeps full weight — the first branch above.
     pub fn from_results(results: &[ProbeResult]) -> Self {
         if results.iter().any(|r| r.verdict == Verdict::Leak) {
             return AuditTier::LeakFound;
         }
-        if results.iter().any(|r| r.verdict == Verdict::Untested) {
+        if results
+            .iter()
+            .any(|r| r.verdict == Verdict::Untested && !r.probe.is_sentinel())
+        {
             return AuditTier::PassedWithUntested;
         }
         if results.len() == PROBE_COUNT {
@@ -673,12 +687,35 @@ mod tests {
 
     #[test]
     fn one_untested_demotes_and_one_leak_outranks_untested() {
+        // P3 is a sentinel (U9): its untested is the expected reading and does not demote the tier.
         let mut results: Vec<ProbeResult> = ProbeId::ALL.iter().map(|id| pass(*id)).collect();
         results[2] = untested(ProbeId::P3);
+        assert_eq!(AuditTier::from_results(&results), AuditTier::Passed);
+
+        // Any other probe's untested still demotes: that is "we could not measure this", not a silent pass.
+        results[0] = untested(ProbeId::P1);
         assert_eq!(AuditTier::from_results(&results), AuditTier::PassedWithUntested);
 
+        results[0] = pass(ProbeId::P1);
         results[1] = leak(ProbeId::P2);
         assert_eq!(AuditTier::from_results(&results), AuditTier::LeakFound);
+    }
+
+    #[test]
+    fn a_sentinel_leak_keeps_full_weight() {
+        // R1.2: excluding the sentinel from the untested count must not weaken its leak.
+        let mut results: Vec<ProbeResult> = ProbeId::ALL.iter().map(|id| pass(*id)).collect();
+        results[2] = leak(ProbeId::P3);
+        assert_eq!(AuditTier::from_results(&results), AuditTier::LeakFound);
+
+        // Six pass + a sentinel sentinel-untested is a gold tier, but only when all seven rows are there.
+        let mut gold: Vec<ProbeResult> = ProbeId::ALL.iter().map(|id| pass(*id)).collect();
+        gold[2] = untested(ProbeId::P3);
+        assert_eq!(AuditTier::from_results(&gold), AuditTier::Passed);
+        assert!(gold.iter().any(|r| r.probe.is_sentinel()));
+        // A report that is missing a probe is still short, even when the missing one is the sentinel.
+        let short: Vec<ProbeResult> = gold.iter().filter(|r| r.probe != ProbeId::P3).cloned().collect();
+        assert_eq!(AuditTier::from_results(&short), AuditTier::PassedWithUntested);
     }
 
     #[test]

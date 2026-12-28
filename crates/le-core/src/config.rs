@@ -633,8 +633,15 @@ pub struct AuditConfig {
     pub sites: Vec<String>,
     /// J6/U6: patch without asking. Off by default — tell first, act on consent.
     pub auto_patch: bool,
-    /// J1: stay silent (no TUN) when every probe passed. `false` = keep building the tunnel after a pass.
-    pub standby_when_passed: Option<bool>,
+    /// J1: what the service does with the machine. `true` = it stays out of the way — no TUN — while the audit
+    /// has not licensed a takeover; a passing audit keeps it standing by. `false` = after a `passed` tier it
+    /// builds the tunnel as 2.2.x did.
+    ///
+    /// R4.2 of the 2.3.0 review: this used to be called `standby_when_passed`, which described only half of
+    /// what it does (a leak stands by too). The old key is still read as an alias so an existing install keeps
+    /// its choice; the settings page writes the new name.
+    #[serde(alias = "standby_when_passed")]
+    pub standby_default: Option<bool>,
 }
 
 impl Default for AuditConfig {
@@ -648,7 +655,7 @@ impl Default for AuditConfig {
             result_max_age_seconds: crate::audit::DEFAULT_RESULT_MAX_AGE_SECONDS,
             sites: vec!["www.google.com".to_string()],
             auto_patch: false,
-            standby_when_passed: Some(true),
+            standby_default: Some(true),
         }
     }
 }
@@ -659,9 +666,10 @@ impl AuditConfig {
         self.enabled.unwrap_or(true)
     }
 
-    /// `bool?`: absent means "stay silent when everything passed".
-    pub fn stands_by(&self) -> bool {
-        self.standby_when_passed.unwrap_or(true)
+    /// `bool?`: absent means the service stands by. Named for what it is — the default posture, not a
+    /// condition on the tier (see the field's comment).
+    pub fn stands_by_default(&self) -> bool {
+        self.standby_default.unwrap_or(true)
     }
 
     /// Clamp to the ranges the service can actually honour, so a hand-edited file cannot make the check
@@ -801,7 +809,7 @@ mod tests {
         // Absent means on: the reform is the shipped default, not a hidden opt-in.
         let shipped = LocalEgressConfig::default();
         assert!(shipped.audit.is_enabled());
-        assert!(shipped.audit.stands_by(), "a passing audit keeps the TUN down (J1)");
+        assert!(shipped.audit.stands_by_default(), "a passing audit keeps the TUN down (J1)");
         assert!(!shipped.audit.auto_patch, "a patch needs consent (J6)");
     }
 

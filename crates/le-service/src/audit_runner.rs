@@ -900,7 +900,9 @@ impl AuditRuntime {
         self.run(settings, watcher, "service-start", publish);
 
         let tier = self.status.tier();
-        if settings.audit.stands_by() {
+        // R4.2: the default posture is to stay out of the way. This is not "stand by *because* all seven
+        // passed" — an unresolved leak stands by too, telling first and waiting for a consented patch.
+        if settings.audit.stands_by_default() {
             return Startup::Standby;
         }
         if tier == Some(AuditTier::Passed) {
