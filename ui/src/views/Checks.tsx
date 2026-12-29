@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { copyText, errorText, probeExitIps, readLogTail, requestAudit, requestPatch, testUpstream } from "../lib/ipc";
+import { copyText, errorText, probeExitIps, readLogTail, requestAudit, requestKill, requestPatch, testUpstream } from "../lib/ipc";
 import type {
   CheckDto,
   ConfigDto,
@@ -70,6 +70,33 @@ function detailFor(check: CheckDto, t: Translate): string {
   }
 }
 
+/// j4.8: the instance id's tail, so the card names the device without printing a 40-character guid.
+function shortInstance(instanceId: string): string {
+  const tail = instanceId.split("\\").pop() ?? instanceId;
+  return tail.length > 12 ? `…${tail.slice(-12)}` : tail;
+}
+
+/// j4.8's result words, spelled out rather than interpolated — the i18n table is typed, and a literal key that
+/// does not exist is a compile error instead of a raw key on screen.
+function killResultKey(result: string) {
+  if (result === "ok") return "ck.killResult.ok";
+  if (result === "rolled-back") return "ck.killResult.rolled-back";
+  if (result === "rollback-failed") return "ck.killResult.rollback-failed";
+  if (result === "kill-failed") return "ck.killResult.kill-failed";
+  return "ck.killResult.refused";
+}
+
+function killSkipKey(reason: string) {
+  if (reason === "no-leak") return "ck.killSkip.no-leak";
+  if (reason === "upstream-down") return "ck.killSkip.upstream-down";
+  if (reason === "patching") return "ck.killSkip.patching";
+  if (reason === "cooling") return "ck.killSkip.cooling";
+  if (reason === "capped") return "ck.killSkip.capped";
+  if (reason === "silenced") return "ck.killSkip.silenced";
+  if (reason === "restored") return "ck.killSkip.restored";
+  return "ck.killSkip.no-foreign-device";
+}
+
 interface ActiveLine {
   label: string;
   tone: "ok" | "warn" | "bad" | "idle";
@@ -124,6 +151,7 @@ export function Checks({
   // T2.1: in standby the TUN row's entry is the audit's patch chain, and a patch changes the machine — it is
   // armed on the first click and applied on the second, so one button still never means two things.
   const [armedPatch, setArmedPatch] = useState("");
+  const [armedKill, setArmedKill] = useState(false);
   const standby = auditStandby(snapshot?.status ?? null);
   // A v4-only tunnel cannot clear a v6 leak: offering j4.1 for it means "take over, re-check, roll back" — the
   // 2.3.1 field showed exactly that, at the cost of the shared Meta adapter. `config.ipv6` decides.
@@ -143,6 +171,24 @@ export function Checks({
         endpoint: null,
         endpointError: "",
       });
+    }
+  };
+
+  // j4.8 (K3.2): the strong-kill card. The offer is the service's; the window only answers it, and "approved"
+  // is armed once before it is sent — the same two-click rule the patch entry follows.
+  const kill = snapshot?.status?.audit?.kill ?? null;
+  const [killBusy, setKillBusy] = useState(false);
+  const [killError, setKillError] = useState("");
+  const answerKill = async (decision: "approved" | "rejected" | "restore") => {
+    if (!kill) return;
+    setKillBusy(true);
+    setKillError("");
+    try {
+      await requestKill(decision, kill.device, kill.deviceName);
+    } catch (error) {
+      setKillError(errorText(error));
+    } finally {
+      setKillBusy(false);
     }
   };
 
@@ -297,6 +343,95 @@ export function Checks({
         ) : null}
         </div>
       </section>
+
+      {kill && (kill.state === "offered" || kill.state === "executing" || kill.result || kill.restore) ? (
+        <section className="card mb-5">
+          <div className="flex items-center gap-2 px-2 text-[12.5px]">
+            <Dot tone={kill.result === "ok" ? "ok" : "warn"} size={6} />
+            <span className="text-ink">{t("ck.killTitle")}</span>
+            <span className="ml-auto text-[11px] tabular-nums text-faint">{kill.since}</span>
+          </div>
+          {kill.state === "offered" ? (
+            <>
+              {/* K3.2: identity · trigger · what it can and cannot fix · what it costs · how often. */}
+              <div className="mt-1 px-2 text-[12px] leading-relaxed text-muted">
+                <div>
+                  {t("ck.killIdentity").replace("{name}", kill.deviceName).replace("{instance}", shortInstance(kill.device))}
+                </div>
+                <div className="text-faint">{t("ck.killEvidence").replace("{evidence}", kill.evidence || "—")}</div>
+                <div className="mt-1">
+                  {t("ck.killTrigger")
+                    .replace("{trigger}", kill.trigger)
+                    .replace("{evidence}", kill.triggerEvidence || "—")}
+                </div>
+                <div className="mt-1 text-ink">
+                  {kill.carryV6 ? t("ck.killCanFix") : t("ck.killCannotFix")}
+                </div>
+                <div className="mt-1 text-faint">{t("ck.killConsequence")}</div>
+                <div className="text-faint">
+                  {t("ck.killQuota")
+                    .replace("{used}", String(kill.appliedThisHour))
+                    .replace("{limit}", String(kill.limitThisHour))}
+                </div>
+              </div>
+              <div className="mt-2 flex flex-wrap items-center gap-1 px-2">
+                <GhostButton
+                  onClick={() => (armedKill ? void answerKill("approved") : setArmedKill(true))}
+                  disabled={killBusy}
+                  title={t("ck.killApproveTitle")}
+                  className="whitespace-nowrap"
+                >
+                  {killBusy ? t("ck.killRunning") : armedKill ? t("ck.standbyPatchConfirm") : t("ck.killApprove")}
+                </GhostButton>
+                <GhostButton
+                  onClick={() => {
+                    setArmedKill(false);
+                    void answerKill("rejected");
+                  }}
+                  disabled={killBusy}
+                  title={t("ck.killRejectTitle")}
+                  className="whitespace-nowrap"
+                >
+                  {t("ck.killReject")}
+                </GhostButton>
+              </div>
+            </>
+          ) : null}
+          {kill.state === "executing" ? (
+            <div className="px-2 pt-1 text-[12px] text-muted">{t("ck.killRunning")}</div>
+          ) : null}
+          {kill.state !== "offered" && kill.state !== "executing" ? (
+            <div className="mt-1 px-2 text-[12px] leading-relaxed text-muted">
+              {kill.result ? (
+                <div className="text-ink">
+                  {t(killResultKey(kill.result)).replace("{note}", kill.resultNote || "—")}
+                </div>
+              ) : null}
+              {kill.recheck ? (
+                <div className="text-faint">
+                  {t("ck.killRecheck")}: <span className="tabular-nums">{kill.recheck}</span>
+                </div>
+              ) : null}
+              {!kill.result && kill.skipReason ? (
+                <div className="text-faint">{t(killSkipKey(kill.skipReason))}</div>
+              ) : null}
+            </div>
+          ) : null}
+          {kill.restore ? (
+            <div className="mt-2 px-2">
+              <GhostButton
+                onClick={() => void answerKill("restore")}
+                disabled={killBusy}
+                title={t("ck.killRestoreTitle")}
+                className="whitespace-nowrap"
+              >
+                {t("ck.killRestore")}
+              </GhostButton>
+            </div>
+          ) : null}
+          {killError ? <div className="mt-1 px-2 text-[11.5px] text-warn">{killError}</div> : null}
+        </section>
+      ) : null}
 
       <section className="card mb-5">
         <div className="flex flex-wrap items-center gap-1 whitespace-nowrap">

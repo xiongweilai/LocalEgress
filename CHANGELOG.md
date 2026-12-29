@@ -2,6 +2,41 @@
 
 The Rust + Tauri line. The legacy C# 1.1.7 client lives on the `legacy-csharp` branch and is not listed here.
 
+## 2.3.2 — 2026-12-29
+
+**j4.8: the one item that removes something which is not ours, and only after the operator nods.** (施工包
+`展开稿与施工包-强杀对面TUN.md`; mechanism and log contract in `docs/雷霆检查-2.3.2-强杀对面TUN.md`.)
+
+### Added — j4.8 (K1–K7)
+
+- **K1 classification** (`le-service::kill_foreign::classify`): `own` / `foreign` / `unknown`, and `foreign`
+  needs **two independent evidence classes** (`name-not-ours`, `foreign-holder`, `route-holds-default`,
+  `desc-other-product`). A shared friendly name is not evidence: 2.3.1 field, our tunnel and the other VPN are
+  both `Meta`. While our own core runs, **every device is `unknown`** — two identical adapters cannot be told
+  apart in the PnP view, and a guess there deletes our own tunnel.
+- **K2 gate** (`audit::kill_decision`, pure): only this round's `p2`/`p5` leak triggers; `untested`, the
+  sentinel and p7-alone never do. Skips are their own words — `no-leak`, `no-foreign-device`, `upstream-down`,
+  `patching`, `silenced`, `cooling`, `capped`.
+- **K3 consent**: the service only publishes an offer (`status.json` → `audit.kill`); the window writes
+  `data/kill-request.json` (`approved`/`rejected`/`restore`), consumed once. An approval that names a device the
+  service did not offer is refused. Nothing here can run on a timer (X8).
+- **K4 execution**: snapshot → re-classify → `kill-apply` → `pnputil /remove-device <instance id>` (≤2 attempts)
+  → the PnP table asked again → takeover through the same heal/spawn/verify as a normal start → one full
+  re-check read back **per item** (`p2:…,p5:…,p7:…`). No process is ever touched (X7).
+- **K5 rollback and restore**: a kill that does not clear every triggering leak is rolled back, half-fixed
+  included (V3); a failed removal or a dead core leaves `restore=true` and the entry reachable. Restore stops
+  our tunnel and clears our state — the removed adapter belongs to the other product and it rebuilds it.
+- **K6 timers**: `data/kill-state.json` keeps executions for the 5-minute cooldown and the 3-per-hour cap, keyed
+  by **friendly name** (a rebuilt device gets a new guid); a declined device+leak pair is remembered in
+  `data/kill-declined.json` and is not offered again this session.
+- **K7 evidence lines**: `kill-classify`, `kill-offer`, `kill-skip`, `kill-decision`, `kill-apply`, `kill-exec`,
+  `kill-result`, `kill-rollback`, `kill-restore`.
+- **Window**: a strong-kill card on the checks page — identity, evidence, trigger evidence, what it can and
+  cannot fix (`ip.ipv6=false` ⇒ "this will not clear P2"), what it costs, how many are left this hour, approve
+  (two clicks) / not this time / undo the last kill.
+- **Version 2.3.2** across the workspace and `scripts/package.ps1`; `docs/雷霆检查-2.3.2-未测试清单.md` lists
+  what this commit did **not** verify (B1–B6 have no real-machine evidence yet).
+
 ## 2.3.1 — 2026-12-29
 
 **After the first real-machine run of 2.3.0: the probes measure again, standby stops looking broken, and a known

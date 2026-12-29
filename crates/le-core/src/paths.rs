@@ -87,6 +87,22 @@ impl AppPaths {
         self.data_dir().join("known-leaks.json")
     }
 
+    /// j4.8: the window's answer to a strong-kill offer (`approved` | `rejected` | `restore`). Consumed once.
+    pub fn kill_request_file(&self) -> PathBuf {
+        self.data_dir().join("kill-request.json")
+    }
+
+    /// j4.8: the executed kills, kept for K6's per-device hourly cap and the post-execution cooldown.
+    pub fn kill_state_file(&self) -> PathBuf {
+        self.data_dir().join("kill-state.json")
+    }
+
+    /// j4.8: the device an offer was declined for, so a restart inside the session does not re-ask. Kept beside
+    /// the state because "the operator said no" is a decision, not a counter.
+    pub fn kill_declined_file(&self) -> PathBuf {
+        self.data_dir().join("kill-declined.json")
+    }
+
     pub fn proxy_backup_file(&self) -> PathBuf {
         self.data_dir().join("proxy-backup.json")
     }

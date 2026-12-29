@@ -30,6 +30,7 @@ mod audit_runner;
 mod core_proc;
 mod evidence;
 mod hotspot;
+mod kill_foreign;
 mod supervisor;
 mod tun_heal;
 
