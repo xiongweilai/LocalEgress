@@ -58,6 +58,10 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
   const [rotateMb, setRotateMb] = useState("10");
   const [keep, setKeep] = useState("3");
   const [dirty, setDirty] = useState(false);
+  const [coreChoice, setCoreChoice] = useState<"mihomo" | "clash-rs">("mihomo");
+  const [activeCore, setActiveCore] = useState("mihomo");
+  const [coreNote, setCoreNote] = useState("");
+  const [coreBusy, setCoreBusy] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [builtinOpen, setBuiltinOpen] = useState(false);
 
@@ -80,7 +84,35 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
     setAgentCompatText(filterCustomCompatDomains(config.agentCompatDomains).join("\n"));
     setRotateMb(String(config.logRotateMb ?? 10));
     setKeep(String(config.logKeep ?? 3));
+    setCoreChoice(config.coreKind === "clash-rs" ? "clash-rs" : "mihomo");
   }, [config, dirty]);
+
+  useEffect(() => {
+    let alive = true;
+    void ipc
+      .readSnapshot()
+      .then((snap) => {
+        if (alive && snap.status.coreKind) setActiveCore(snap.status.coreKind);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const onSwitchCore = async (target: "mihomo" | "clash-rs") => {
+    setCoreBusy(true);
+    setCoreNote("");
+    try {
+      const reply = await ipc.requestCoreSwitch(target);
+      setCoreNote(`switch requested to ${target} at ${reply.requestedAt}; see watcher.log for result`);
+      actions.onReload();
+    } catch (err) {
+      setCoreNote(ipc.errorText(err));
+    } finally {
+      setCoreBusy(false);
+    }
+  };
 
   // Discard unsaved edits: drop the draft back to the latest config. The seed effect above re-seeds once
   // `dirty` goes back to false, so a polled config never overwrites an in-progress edit on its own.
@@ -349,6 +381,36 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
                   <span className="shrink-0 whitespace-nowrap text-[11px] text-faint">{t("set.hotspotBound")}</span>
                 </div>
               </div>
+            </div>
+
+            <div className="set-group mb-4">
+              <SectionLabel>Core</SectionLabel>
+              <div className="mt-1 flex flex-wrap items-center gap-3 py-[3px]">
+                <span className="w-[168px] shrink-0 text-[12.5px] leading-5 text-ink">Core binary</span>
+                <Segmented
+                  value={coreChoice}
+                  options={[
+                    { id: "mihomo", label: "mihomo" },
+                    { id: "clash-rs", label: "clash-rs" },
+                  ]}
+                  onChange={setCoreChoice}
+                  disabled={coreBusy || !actions.ready}
+                />
+                <span className="shrink-0 whitespace-nowrap text-[11px] text-faint">
+                  active: {activeCore || "mihomo"}
+                </span>
+              </div>
+              <div className="mt-1 flex items-center gap-3 py-[3px]">
+                <span className="w-[168px] shrink-0" />
+                <GhostButton
+                  onClick={() => void onSwitchCore(coreChoice)}
+                  disabled={coreBusy || !actions.ready || coreChoice === activeCore}
+                  title="Switch core through the service; rolls back automatically on failure"
+                >
+                  {coreBusy ? "Switching…" : "Switch core"}
+                </GhostButton>
+              </div>
+              {coreNote ? <div className="mt-1 text-[11px] text-faint">{coreNote}</div> : null}
             </div>
 
             <div className="set-group mb-0">

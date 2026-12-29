@@ -133,10 +133,25 @@ impl CoreSpec {
     /// controller port — the symptom is `os error 10061` on 127.0.0.1:9090 with the process still alive.
     /// The C# 1.1.7 build has always passed both flags; the identical `cwd` is set as well so the geo
     /// databases next to the binary are found even if a future mihomo changes the default.
+    #[allow(dead_code)] // kept as the 2.3.1 entry point; tests assert the mihomo default
     pub fn default_for(root: &Path) -> Self {
-        let core_dir = root.join("bin").join("mihomo");
+        Self::for_core(root, le_core::CoreKind::Mihomo)
+    }
+
+    /// Start either core with the same contract: `-d <core dir> -f <translated config>`,
+    /// `cwd` = core dir, stdout/stderr appended to `data\logs\mihomo.log` so the existing
+    /// verifier and evidence readers keep a single core log.
+    pub fn for_core(root: &Path, kind: le_core::CoreKind) -> Self {
+        let core_dir = match kind {
+            le_core::CoreKind::Mihomo => root.join("bin").join("mihomo"),
+            le_core::CoreKind::ClashRs => root.join("bin").join("clash-rs"),
+        };
+        let exe = match kind {
+            le_core::CoreKind::Mihomo => "mihomo.exe",
+            le_core::CoreKind::ClashRs => "clash-rs.exe",
+        };
         Self {
-            exe: core_dir.join("mihomo.exe"),
+            exe: core_dir.join(exe),
             args: vec![
                 "-d".to_string(),
                 core_dir.to_string_lossy().into_owned(),
@@ -538,6 +553,21 @@ mod tests {
         assert!(line.contains(" -d "), "{line}");
         assert!(line.contains(" -f "), "{line}");
         assert_eq!(spec.log, Some(log_path(&root)));
+
+        let clash = CoreSpec::for_core(&root, le_core::CoreKind::ClashRs);
+        let clash_dir = root.join("bin").join("clash-rs");
+        assert_eq!(clash.exe, clash_dir.join("clash-rs.exe"));
+        assert_eq!(clash.cwd, clash_dir);
+        assert_eq!(
+            clash.args,
+            vec![
+                "-d".to_string(),
+                clash_dir.to_string_lossy().into_owned(),
+                "-f".to_string(),
+                clash_dir.join("config.generated.yaml").to_string_lossy().into_owned(),
+            ]
+        );
+        assert_eq!(clash.log, Some(log_path(&root)));
     }
 
     #[test]

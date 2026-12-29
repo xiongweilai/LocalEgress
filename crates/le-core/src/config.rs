@@ -30,6 +30,9 @@ pub struct LocalEgressConfig {
     pub controller: ControllerSection,
     /// The upstream audit ("雷霆检查"). Present since 2.3.0; absent means its defaults.
     pub audit: AuditConfig,
+    /// Selectable core (clash-rs verification package, N1). Absent means `mihomo`, so an old config
+    /// upgrades without changing a single behaviour.
+    pub core: CoreKind,
 }
 
 impl Default for LocalEgressConfig {
@@ -49,7 +52,40 @@ impl Default for LocalEgressConfig {
             doctor: DoctorConfig::default(),
             controller: ControllerSection::default(),
             audit: AuditConfig::default(),
+            core: CoreKind::Mihomo,
         }
+    }
+}
+
+/// Which core binary the service starts. `mihomo` is always the default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CoreKind {
+    #[serde(rename = "mihomo")]
+    Mihomo,
+    #[serde(rename = "clash-rs")]
+    ClashRs,
+}
+
+impl CoreKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CoreKind::Mihomo => "mihomo",
+            CoreKind::ClashRs => "clash-rs",
+        }
+    }
+
+    pub fn from_str_lossy(text: &str) -> Self {
+        if text.trim().eq_ignore_ascii_case("clash-rs") {
+            CoreKind::ClashRs
+        } else {
+            CoreKind::Mihomo
+        }
+    }
+}
+
+impl Default for CoreKind {
+    fn default() -> Self {
+        CoreKind::Mihomo
     }
 }
 
@@ -743,6 +779,18 @@ mod tests {
         assert!(cfg.interface_rewire_enabled());
         assert!(cfg.auto_follow_enabled());
         assert!(cfg.auto_clear_residual_proxy_enabled());
+        assert_eq!(cfg.core, CoreKind::Mihomo, "mihomo remains the default core");
+    }
+
+    #[test]
+    fn an_old_config_without_the_core_field_loads_as_mihomo() {
+        let cfg = LocalEgressConfig::from_json(r#"{"version":1,"tun":{"mtu":1400}}"#)
+            .expect("old config still loads");
+        assert_eq!(cfg.core, CoreKind::Mihomo);
+        let clash = LocalEgressConfig::from_json(r#"{"version":1,"core":"clash-rs"}"#)
+            .expect("clash-rs selection parses");
+        assert_eq!(clash.core, CoreKind::ClashRs);
+        assert_eq!(serde_json::to_string(&clash).expect("serialize").contains("\"core\":\"clash-rs\""), true);
     }
 
     #[test]

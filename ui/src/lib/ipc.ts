@@ -15,6 +15,8 @@ export interface StatusSnapshot {
   proxyEnable: number;
   proxyServer: string;
   mihomoPid: number;
+  /** Core the service is actually running (`mihomo` | `clash-rs`); empty in an older snapshot. */
+  coreKind: string;
   preset: string;
   service: string;
   lastError: string;
@@ -182,6 +184,8 @@ export interface ConfigDto {
   logKeep: number;
   controllerEnabled: boolean;
   controllerPort: number;
+  /** Selected core (`mihomo` | `clash-rs`). Absent means `mihomo`. */
+  coreKind: string;
 }
 
 export type CheckState = "ok" | "warn" | "bad" | "unknown";
@@ -439,6 +443,9 @@ export const requestRecovery = () => invoke<RecoveryDto>("request_recovery");
 export const requestAudit = () => invoke<RecoveryDto>("request_audit");
 /** A consented patch (`j4.1` … `j4.4`). For `j4.3` the window clears the residue before asking. */
 export const requestPatch = (item: string) => invoke<RecoveryDto>("request_patch", { item });
+/** Service-side core switch; the service verifies and rolls back on failure. */
+export const requestCoreSwitch = (target: string) =>
+  invoke<RecoveryDto>("request_core_switch", { target });
 export const openRoot = () => invoke<void>("open_root");
 export const copyText = (text: string) => invoke<void>("copy_text", { text });
 export const hideWindow = () => invoke<void>("hide_window");

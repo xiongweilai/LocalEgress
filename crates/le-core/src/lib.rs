@@ -18,6 +18,7 @@
 //! ```
 
 pub mod audit;
+pub mod clashrs;
 pub mod config;
 pub mod connections;
 pub mod controller;
@@ -43,9 +44,10 @@ pub use audit::{
     ProbeResult, Verdict, PROBE_COUNT,
 };
 pub use config::{
-    AuditConfig, ConfigError, ControllerSection, DnsConfig, DnsMode, GeoConfig, GovernorConfig, IpConfig,
-    LocalEgressConfig, PathsConfig, ProxyAction, ProxyPolicyConfig, ProxyPolicyMode, RulesConfig,
-    RulesPreset, SupervisorConfig, TunConfig, TunStack, UpstreamConfig, UpstreamKind, CONFIG_VERSION,
+    AuditConfig, ConfigError, ControllerSection, CoreKind, DnsConfig, DnsMode, GeoConfig,
+    GovernorConfig, IpConfig, LocalEgressConfig, PathsConfig, ProxyAction, ProxyPolicyConfig,
+    ProxyPolicyMode, RulesConfig, RulesPreset, SupervisorConfig, TunConfig, TunStack,
+    UpstreamConfig, UpstreamKind, CONFIG_VERSION,
 };
 pub use connections::{summarize as summarize_connections, ConnectionsSummary};
 pub use controller::{ControllerClient, ControllerConfig, ControllerError, Expectation};

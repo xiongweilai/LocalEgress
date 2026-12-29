@@ -468,6 +468,7 @@ function emptyStatus(): StatusSnapshot {
     proxyEnable: 0,
     proxyServer: "",
     mihomoPid: 0,
+    coreKind: "",
     preset: "",
     service: "",
     lastError: "",

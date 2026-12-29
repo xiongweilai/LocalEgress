@@ -721,6 +721,21 @@ pub fn request_patch(state: State<'_, AppState>, item: String) -> Result<Recover
     )
 }
 
+/// Minimal core switch entry (N1). The GUI only drops a request; the service owns stop, heal,
+/// spawn, verify and automatic rollback.
+#[tauri::command]
+pub fn request_core_switch(state: State<'_, AppState>, target: String) -> Result<RecoveryDto, String> {
+    let target = target.trim();
+    if !matches!(target, "mihomo" | "clash-rs") {
+        return Err(format!("unknown core: {target}"));
+    }
+    write_request(
+        &state.paths,
+        "core-switch-request.json",
+        serde_json::json!({ "target": target }),
+    )
+}
+
 fn write_request(paths: &AppPaths, name: &str, body: serde_json::Value) -> Result<RecoveryDto, String> {
     let path = paths.data_dir().join(name);
     let requested_at = fsx::local_stamp();

@@ -1,0 +1,344 @@
+//! Config translation layer: LocalEgress (mihomo) YAML → clash-rs 0.14.1 YAML.
+//!
+//! The translation starts from [`crate::render::render`] output — it never re-invents the user's rules,
+//! exclusions, DNS policy or controller binding. Only the fields clash-rs cannot accept are rewritten,
+//! and **every** rewrite or omission produces an explicit warning. Nothing is silently dropped.
+//!
+//! Field status was established empirically against the shipped `clash-rs.exe v0.14.1`
+//! (`-t --strict-config`, raw controller probe, and upstream `config/def.rs`), and is documented
+//! field-by-field in `docs/clash-rs-配置平移对照表.md`.
+//!
+//! * direct: `mode`, `ipv6`, `log-level`, `interface-name` (physical egress), `external-controller`,
+//!   `secret`, `dns.{enable,ipv6,enhanced-mode,fake-ip-range,use-hosts,respect-rules,fake-ip-filter,nameserver,nameserver-policy}`,
+//!   `tun.{enable,stack,mtu,dns-hijack,auto-route,auto-detect-interface,strict-route,route-exclude-address}`,
+//!   `proxies` (socks5), `proxy-groups` (select/fallback), `rules` (PROCESS-NAME, IP-CIDR, AND,
+//!   DOMAIN-SUFFIX, GEOSITE, GEOIP, MATCH).
+//! * translated: `tun.interface-name` → `tun.device-id`; `ipv6: true` additionally emits
+//!   `tun.gateway-v6` so clash-rs installs an IPv6 TUN gateway and full IPv6 routes.
+//! * unsupported: `find-process-mode`, `dns.fake-ip-filter-mode`, `proxies[].type: http`,
+//!   `/configs -> tun.enable` (controller self-answer), `/traffic`, `/logs`.
+
+/// Translation outcome. `warnings` is the complete list of things that changed or could not be
+/// expressed; the caller logs each line and puts it in the delivery report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Translated {
+    pub yaml: String,
+    pub warnings: Vec<String>,
+}
+
+/// Translate a rendered LocalEgress config for clash-rs 0.14.1.
+///
+/// Pure: no file, no process, no machine state. The caller decides whether to write or start anything.
+pub fn translate(mihomo_yaml: &str) -> Translated {
+    let lines: Vec<&str> = mihomo_yaml.lines().map(|line| line.trim_end_matches('\r')).collect();
+    let mut warnings: Vec<String> = Vec::new();
+    let dropped_proxies = unsupported_http_proxies(&lines, &mut warnings);
+
+    let mut out: Vec<String> = Vec::new();
+    let mut section = String::new();
+    let mut in_tun = false;
+    let mut ipv6_enabled = false;
+    let mut tun_device_id_present = false;
+    let mut skip_proxy_block = false;
+
+    for line in &lines {
+        let trimmed = line.trim();
+
+        // Section tracking: top-level keys end with ':' and start at column 0.
+        if !line.starts_with([' ', '\t', '#']) {
+            if let Some(name) = trimmed.strip_suffix(':') {
+                section = name.to_string();
+                in_tun = section == "tun";
+                skip_proxy_block = false;
+            } else {
+                in_tun = false;
+                skip_proxy_block = false;
+            }
+        }
+
+        if section == "proxies" {
+            if let Some(name) = trimmed.strip_prefix("- name:") {
+                let name = name.trim().trim_matches('"');
+                skip_proxy_block = dropped_proxies.iter().any(|dropped| dropped == name);
+            }
+            if skip_proxy_block {
+                continue;
+            }
+        }
+
+        // Unsupported top-level field.
+        if trimmed.starts_with("find-process-mode:") {
+            warnings.push(
+                "unsupported field find-process-mode: clash-rs 0.14.1 has no process-finder \
+                 setting; PROCESS-NAME rules are kept in the file but runtime process attribution \
+                 is unverified"
+                    .to_string(),
+            );
+            continue;
+        }
+
+        if in_tun {
+            if let Some(rest) = trimmed.strip_prefix("interface-name:") {
+                let value = rest.trim();
+                out.push(format!("  device-id: {value}"));
+                tun_device_id_present = true;
+                warnings.push(format!(
+                    "translated tun.interface-name {value} → tun.device-id {value} \
+                     (clash-rs names its Wintun adapter via device-id, default utun1989)"
+                ));
+                continue;
+            }
+            if trimmed.starts_with("stack: gvisor") {
+                warnings.push(
+                    "semantic difference tun.stack=gvisor: clash-rs 0.14.1 accepts the key but \
+                     routes all four stack names through its native smoltcp stack, not mihomo's gVisor"
+                        .to_string(),
+                );
+            }
+        }
+
+        if section == "dns" && trimmed.starts_with("fake-ip-filter-mode:") {
+            warnings.push(
+                "unsupported field dns.fake-ip-filter-mode: clash-rs 0.14.1 has no such key; \
+                 fake-ip-filter is applied as a blacklist by design"
+                    .to_string(),
+            );
+            continue;
+        }
+
+        if section.is_empty() && trimmed.starts_with("ipv6: true") {
+            ipv6_enabled = true;
+        }
+
+        // Drop group entries referencing a removed proxy rather than leaving a dangling name that
+        // would make clash-rs refuse the whole config.
+        if section == "proxy-groups" {
+            let mut dropped_ref = false;
+            for name in &dropped_proxies {
+                if trimmed.contains(&format!("\"{name}\"")) {
+                    dropped_ref = true;
+                    warnings.push(format!(
+                        "removed group reference to unsupported http proxy {name}"
+                    ));
+                }
+            }
+            if dropped_ref {
+                continue;
+            }
+        }
+
+        out.push(line.to_string());
+    }
+
+    // clash-rs only creates an IPv6 TUN gateway when `tun.gateway-v6` is present; without it the
+    // Windows filter policy blocks off-TUN IPv6 and a v6 leak (p2) cannot be治. The address is a
+    // private /64 in the TUN, never a real external prefix.
+    if ipv6_enabled && !out.iter().any(|line| line.trim().starts_with("gateway-v6:")) {
+        let at = out.iter().rposition(|line| line.trim() == "tun:").unwrap_or(0);
+        out.insert(at + 1, "  gateway-v6: \"fd00:1234::1/64\"".to_string());
+        warnings.push(
+            "translated ipv6: true → added tun.gateway-v6: fd00:1234::1/64 \
+             (clash-rs requires an explicit TUN IPv6 gateway to carry IPv6 traffic)"
+                .to_string(),
+        );
+    }
+
+    if !tun_device_id_present {
+        warnings.push(
+            "no tun.interface-name was present; clash-rs will use its default device-id utun1989"
+                .to_string(),
+        );
+    }
+
+    let yaml = format!("{}\n", out.join("\n").trim_end_matches('\n'));
+    let mut violations = check(&yaml);
+    if !violations.is_empty() {
+        warnings.extend(violations.drain(..).map(|v| format!("translated config invariant: {v}")));
+    }
+    Translated { yaml, warnings }
+}
+
+/// First pass: find every proxy whose `type` clash-rs does not support, and say so explicitly.
+fn unsupported_http_proxies(lines: &[&str], warnings: &mut Vec<String>) -> Vec<String> {
+    let mut dropped = Vec::new();
+    let mut section = String::new();
+    let mut current_name: Option<String> = None;
+    for line in lines {
+        let trimmed = line.trim();
+        if !line.starts_with([' ', '\t', '#']) {
+            if let Some(name) = trimmed.strip_suffix(':') {
+                section = name.to_string();
+                current_name = None;
+            } else {
+                section.clear();
+            }
+        }
+        if section != "proxies" {
+            continue;
+        }
+        if let Some(name) = trimmed.strip_prefix("- name:") {
+            current_name = Some(name.trim().trim_matches('"').to_string());
+        } else if trimmed.starts_with("type: http") {
+            let name = current_name.clone().unwrap_or_else(|| "(unnamed)".to_string());
+            dropped.push(name.clone());
+            warnings.push(format!(
+                "unsupported proxy {name}: clash-rs 0.14.1 has no `http` proxy type \
+                 (only direct/reject/ss/socks5/...); the proxy and its group entries were removed"
+            ));
+            current_name = None;
+        }
+    }
+    dropped
+}
+
+/// Invariants the translated file must satisfy before it is ever written or handed to clash-rs.
+pub fn check(yaml: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    let lines: Vec<&str> = yaml.lines().collect();
+
+    if !yaml.ends_with('\n') {
+        violations.push("file must end with a newline".to_string());
+    }
+    if let Some(line) = lines.iter().find(|line| {
+        line.split(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .any(|token| token == "0.0.0.0")
+    }) {
+        violations.push(format!("0.0.0.0 must never appear: {}", line.trim()));
+    }
+    let controllers: Vec<&&str> =
+        lines.iter().filter(|line| line.starts_with("external-controller:")).collect();
+    match controllers.as_slice() {
+        [line] => {
+            let value = line.trim().trim_start_matches("external-controller:").trim();
+            let loopback = value
+                .strip_prefix("127.0.0.1:")
+                .and_then(|port| port.parse::<u16>().ok())
+                .is_some_and(|port| port > 0);
+            if !loopback {
+                violations.push(format!("controller must bind 127.0.0.1:<port>, found {value:?}"));
+            }
+        }
+        _ => violations.push("external-controller must appear exactly once".to_string()),
+    }
+    let secrets = lines.iter().filter(|line| line.trim_start().starts_with("secret:")).count();
+    if secrets != controllers.len() {
+        violations.push(format!("secret appears {secrets} times, expected {}", controllers.len()));
+    }
+    if !lines.iter().any(|line| line.trim() == "auto-detect-interface: true") {
+        violations.push("tun.auto-detect-interface: true is required as the fallback".to_string());
+    }
+    let device_ids = lines.iter().filter(|line| line.trim().starts_with("device-id:")).count();
+    if device_ids > 1 {
+        violations.push(format!("tun.device-id appears {device_ids} times"));
+    }
+    let Some(rules_at) = lines.iter().position(|line| line.trim() == "rules:") else {
+        violations.push("no rules: block".to_string());
+        return violations;
+    };
+    let rules: Vec<&str> = lines[rules_at + 1..]
+        .iter()
+        .copied()
+        .filter(|line| line.trim_start().starts_with("- "))
+        .collect();
+    if rules.last().map(|line| line.trim_start().starts_with("- MATCH,")) != Some(true) {
+        violations.push("MATCH must be the last rule".to_string());
+    }
+    for forbidden in [
+        "find-process-mode:",
+        "fake-ip-filter-mode:",
+        "    type: http\n",
+    ] {
+        if yaml.contains(forbidden) {
+            violations.push(format!("unsupported field survived translation: {forbidden}"));
+        }
+    }
+    violations
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::LocalEgressConfig;
+    use crate::render::{render, ControllerBinding, RenderInput};
+
+    fn rendered(edit: impl FnOnce(&mut LocalEgressConfig)) -> String {
+        let mut cfg = LocalEgressConfig::default();
+        edit(&mut cfg);
+        let binding = ControllerBinding::new(9090, "0123456789abcdef0123456789abcdef");
+        let mut input = RenderInput::new(&cfg);
+        input.controller = Some(&binding);
+        render(&input).yaml
+    }
+
+    #[test]
+    fn translates_tun_adapter_name_and_strips_unsupported_fields_with_warnings() {
+        let mut cfg = LocalEgressConfig::default();
+        cfg.dns.direct_dns = vec!["223.5.5.5".into()];
+        cfg.dns.agent_compat.enabled = true;
+        cfg.rules.direct_processes = vec!["xray.exe".into()];
+        let source = rendered(|c| *c = cfg);
+        assert!(crate::render::check(&source).is_empty());
+
+        let translated = translate(&source);
+        if let Ok(path) = std::env::var("LE_CLASHRS_TRANSLATED_OUT") {
+            let _ = std::fs::write(path, &translated.yaml);
+        }
+        assert!(check(&translated.yaml).is_empty(), "{:?}", check(&translated.yaml));
+        assert!(translated.yaml.contains("  device-id: \"Meta\""));
+        assert!(!translated.yaml.contains("  interface-name: \"Meta\""));
+        assert!(!translated.yaml.contains("find-process-mode:"));
+        assert!(!translated.yaml.contains("fake-ip-filter-mode:"));
+        // Four translation/omission warnings, all named explicitly.
+        assert!(translated.warnings.iter().any(|w| w.contains("find-process-mode")));
+        assert!(translated.warnings.iter().any(|w| w.contains("fake-ip-filter-mode")));
+        assert!(translated.warnings.iter().any(|w| w.contains("device-id")));
+        assert!(translated.warnings.iter().any(|w| w.contains("tun.stack=gvisor")));
+        // The four translation concerns survive unchanged.
+        for marker in [
+            "+.claude.ai",
+            "198.18.0.1/16",
+            "https://1.1.1.1/dns-query#PROXY",
+            "GEOSITE,cn,DIRECT",
+            "PROCESS-NAME,",
+            "MATCH,PROXY",
+        ] {
+            assert!(translated.yaml.contains(marker), "missing {marker}");
+        }
+    }
+
+    #[test]
+    fn ipv6_true_adds_an_explicit_tun_ipv6_gateway() {
+        let source = rendered(|cfg| cfg.ip.ipv6 = true);
+        let translated = translate(&source);
+        assert!(translated.yaml.contains("ipv6: true"));
+        assert!(translated.yaml.contains("  gateway-v6: \"fd00:1234::1/64\""));
+        assert!(translated.warnings.iter().any(|w| w.contains("gateway-v6")));
+        assert!(check(&translated.yaml).is_empty());
+    }
+
+    #[test]
+    fn http_fallback_proxy_is_refused_loudly_and_removed_from_its_group() {
+        let source = rendered(|cfg| {
+            cfg.upstream.fallbacks.push(crate::config::FallbackUpstream {
+                kind: Some(crate::config::UpstreamKind::Http),
+                host: "127.0.0.1".into(),
+                port: 7890,
+                ..Default::default()
+            });
+        });
+        let translated = translate(&source);
+        assert!(!translated.yaml.contains("type: http"));
+        assert!(!translated.yaml.contains("Upstream-2"));
+        assert!(translated.warnings.iter().any(|w| w.contains("unsupported proxy Upstream-2")));
+        assert!(check(&translated.yaml).is_empty());
+    }
+
+    #[test]
+    fn controller_and_secrets_stay_loopback_only() {
+        let source = rendered(|_| {});
+        let translated = translate(&source);
+        assert!(translated.yaml.contains("external-controller: 127.0.0.1:9090"));
+        assert!(translated.yaml.contains("secret: \"0123456789abcdef0123456789abcdef\""));
+        assert!(translated.warnings.iter().all(|w| !w.contains("0123456789abcdef")));
+    }
+}

@@ -28,6 +28,8 @@ pub struct StatusSnapshot {
     pub proxy_server: String,
     /// Running core PID, 0 when none.
     pub mihomo_pid: u32,
+    /// Core the service is actually running (`mihomo` | `clash-rs`). Empty in an older snapshot.
+    pub core_kind: String,
     pub preset: String,
     /// Service state word (`running`, `recovery-required`, ...).
     pub service: String,

@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use le_core::clashrs;
+use le_core::config::CoreKind;
 use le_core::controller::{ControllerClient, Expectation};
 use le_core::follow::{FollowCandidate, FollowDecision, FollowGuard};
 use le_core::fsx::{atomic_write, read_text, local_stamp, RotatingLogger};
@@ -152,6 +154,7 @@ impl Supervisor {
     pub fn run(&self, stop: &AtomicBool) -> RunOutcome {
         let paths = AppPaths::from_root(self.cfg.root.clone());
         let settings = read_settings(&paths);
+        let mut active_core = settings.core;
         let logs = Logs {
             guard: RotatingLogger::from_supervisor(paths.logs_dir().join("guard.log"), &settings.supervisor),
             watcher: RotatingLogger::from_supervisor(paths.logs_dir().join("watcher.log"), &settings.supervisor),
@@ -223,6 +226,7 @@ impl Supervisor {
             // `hotspotCompat` in the snapshot means "the TUN is yielded right now", not "the feature is
             // configured". The config flag lives in the runtime below; the snapshot starts honest: false.
             hotspot_compat: false,
+            core_kind: active_core.as_str().to_string(),
             ..Default::default()
         };
         self.publish(&paths, &mut status, &logs);
@@ -230,7 +234,7 @@ impl Supervisor {
         // The file the core is started with is rendered here, not shipped: a stale config from the previous
         // install would otherwise run with rules nobody asked for. A failed render is reported and does not
         // stop the service — the previous file stays, and `status.json` says what went wrong.
-        self.render_configs(&paths, &settings, &mut status, &logs);
+        self.render_configs(&paths, &settings, active_core, &mut status, &logs);
 
         let mut hotspot = HotspotRuntime::new(&paths, &settings, &logs);
         let mut live = LiveState::new(&settings);
@@ -284,7 +288,7 @@ impl Supervisor {
                 }
                 None => {
                     ledger.tun(TunPhase::Starting, "boot-core-spawn", &logs.watcher);
-                    let spawned = self.start_core(&paths, &mut status, &logs, &mut ledger);
+                    let spawned = self.start_core(&paths, &mut status, &logs, &mut ledger, active_core);
                     if spawned.is_none() {
                         ledger.tun(TunPhase::NotServing, "core-did-not-start", &logs.watcher);
                     }
@@ -386,6 +390,26 @@ impl Supervisor {
                     &mut status,
                     &logs,
                     &mut audit,
+                    &mut core,
+                    stop,
+                    &mut tun_baseline,
+                    &mut tun_healed,
+                    &mut ledger,
+                    &request,
+                );
+                last_tun_fail = (status.service == TUN_START_FAILED).then(Instant::now);
+                self.publish(&paths, &mut status, &logs);
+            }
+
+            // 0.5 A core-switch request (N1) is a service-layer action: it owns the stop, heal, spawn,
+            //     verify and automatic rollback. Nothing in the GUI touches adapters or processes.
+            if let Some(request) = take_core_switch_request(&paths.core_switch_request_file()) {
+                self.handle_core_switch(
+                    &paths,
+                    &settings,
+                    &mut active_core,
+                    &mut status,
+                    &logs,
                     &mut core,
                     stop,
                     &mut tun_baseline,
@@ -509,7 +533,7 @@ impl Supervisor {
                     }
                     None => {
                         ledger.tun(TunPhase::Starting, "recovery-core-spawn", &logs.watcher);
-                        let spawned = self.start_core(&paths, &mut status, &logs, &mut ledger);
+                        let spawned = self.start_core(&paths, &mut status, &logs, &mut ledger, active_core);
                         if spawned.is_none() {
                             ledger.tun(TunPhase::NotServing, "core-did-not-start", &logs.watcher);
                         }
@@ -792,7 +816,7 @@ impl Supervisor {
             return false;
         }
         ledger.tun(TunPhase::Starting, "patch-core-spawn", &logs.watcher);
-        *core = self.start_core(paths, status, logs, ledger);
+        *core = self.start_core(paths, status, logs, ledger, settings.core);
         let log_mark = core_proc::log_size(paths.root());
         if core.is_none() {
             ledger.tun(TunPhase::NotServing, "core-did-not-start", &logs.watcher);
@@ -829,11 +853,249 @@ impl Supervisor {
         true
     }
 
-    /// Render `bin\mihomo\config.generated.yaml` from the live config and the live adapter table.
+    /// Service-layer core switch with automatic rollback (N1).
+    ///
+    /// Evidence lines use the same `evidence::line` shape as the rest of the watcher log:
+    /// `core-switch phase=enter from=… to=… reason=…`, then `phase=result result=ok|rolled-back|failed
+    /// reason=…`. The old core is stopped, the residual adapter healed through the existing chain, the
+    /// new config rendered/translated, the new core started and verified; any failure restores the
+    /// previous config and core.
+    #[allow(clippy::too_many_arguments)]
+    fn handle_core_switch(
+        &self,
+        paths: &AppPaths,
+        settings: &LocalEgressConfig,
+        active_core: &mut CoreKind,
+        status: &mut StatusSnapshot,
+        logs: &Logs,
+        core: &mut Option<CoreProcess>,
+        stop: &AtomicBool,
+        tun_baseline: &mut Option<TunnelId>,
+        tun_healed: &mut bool,
+        ledger: &mut Ledger,
+        request: &CoreSwitchRequest,
+    ) {
+        let from = *active_core;
+        let to = request.target;
+        let by = if request.requested_by.trim().is_empty() { "unknown" } else { request.requested_by.trim() };
+        let line = |phase: &str, result: &str, reason: &str| {
+            logs.watcher.write_line(&evidence::line(
+                "core-switch",
+                &[
+                    ("phase", phase),
+                    ("from", from.as_str()),
+                    ("to", to.as_str()),
+                    ("result", result),
+                    ("reason", reason),
+                    ("by", by),
+                ],
+            )).ok();
+        };
+        line("enter", "pending", "core-switch-request");
+        logs.guard(&format!(
+            "core switch requested: {} → {} by {} at {}",
+            from.as_str(),
+            to.as_str(),
+            by,
+            if request.requested_at.trim().is_empty() { "unknown" } else { &request.requested_at }
+        ));
+
+        if from == to {
+            line("result", "ok", "already-active");
+            return;
+        }
+        let backup = read_text(&paths.config_file());
+        let mut next_settings = settings.clone();
+        next_settings.core = to;
+        let config_text = match serde_json::to_string_pretty(&next_settings) {
+            Ok(text) => text,
+            Err(err) => {
+                line("result", "failed", &format!("config-serialize: {err}"));
+                status.last_error = err.to_string();
+                return;
+            }
+        };
+        if let Err(err) = atomic_write(&paths.config_file(), config_text.as_bytes()) {
+            line("result", "failed", &format!("config-write: {err}"));
+            status.last_error = err.to_string();
+            return;
+        }
+
+        // Stop the old core through its job object, then clear any residual adapter with the
+        // same heal chain a normal start uses.
+        if let Some(mut old) = core.take() {
+            let pid = old.pid();
+            old.terminate();
+            logs.guard(&format!("core {pid} ({}) stopped for core switch", from.as_str()));
+        }
+        status.mihomo_pid = 0;
+        status.controller = false;
+        status.health = false;
+        self.publish(paths, status, logs);
+
+        let heal = self.heal_before_start(paths, &next_settings, logs, "core-switch");
+        *tun_baseline = heal.baseline;
+        *tun_healed = heal.healed;
+        if let Some(reason) = heal.blocked {
+            line("result", "failed", &format!("heal-blocked: {reason}"));
+            self.record_tun_failure(paths, status, logs, reason);
+            self.rollback_core_switch(
+                paths, settings, from, backup, status, logs, core, stop, tun_baseline, tun_healed,
+                ledger, "heal-blocked",
+            );
+            return;
+        }
+        self.render_configs(paths, &next_settings, to, status, logs);
+        ledger.tun(TunPhase::Starting, "core-switch-spawn", &logs.watcher);
+        *core = self.start_core(paths, status, logs, ledger, to);
+        let log_mark = core_proc::log_size(paths.root());
+        let ready = core.is_some()
+            && self.wait_for_controller(paths, stop, status, logs, core.as_ref())
+            && self.verify_core_ready(
+                stop,
+                core,
+                ReadyCheck {
+                    paths,
+                    settings: &next_settings,
+                    status,
+                    logs,
+                    log_offset: log_mark,
+                    tun_baseline: tun_baseline.clone(),
+                    tun_healed: *tun_healed,
+                },
+            );
+        if ready {
+            *active_core = to;
+            status.core_kind = to.as_str().to_string();
+            status.controller = true;
+            status.health = true;
+            status.service = "running".to_string();
+            status.recovery_blocked = false;
+            status.recovery_blocked_reason.clear();
+            ledger.tun(TunPhase::Healthy, "core-switch-verify-ok", &logs.watcher);
+            line("result", "ok", "controller-and-tun-verified");
+            logs.guard(&format!("core switch finished: {} is active", to.as_str()));
+            return;
+        }
+        let reason = status.recovery_blocked_reason.clone();
+        let reason = if reason.is_empty() { "verify-failed".to_string() } else { reason };
+        line("result", "rolled-back", &reason);
+        ledger.tun(TunPhase::NotServing, "core-switch-verify-failed", &logs.watcher);
+        self.rollback_core_switch(
+            paths, settings, from, backup, status, logs, core, stop, tun_baseline, tun_healed,
+            ledger, &reason,
+        );
+    }
+
+    /// Restore the previous core after a failed switch, and verify it came back healthy.
+    #[allow(clippy::too_many_arguments)]
+    fn rollback_core_switch(
+        &self,
+        paths: &AppPaths,
+        settings: &LocalEgressConfig,
+        previous: CoreKind,
+        backup: Option<String>,
+        status: &mut StatusSnapshot,
+        logs: &Logs,
+        core: &mut Option<CoreProcess>,
+        stop: &AtomicBool,
+        tun_baseline: &mut Option<TunnelId>,
+        tun_healed: &mut bool,
+        ledger: &mut Ledger,
+        reason: &str,
+    ) {
+        let mut restored = settings.clone();
+        if let Some(old) = backup {
+            let _ = atomic_write(&paths.config_file(), old.as_bytes());
+            if let Ok(parsed) = LocalEgressConfig::from_json(&old) {
+                restored = parsed;
+            }
+        }
+        restored.core = previous;
+        if let Some(mut failed) = core.take() {
+            let pid = failed.pid();
+            failed.terminate();
+            logs.guard(&format!("failed core {pid} terminated during rollback"));
+        }
+        let heal = self.heal_before_start(paths, &restored, logs, "core-switch-rollback");
+        *tun_baseline = heal.baseline;
+        *tun_healed = heal.healed;
+        if let Some(blocked) = heal.blocked {
+            logs.watcher
+                .write_line(&evidence::line(
+                    "core-switch",
+                    &[("phase", "rollback"), ("result", "failed"), ("reason", &blocked)],
+                ))
+                .ok();
+            self.record_tun_failure(paths, status, logs, blocked);
+            return;
+        }
+        self.render_configs(paths, &restored, previous, status, logs);
+        *core = self.start_core(paths, status, logs, ledger, previous);
+        let log_mark = core_proc::log_size(paths.root());
+        let back = core.is_some()
+            && self.wait_for_controller(paths, stop, status, logs, core.as_ref())
+            && self.verify_core_ready(
+                stop,
+                core,
+                ReadyCheck {
+                    paths,
+                    settings: &restored,
+                    status,
+                    logs,
+                    log_offset: log_mark,
+                    tun_baseline: tun_baseline.clone(),
+                    tun_healed: *tun_healed,
+                },
+            );
+        status.core_kind = previous.as_str().to_string();
+        if back {
+            status.controller = true;
+            status.health = true;
+            status.service = "running".to_string();
+            status.recovery_blocked = false;
+            status.recovery_blocked_reason.clear();
+            status.last_error.clear();
+            ledger.tun(TunPhase::Healthy, "core-switch-rollback-ok", &logs.watcher);
+            logs.watcher
+                .write_line(&evidence::line(
+                    "core-switch",
+                    &[
+                        ("phase", "rollback"),
+                        ("result", "ok"),
+                        ("restored", previous.as_str()),
+                        ("reason", reason),
+                    ],
+                ))
+                .ok();
+            logs.guard(&format!("core switch rolled back to {} ({reason})", previous.as_str()));
+        } else {
+            status.last_error = format!("core-switch rollback to {} failed: {reason}", previous.as_str());
+            logs.watcher
+                .write_line(&evidence::line(
+                    "core-switch",
+                    &[
+                        ("phase", "rollback"),
+                        ("result", "failed"),
+                        ("restored", previous.as_str()),
+                        ("reason", reason),
+                    ],
+                ))
+                .ok();
+            logs.guard(&status.last_error);
+        }
+    }
+
+    /// Render the config for `kind` from the live config and the live adapter table.
+    ///
+    /// `mihomo` writes `bin\mihomo\config.generated.yaml` exactly as 2.3.1 did. `clash-rs` runs the
+    /// same render through [`le_core::clashrs::translate`] and writes `bin\clash-rs\config.generated.yaml`;
+    /// every unsupported field or translation is logged as a warning, never silently discarded.
     fn render_configs(
         &self,
         paths: &AppPaths,
         settings: &LocalEgressConfig,
+        kind: CoreKind,
         status: &mut StatusSnapshot,
         logs: &Logs,
     ) {
@@ -845,11 +1107,23 @@ impl Supervisor {
                 for dropped in &setup.rendered.dropped {
                     logs.guard(&format!("render dropped {dropped}"));
                 }
-                match setup.commit() {
-                    Ok(()) => logs.guard(&format!(
+                let outcome: Result<(PathBuf, usize), String> = if kind == CoreKind::Mihomo {
+                    setup.commit().map(|()| (setup.target.clone(), setup.rendered.path_lines())).map_err(|err| err.to_string())
+                } else {
+                    let translated = clashrs::translate(&setup.rendered.yaml);
+                    for warning in &translated.warnings {
+                        logs.guard(&format!("clash-rs translate warning: {warning}"));
+                        logs.watcher(&format!("clash-rs-translate warning={warning}"));
+                    }
+                    let target = paths.generated_config_for(kind);
+                    let result = write_translated_config(&target, &translated.yaml);
+                    result.map(|()| (target, translated.yaml.lines().count()))
+                };
+                match outcome {
+                    Ok((target, lines)) => logs.guard(&format!(
                         "rendered {} ({} lines, interface {}, controller {})",
-                        setup.target.display(),
-                        setup.rendered.path_lines(),
+                        target.display(),
+                        lines,
                         setup.rendered.pinned.as_deref().unwrap_or("auto-detect"),
                         setup
                             .controller
@@ -1095,6 +1369,7 @@ impl Supervisor {
         status: &mut StatusSnapshot,
         logs: &Logs,
         ledger: &mut Ledger,
+        kind: CoreKind,
     ) -> Option<CoreProcess> {
         let mut spec = match &self.cfg.core_command {
             Some(command) => match CoreSpec::from_command_line(command, paths.root()) {
@@ -1104,7 +1379,7 @@ impl Supervisor {
                     return None;
                 }
             },
-            None => CoreSpec::default_for(paths.root()),
+            None => CoreSpec::for_core(paths.root(), kind),
         };
         // A lab stub is not chatty, but its output is just as useful when it refuses to bind.
         if spec.log.is_none() {
@@ -2194,6 +2469,53 @@ fn read_settings(paths: &AppPaths) -> LocalEgressConfig {
     settings
 }
 
+/// `data\core-switch-request.json`: `{"target":"mihomo"|"clash-rs","requestedAt":...,"requestedBy":...}`.
+#[derive(Debug, Clone, Default)]
+struct CoreSwitchRequest {
+    target: CoreKind,
+    requested_by: String,
+    requested_at: String,
+}
+
+impl CoreSwitchRequest {
+    fn from_json(text: &str) -> Option<Self> {
+        let value: serde_json::Value = serde_json::from_str(text).ok()?;
+        let target = value.get("target").and_then(serde_json::Value::as_str)?;
+        let known = matches!(target.trim(), "mihomo" | "clash-rs");
+        if !known {
+            return None;
+        }
+        Some(Self {
+            target: CoreKind::from_str_lossy(target),
+            requested_by: value.get("requestedBy").and_then(serde_json::Value::as_str).unwrap_or_default().to_string(),
+            requested_at: value.get("requestedAt").and_then(serde_json::Value::as_str).unwrap_or_default().to_string(),
+        })
+    }
+}
+
+/// Read and delete `data\core-switch-request.json` exactly once.
+fn take_core_switch_request(path: &Path) -> Option<CoreSwitchRequest> {
+    let text = read_text(path)?;
+    let request = CoreSwitchRequest::from_json(&text);
+    if let Err(err) = fs::remove_file(path) {
+        eprintln!("le-service: could not consume {}: {err}", path.display());
+    }
+    request
+}
+
+/// Write the translated clash-rs config atomically, with the same SYSTEM/Administrators DACL the
+/// mihomo file gets (it contains the controller secret).
+fn write_translated_config(path: &Path, yaml: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
+    }
+    atomic_write(path, yaml.as_bytes()).map_err(|err| err.to_string())?;
+    if let Some(detail) = le_core::win::acl::restrict_to_service_if_possible(path) {
+        return Err(format!("{} was written but its permissions were not restricted: {detail}", path.display()));
+    }
+    Ok(())
+}
+
 /// Read and delete `data\recovery-request.json`. A request that cannot be parsed is still consumed: it was
 /// written by an older component and will not become readable by leaving it there.
 fn take_recovery_request(path: &Path) -> Option<RecoveryRequest> {
@@ -2303,27 +2625,32 @@ fn tunnel_id(name: &str) -> Option<TunnelId> {
     }
 }
 
-/// True when this root carries the core binary a shipped install spawns. Only such a root may touch the
+/// True when this root carries either core binary a shipped install spawns. Only such a root may touch the
 /// machine's adapter table: a lab root has no core of its own and would be acting on someone else's tunnel.
 fn has_shipped_core(paths: &AppPaths) -> bool {
-    paths
-        .root()
-        .join("bin")
-        .join("mihomo")
-        .join("mihomo.exe")
-        .is_file()
+    [CoreKind::Mihomo, CoreKind::ClashRs]
+        .iter()
+        .any(|kind| paths.core_dir(*kind).join(match kind {
+            CoreKind::Mihomo => "mihomo.exe",
+            CoreKind::ClashRs => "clash-rs.exe",
+        }).is_file())
 }
 
-/// Live cores of ours: images under this install's `bin\mihomo` whose file name is `mihomo.exe`.
+/// Live cores of ours: images under `bin\mihomo\mihomo.exe` or `bin\clash-rs\clash-rs.exe`.
 fn stray_cores(paths: &AppPaths) -> Vec<le_core::journal::ProcessIdentity> {
-    let dir = paths.root().join("bin").join("mihomo");
-    match pids_under(&dir) {
-        Ok(found) => found
-            .into_iter()
-            .filter(|id| id.process_path.to_ascii_lowercase().ends_with("mihomo.exe"))
-            .collect(),
-        Err(_) => Vec::new(),
+    let mut out = Vec::new();
+    for (dir, image) in [
+        (paths.core_dir(CoreKind::Mihomo), "mihomo.exe"),
+        (paths.core_dir(CoreKind::ClashRs), "clash-rs.exe"),
+    ] {
+        match pids_under(&dir) {
+            Ok(found) => out.extend(found.into_iter().filter(|id| {
+                id.process_path.to_ascii_lowercase().ends_with(image)
+            })),
+            Err(_) => {}
+        }
     }
+    out
 }
 
 /// Confirm the active `Upstream` node really names the candidate endpoint. `/configs` does not carry the
@@ -2764,6 +3091,48 @@ mod tests {
             stop.store(true, Ordering::SeqCst);
             handle.join().expect("supervisor thread")
         });
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Core-switch requests are consumed once and only a known target is honoured.
+    #[test]
+    fn core_switch_request_is_consumed_once_and_refuses_unknown_targets() {
+        let root = lab("core-switch-request");
+        let paths = AppPaths::from_root(&root);
+        let path = paths.core_switch_request_file();
+        atomic_write(
+            &path,
+            br#"{"target":"clash-rs","requestedBy":"gui","requestedAt":"2026-12-29 09:30:00"}"#,
+        )
+        .expect("write");
+        let first = take_core_switch_request(&path).expect("parses");
+        assert_eq!(first.target, CoreKind::ClashRs);
+        assert_eq!(first.requested_by, "gui");
+        assert_eq!(first.requested_at, "2026-12-29 09:30:00");
+        assert!(take_core_switch_request(&path).is_none(), "consumed exactly once");
+
+        atomic_write(&path, br#"{"target":"unknown-core"}"#).expect("write");
+        assert!(take_core_switch_request(&path).is_none(), "unknown target refused");
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The heal chain recognises an install carrying either core binary.
+    #[test]
+    fn both_core_binaries_count_as_a_shipped_core() {
+        let root = lab("shipped-core");
+        let paths = AppPaths::from_root(&root);
+        assert!(!has_shipped_core(&paths));
+        for kind in [CoreKind::Mihomo, CoreKind::ClashRs] {
+            let dir = paths.core_dir(kind);
+            fs::create_dir_all(&dir).expect("dir");
+            fs::write(dir.join(match kind {
+                CoreKind::Mihomo => "mihomo.exe",
+                CoreKind::ClashRs => "clash-rs.exe",
+            }), b"stub").expect("binary");
+            assert!(has_shipped_core(&paths));
+            fs::remove_dir_all(&dir).expect("cleanup");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

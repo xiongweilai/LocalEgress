@@ -106,6 +106,24 @@ impl AppPaths {
         self.root.join("bin").join("mihomo").join("config.generated.yaml")
     }
 
+    /// The core-switch request written by the GUI (or by hand for the verification package).
+    /// Consumed exactly once by the service, which owns stop/heal/start/verify/rollback.
+    pub fn core_switch_request_file(&self) -> PathBuf {
+        self.data_dir().join("core-switch-request.json")
+    }
+
+    pub fn core_dir(&self, kind: crate::config::CoreKind) -> PathBuf {
+        match kind {
+            crate::config::CoreKind::Mihomo => self.root.join("bin").join("mihomo"),
+            crate::config::CoreKind::ClashRs => self.root.join("bin").join("clash-rs"),
+        }
+    }
+
+    /// The config file a given core actually starts with.
+    pub fn generated_config_for(&self, kind: crate::config::CoreKind) -> PathBuf {
+        self.core_dir(kind).join("config.generated.yaml")
+    }
+
     pub fn bin_app_dir(&self) -> PathBuf {
         self.root.join("bin").join("app")
     }

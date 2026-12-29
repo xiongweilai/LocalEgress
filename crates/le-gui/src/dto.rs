@@ -188,6 +188,8 @@ pub struct ConfigDto {
     pub log_keep: u32,
     pub controller_enabled: bool,
     pub controller_port: u16,
+    /// Selected core (`mihomo` | `clash-rs`). Absent means `mihomo`.
+    pub core_kind: String,
 
 }
 
@@ -234,6 +236,7 @@ impl ConfigDto {
             log_keep: cfg.effective_log_copies(),
             controller_enabled: cfg.controller.enabled,
             controller_port: cfg.controller.port,
+            core_kind: cfg.core.as_str().to_string(),
         }
     }
 
