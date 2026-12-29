@@ -179,7 +179,7 @@ export function Checks({
   const kill = snapshot?.status?.audit?.kill ?? null;
   const [killBusy, setKillBusy] = useState(false);
   const [killError, setKillError] = useState("");
-  const answerKill = async (decision: "approved" | "rejected" | "restore") => {
+  const answerKill = async (decision: "approved" | "rejected" | "restore" | "reoffer") => {
     if (!kill) return;
     setKillBusy(true);
     setKillError("");
@@ -344,7 +344,12 @@ export function Checks({
         </div>
       </section>
 
-      {kill && (kill.state === "offered" || kill.state === "executing" || kill.result || kill.restore) ? (
+      {kill &&
+      (kill.state === "offered" ||
+        kill.state === "executing" ||
+        kill.result ||
+        kill.restore ||
+        kill.skipReason === "silenced") ? (
         <section className="card mb-5">
           <div className="flex items-center gap-2 px-2 text-[12.5px]">
             <Dot tone={kill.result === "ok" ? "ok" : "warn"} size={6} />
@@ -414,6 +419,20 @@ export function Checks({
               ) : null}
               {!kill.result && kill.skipReason ? (
                 <div className="text-faint">{t(killSkipKey(kill.skipReason))}</div>
+              ) : null}
+              {/* Review 1 (2026-12-29): a rejection is session-only, so the manual entry must exist — otherwise
+                  the operator has no way back short of restarting the service. */}
+              {!kill.result && kill.skipReason === "silenced" ? (
+                <div className="mt-1">
+                  <GhostButton
+                    onClick={() => void answerKill("reoffer")}
+                    disabled={killBusy}
+                    title={t("ck.killReofferTitle")}
+                    className="whitespace-nowrap"
+                  >
+                    {t("ck.killReoffer")}
+                  </GhostButton>
+                </div>
               ) : null}
             </div>
           ) : null}

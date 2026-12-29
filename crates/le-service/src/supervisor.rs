@@ -372,13 +372,11 @@ impl Supervisor {
         // straight back into the same wall.
         let mut last_tun_fail = (status.service == TUN_START_FAILED).then(Instant::now);
 
-        // j4.8 (K3/K6): the book that carries the two timers, the devices the operator declined this session
-        // (persisted, so a service restart mid-session does not re-ask), and the report the current offer was
-        // computed from — an offer is recomputed once per report, never per heartbeat.
+        // j4.8 (K3.3/K6.4): the book that carries the two timers and the report the current offer was computed
+        // from. The declined devices live **in memory only** — a rejection is "not this time", never a setting:
+        // a restart (or the manual 重新申请 entry) is a new chance to ask, which is what the review requires.
         let mut kill_book = KillBook::load(&paths.kill_state_file());
-        let mut kill_declined: Vec<String> = read_text(&paths.kill_declined_file())
-            .and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok())
-            .unwrap_or_default();
+        let mut kill_declined: Vec<String> = Vec::new();
         let mut kill_offer_from: Option<String> = None;
 
         let mut next_tick = Instant::now();
@@ -1033,27 +1031,35 @@ impl Supervisor {
 
         match decision.as_str() {
             "rejected" => {
-                // K3.3: this device + this leak fingerprint is not to be offered again in this session. The leak
-                // rows stay — the operator said "not this", not "the leak is fine".
+                // K3.3: this device + this leak fingerprint is not offered again **in this session** — the record
+                // is memory only, so a service restart asks again, and the card carries a manual 重新申请 entry
+                // (review 1, 2026-12-29). The leak rows stay: the operator said "not this", not "the leak is fine".
                 let trigger = le_core::audit::kill_trigger_word(&audit.status.kill_trigger_leaks());
                 let key = format!("{}|{}", kill_foreign::fingerprint(&device_name), trigger);
                 if !declined.contains(&key) {
                     declined.push(key);
-                    if let Ok(bytes) = serde_json::to_vec_pretty(declined) {
-                        if let Err(err) = atomic_write(&paths.kill_declined_file(), &bytes) {
-                            logs.watcher
-                                .write_line(&format!("kill-decision write-failed={}", err))
-                                .ok();
-                        }
-                    }
                 }
                 audit.status.kill.state = "skipped".to_string();
                 audit.status.kill.skip_reason = "silenced".to_string();
                 audit.status.kill.since = local_stamp();
                 audit.status.kill.device.clear();
                 audit.status.kill.device_name.clear();
-                logs.guard("j4.8 declined: this device will not be offered again for this leak in this session");
+                logs.guard("j4.8 declined: this device will not be offered again for this leak until the service restarts or the operator asks again");
                 publish_with(status, audit, logs);
+                return;
+            }
+            "reoffer" => {
+                // The manual entry (K3.3, review 1): forget this trigger's refusals and let the next heartbeat
+                // decide again — through the same gate, so a cooling or capped device still says so.
+                let trigger = le_core::audit::kill_trigger_word(&audit.status.kill_trigger_leaks());
+                let suffix = format!("|{trigger}");
+                declined.retain(|key| !key.ends_with(&suffix));
+                audit.status.kill = le_core::audit::KillStatus {
+                    since: local_stamp(),
+                    ..Default::default()
+                };
+                publish_with(status, audit, logs);
+                logs.guard("j4.8 re-offer asked for: this leak's refusals are cleared for the session");
                 return;
             }
             "restore" => {
@@ -1072,7 +1078,10 @@ impl Supervisor {
                 status.recovery_blocked = false;
                 status.recovery_blocked_reason.clear();
                 logs.watcher
-                    .write_line(&evidence::line("kill-restore", &[("phase", "exit"), ("result", "ok")]))
+                    .write_line(&evidence::line(
+                        "kill-restore",
+                        &[("by", &by), ("result", "ok"), ("phase", "exit")],
+                    ))
                     .ok();
                 audit.status.kill.state = "skipped".to_string();
                 audit.status.kill.skip_reason = "restored".to_string();

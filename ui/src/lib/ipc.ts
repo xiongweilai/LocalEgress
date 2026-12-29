@@ -479,11 +479,15 @@ export const requestAudit = () => invoke<RecoveryDto>("request_audit");
 export const requestPatch = (item: string) => invoke<RecoveryDto>("request_patch", { item });
 /**
  * j4.8: the operator's answer to a strong-kill offer — `approved` (remove the offered device), `rejected` (not
- * this device for this leak again in this session) or `restore` (undo the last kill). The window never removes a
- * device itself.
+ * this device for this leak again in this session) or `restore` (undo the last kill). `reoffer` forgets the
+ * session's refusals for the current leak so the offer may come back; the service decides through the same gate.
+ * The window never removes a device itself.
  */
-export const requestKill = (decision: "approved" | "rejected" | "restore", device: string, deviceName: string) =>
-  invoke<RecoveryDto>("request_kill", { decision, device, deviceName });
+export const requestKill = (
+  decision: "approved" | "rejected" | "restore" | "reoffer",
+  device: string,
+  deviceName: string,
+) => invoke<RecoveryDto>("request_kill", { decision, device, deviceName });
 export const openRoot = () => invoke<void>("open_root");
 export const copyText = (text: string) => invoke<void>("copy_text", { text });
 export const hideWindow = () => invoke<void>("hide_window");

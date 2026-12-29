@@ -731,11 +731,11 @@ pub fn request_kill(
     device_name: String,
 ) -> Result<RecoveryDto, String> {
     let decision = decision.trim().to_ascii_lowercase();
-    if !["approved", "rejected", "restore"].contains(&decision.as_str()) {
+    if !["approved", "rejected", "restore", "reoffer"].contains(&decision.as_str()) {
         return Err(format!("unknown kill decision: {decision}"));
     }
     let device = device.trim().to_string();
-    if decision != "restore" && device.is_empty() {
+    if decision == "approved" && device.is_empty() {
         // An approval that names no device cannot be matched against the offer the service made (K1.4).
         return Err("a kill decision must name the device it answers".to_string());
     }

@@ -37,6 +37,18 @@ The Rust + Tauri line. The legacy C# 1.1.7 client lives on the `legacy-csharp` b
 - **Version 2.3.2** across the workspace and `scripts/package.ps1`; `docs/雷霆检查-2.3.2-未测试清单.md` lists
   what this commit did **not** verify (B1–B6 have no real-machine evidence yet).
 
+### Fixed — after the review (`审查-j4.8强杀.md`)
+
+- **A rejection lasts the session, not the install.** `data/kill-declined.json` is gone (memory only): a service
+  restart asks again, and the card carries a **重新申请** entry (`decision=reoffer`) that clears this leak's
+  refusals and lets the same gate decide — cooling and the hourly cap still apply.
+- **`foreign-holder` is attributed, not sprayed.** `core_holders` answers a machine-wide question, so the fact is
+  attached to a device only when exactly one Wintun device exists (`kill_foreign::holder_is_attributable`). Two
+  adapters on one machine can no longer be called another product's on a stranger's process plus one weak
+  class; tests cover the two-device shape that used to misfire and the single-device B1 shape.
+- **Log names recorded.** The K7 section of the doc now maps every name in the package to the implemented one and
+  says which are new (`kill-skip`, `kill-rollback`) and which are not implemented (`decision=expired`).
+
 ## 2.3.1 — 2026-12-29
 
 **After the first real-machine run of 2.3.0: the probes measure again, standby stops looking broken, and a known

@@ -121,10 +121,11 @@ pub fn default_route_indexes() -> Vec<u32> {
 ///   nothing in the PnP view separates them. The classification then refuses to guess — the table says so and
 ///   no removal is offered. j4.8's whole field case (B1/B2) is the *other* state: the other VPN holds the
 ///   adapter so our core never started, which is exactly when the evidence classes do separate.
-/// * the evidence classes for "not ours" are `name-not-ours`, `foreign-holder` (a core running from outside this
-///   install's root), `route-holds-default` and `desc-other-product`. Two of them must agree (K1.2), because any
-///   one alone is a guess: a leftover of ours behind a stale route, a tailscale adapter on a machine with no
-///   holders at all, a mihomo fork described as wireguard.
+/// * the device-bound evidence classes are `name-not-ours`, `route-holds-default` and `desc-other-product`;
+///   `foreign-holder` is the one **indirect** class, and it is only attached when it can be attributed to a
+///   single device — see [`holder_is_attributable`]. Two of them must agree (K1.2), because any one alone is a
+///   guess: a leftover of ours behind a stale route, a tailscale adapter on a machine with no holders at all, a
+///   mihomo fork described as wireguard.
 pub fn classify(
     devices: &[TunDevice],
     our_name: &str,
@@ -138,6 +139,7 @@ pub fn classify(
             .map(|device| candidate(device, "unknown", vec!["own-core-running"]))
             .collect();
     }
+    let holder_evidence = holder_is_attributable(devices.len(), foreign_holders);
     let ours = our_name.trim().to_ascii_lowercase();
     devices
         .iter()
@@ -148,7 +150,7 @@ pub fn classify(
             if !name_is_ours {
                 evidence.push("name-not-ours");
             }
-            if foreign_holders > 0 {
+            if holder_evidence {
                 evidence.push("foreign-holder");
             }
             if device.if_index != 0 && default_indexes.contains(&device.if_index) {
@@ -162,6 +164,18 @@ pub fn classify(
             candidate(device, class, evidence)
         })
         .collect()
+}
+
+/// Whether the `foreign-holder` fact may be attached to a device (review 2, 2026-12-29).
+///
+/// `core_holders` answers a machine-wide question — "is a core of another install running" — not "which device
+/// does it hold". Binding it to every device is how a two-adapter machine could read `name-not-ours` on one
+/// device and a stranger's process as evidence against **the other** one. The attribution rule is deliberately
+/// narrow: exactly one Wintun device exists, so the holder can only be holding that one. With two or more
+/// devices the fact is worth nothing per device and is dropped; those devices must then be called by their own
+/// device-bound evidence, or not at all.
+pub fn holder_is_attributable(device_count: usize, foreign_holders: usize) -> bool {
+    device_count == 1 && foreign_holders > 0
 }
 
 fn candidate(
@@ -419,6 +433,49 @@ mod tests {
         assert_eq!(classify(&devices, "Meta", false, 2, &[20])[0].class, "foreign");
         assert_eq!(classify(&devices, "Meta", false, 0, &[20])[0].class, "unknown");
         assert_eq!(classify(&devices, "Meta", false, 2, &[])[0].class, "unknown");
+    }
+
+    #[test]
+    fn a_holder_is_only_evidence_when_there_is_one_device_to_hold() {
+        // Review 2 (2026-12-29): `core_holders` is a machine-wide fact, so it can only be attached when exactly
+        // one Wintun device exists. Otherwise a stranger's process would count against an unrelated adapter.
+        assert!(holder_is_attributable(1, 1));
+        assert!(!holder_is_attributable(2, 1));
+        assert!(!holder_is_attributable(3, 2));
+        assert!(!holder_is_attributable(1, 0));
+    }
+
+    #[test]
+    fn two_devices_never_reach_foreign_on_a_machine_wide_holder() {
+        // Two adapters, one foreign core running, both behind a default route. Neither device may use the
+        // holder, so each has at most one class of its own → `unknown`. This is the misfire the review named:
+        // before the fix, both would have been `foreign` and the card would have offered the wrong one.
+        let devices = vec![
+            device("a", "Meta", 12, "Wintun Userspace Tunnel", &["198.18.0.1"]),
+            device("b", "Meta", 20, "Wintun Userspace Tunnel", &["198.18.0.2"]),
+        ];
+        let classified = classify(&devices, "Meta", false, 1, &[12, 20]);
+        assert_eq!(classified[0].class, "unknown");
+        assert_eq!(classified[1].class, "unknown");
+        assert_eq!(classified[1].evidence, "route-holds-default");
+        // …while the same machine with two device-bound classes on one device still reads `foreign`.
+        let mixed = vec![
+            device("a", "Tailscale", 31, "Tailscale Tunnel", &[]),
+            device("b", "Meta", 20, "Wintun Userspace Tunnel", &[]),
+        ];
+        let classified = classify(&mixed, "Meta", false, 1, &[]);
+        assert_eq!(classified[0].class, "foreign");
+        assert_eq!(classified[0].evidence, "name-not-ours,desc-other-product");
+        assert_eq!(classified[1].class, "unknown");
+    }
+
+    #[test]
+    fn the_same_holder_counts_once_it_is_the_only_device() {
+        // The field shape (B1): one `Meta` node, one foreign core, the default route through it → two classes.
+        let devices = vec![device("m", "Meta", 20, "Wintun Userspace Tunnel", &[])];
+        let classified = classify(&devices, "Meta", false, 1, &[20]);
+        assert_eq!(classified[0].class, "foreign");
+        assert_eq!(classified[0].evidence, "foreign-holder,route-holds-default");
     }
 
     #[test]

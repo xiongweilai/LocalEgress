@@ -97,12 +97,6 @@ impl AppPaths {
         self.data_dir().join("kill-state.json")
     }
 
-    /// j4.8: the device an offer was declined for, so a restart inside the session does not re-ask. Kept beside
-    /// the state because "the operator said no" is a decision, not a counter.
-    pub fn kill_declined_file(&self) -> PathBuf {
-        self.data_dir().join("kill-declined.json")
-    }
-
     pub fn proxy_backup_file(&self) -> PathBuf {
         self.data_dir().join("proxy-backup.json")
     }
