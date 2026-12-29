@@ -31,6 +31,8 @@ mod core_proc;
 mod evidence;
 mod hotspot;
 mod kill_foreign;
+mod live;
+mod takeover;
 mod supervisor;
 mod tun_heal;
 

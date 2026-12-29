@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::audit::AuditStatus;
+use crate::takeover::{LiveData, TakeoverStatus};
 
 /// `leaseOwner` is always this string while the service holds the machine-wide lease.
 pub const LEASE_OWNER: &str = "LocalEgress service";
@@ -61,6 +62,9 @@ pub struct StatusSnapshot {
     /// The upstream audit — the one object the check table, the capsule and the log all read (spec P0.5).
     /// An older build's `status.json` has no such key and reads as "audit off", which is exactly true.
     pub audit: AuditStatus,
+    /// K/M: takeover state machine and real controller data projected by the window.
+    pub takeover: TakeoverStatus,
+    pub live: LiveData,
 }
 
 impl StatusSnapshot {

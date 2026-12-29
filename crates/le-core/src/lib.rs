@@ -40,6 +40,7 @@ pub mod rendered;
 pub mod rules;
 pub mod shutdown;
 pub mod status;
+pub mod takeover;
 pub mod version;
 pub mod win;
 

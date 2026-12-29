@@ -23,6 +23,7 @@ import { RelayCenter } from "./views/RelayCenter";
 import { CoreManagement } from "./views/CoreManagement";
 import { SettingsZone } from "./views/SettingsZone";
 import { Diagnostics } from "./views/Diagnostics";
+import type { RepairAction } from "./lib/repair";
 import type { DiagnosticsTab } from "./views/Diagnostics";
 
 export interface Feedback {
@@ -87,6 +88,7 @@ export default function App() {
   const [confirm, setConfirm] = useState<ConfirmRequest | null>(null);
   /** True while `switch_upstream` is pending: the card shows a spinner and refuses a second click. */
   const [switchBusy, setSwitchBusy] = useState(false);
+  const [takeoverBusyState, setTakeoverBusyState] = useState(false);
 
   const snapshotReader = useCallback(() => ipc.readSnapshot(), [epoch]);
   const { value: snapshot, error: snapshotError } = usePolled(snapshotReader, 1500);
@@ -182,6 +184,66 @@ export default function App() {
       setCheckBusy(false);
     }
   }, []);
+
+  /** K1/K2: one deliberate takeover or release intent; the service owns the whole state machine. */
+  const onTakeover = useCallback(async (intent: "takeover" | "release") => {
+    setTakeoverBusyState(true);
+    try {
+      await ipc.requestTakeover(intent);
+      setFeedback({ tone: "ok", text: intent === "takeover" ? "接管请求已发出，等待 verify" : "释放请求已发出" });
+      setEpoch((value) => value + 1);
+      window.setTimeout(() => setEpoch((value) => value + 1), 3000);
+    } catch (err) {
+      setFeedback({ tone: "bad", text: ipc.errorText(err) });
+    } finally {
+      setTakeoverBusyState(false);
+    }
+  }, []);
+
+  /** L: one repair card, one action, one re-check — never a "fix everything" switch (L5). */
+  const onRepairAction = useCallback(async (action: RepairAction) => {
+    if (action === "open-relay") {
+      setDiagnosticsOpen(false);
+      setZone("relay");
+      return;
+    }
+    try {
+      if (action === "takeover") {
+        await onTakeover("takeover");
+      } else if (action === "patch:j4.1" || action === "patch:j4.3") {
+        await ipc.requestPatch(action.slice("patch:".length));
+        setFeedback({ tone: "ok", text: `${action.slice("patch:".length)} · ${t("zone.relay.after")}` });
+      } else if (action === "compat") {
+        if (!config) return;
+        await ipc.saveSettings({
+          preset: config.rulesPreset,
+          proxyMode: config.proxyMode,
+          ipv6: config.ipv6,
+          disableIpv6OnTun: config.disableIpv6OnTun,
+          hotspotCompat: config.hotspotCompat,
+          hotspotProxyPort: config.hotspotProxyPort,
+          autoClearResidualProxy: config.autoClearResidualProxy,
+          logRotateMb: config.logRotateMb,
+          logKeep: config.logKeep,
+          agentCompat: true,
+          agentCompatDomains: config.agentCompatDomains,
+          autoPatch: config.autoPatch,
+          auditEnabled: config.auditEnabled,
+          auditMaxAgeS: config.auditMaxAgeS,
+          auditDebounceS: config.auditDebounceS,
+        });
+        await ipc.flushDnsCache();
+        await ipc.requestAudit();
+        setFeedback({ tone: "ok", text: t("zone.settings.recheckNotice") });
+      } else if (action === "audit") {
+        await ipc.requestAudit();
+      }
+      setEpoch((value) => value + 1);
+      window.setTimeout(() => setEpoch((value) => value + 1), 6000);
+    } catch (err) {
+      setFeedback({ tone: "bad", text: ipc.errorText(err) });
+    }
+  }, [config, onTakeover, t]);
 
   const runWrite = async (
     tag: string,
@@ -431,10 +493,19 @@ export default function App() {
               checking={checkBusy}
               onOpenChecklist={() => setZone("checklist")}
               onOpenDiagnostics={() => setDiagnosticsOpen(true)}
+              onTakeover={(intent) => void onTakeover(intent)}
+              takeoverBusy={takeoverBusyState}
             />
           ) : null}
           {!diagnosticsOpen && zone === "checklist" ? (
-            <Checklist snapshot={snapshot} onOpenDiagnostics={() => setDiagnosticsOpen(true)} />
+            <Checklist
+              snapshot={snapshot}
+              config={config}
+              onOpenDiagnostics={() => setDiagnosticsOpen(true)}
+              onRepairAction={(action) => void onRepairAction(action)}
+              onRecheck={() => void onCheckNow()}
+              busy={takeoverBusyState || checkBusy}
+            />
           ) : null}
           {!diagnosticsOpen && zone === "relay" ? (
             <RelayCenter
@@ -442,6 +513,8 @@ export default function App() {
               config={config}
               onRetry={() => setEpoch((value) => value + 1)}
               onFeedback={setFeedback}
+              onTakeover={(intent) => void onTakeover(intent)}
+              takeoverBusy={takeoverBusyState}
             />
           ) : null}
           {!diagnosticsOpen && zone === "core" ? (

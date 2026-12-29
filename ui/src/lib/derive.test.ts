@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import { repairCardFor } from "./repair.ts";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import {
@@ -33,6 +34,12 @@ import {
   webrtcLeakSentence,
   killResultKey,
   killSkipKey,
+  capsuleGold,
+  curveSegments,
+  liveFreshness,
+  takeoverEvidenceOk,
+  takeoverIntent,
+  takeoverMismatchText,
 } from "./derive.ts";
 import type { AuditReport, ConfigDto, ProbeResult, StatusSnapshot } from "./ipc";
 import type { Translate } from "./i18n";
@@ -750,3 +757,131 @@ test("H4 compat on by default and a compat change triggers cache flush plus re-c
   assert.ok(ipc.includes("autoPatch?: boolean"), "patch policy is configurable");
 });
 
+
+// ---- K / L / M ------------------------------------------------------------------------------
+
+const repo = new URL("../../../", import.meta.url);
+const rust = (rel: string) => readFileSync(new URL(rel, repo), "utf8");
+
+test("K1 one takeover button in overview and relay center, from the same status source", () => {
+  const overview = readFileSync(new URL("../views/StatusOverview.tsx", import.meta.url), "utf8");
+  const relay = readFileSync(new URL("../views/RelayCenter.tsx", import.meta.url), "utf8");
+  const control = readFileSync(new URL("../components/TakeoverControl.tsx", import.meta.url), "utf8");
+  const app = readFileSync(new URL("../App.tsx", import.meta.url), "utf8");
+  const ipc = readFileSync(new URL("./ipc.ts", import.meta.url), "utf8");
+  assert.ok(overview.includes("<TakeoverControl") && relay.includes("<TakeoverControl"), "one shared control in both zones");
+  assert.ok(control.includes("takeoverIntent(status)") && control.includes("takeoverBusy(status)"), "pure status projection");
+  assert.ok(app.includes("ipc.requestTakeover(intent)"), "one request path");
+  assert.ok(ipc.includes('invoke<RecoveryDto>("request_takeover"'), "IPC command name");
+  assert.ok(rust("crates/le-gui/src/commands.rs").includes("pub fn request_takeover"), "GUI command registered");
+  assert.ok(rust("crates/le-gui/src/main.rs").includes("commands::request_takeover"));
+  const snap = { takeover: { phase: "standby" } } as never;
+  assert.equal(takeoverIntent(snap), "takeover");
+  assert.equal(takeoverIntent({ takeover: { phase: "entering" } } as never), "takeover");
+  assert.equal(takeoverIntent({ takeover: { phase: "taken-over" } } as never), "release");
+  assert.equal(takeoverIntent({ takeover: { phase: "releasing" } } as never), "release");
+});
+
+test("K2/K5/K6 state machine, 30s ceiling, intent mismatch and the four log lines", () => {
+  const core = rust("crates/le-core/src/takeover.rs");
+  const supervisor = rust("crates/le-service/src/supervisor.rs");
+  assert.ok(core.includes("pub const TAKEOVER_TIMEOUT_MS: u64 = 30_000"), "30 s ceiling");
+  assert.ok(core.includes("(Entering, Fail | Timeout) => Some(Standby)"), "failure and timeout go back to standby");
+  assert.ok(core.includes("(Releasing, ReleaseDone | Fail | Timeout) => Some(Standby)"));
+  assert.ok(core.includes("(TakeoverState::Standby, TakeoverEvent::VerifyOk), None"), "no shortcut to taken-over");
+  assert.ok(supervisor.includes('format!("takeover-{event}")'), "all four lines share the takeover- prefix");
+  for (const event of ["enter", "step", "result", "release"]) {
+    assert.ok(supervisor.includes(`logs, "${event}",`) || supervisor.includes(`logs, "step",`) && event === "step"
+      || supervisor.includes(`"${event}"`), `takeover-${event} is emitted`);
+  }
+  assert.ok(supervisor.includes("timeout-30s") && supervisor.includes("takeover_rollback"), "timeout rolls back");
+  assert.ok(supervisor.includes("boot_restore_pending") && rust("crates/le-core/src/paths.rs").includes("takeover_intent_file"), "intent persisted and restored");
+  const mismatch = { takeover: { intent: "takeover", phase: "standby", reason: "strong-kill consent required" } } as never;
+  assert.equal(takeoverMismatchText(mismatch), "意图接管·实际待机：strong-kill consent required");
+  assert.equal(takeoverMismatchText({ takeover: { intent: "release", phase: "standby" } } as never), "");
+});
+
+test("K4 active takeover never bypasses the strong-kill offer or a closed gate", () => {
+  const supervisor = rust("crates/le-service/src/supervisor.rs");
+  assert.ok(supervisor.includes("fn takeover_kill_gate"), "gate function exists");
+  assert.ok(supervisor.includes("self.takeover_kill_gate(status)"), "entering checks the gate");
+  assert.ok(supervisor.includes("强杀申请待点头") && supervisor.includes("强杀门控未放行"));
+  assert.ok(supervisor.includes('request.decision_word() == "rejected"'), "a refusal cancels the pending takeover");
+  assert.ok(supervisor.includes("\"cooling\" | \"capped\" | \"silenced\""));
+  assert.ok(readFileSync(new URL("../components/ForceKillCard.tsx", import.meta.url), "utf8").includes("requestKill"), "five-element offer still answered via the existing kill channel");
+});
+
+test("L1-L5: per-probe repair cards, three tiers, aligned j numbers, no fix-all switch", () => {
+  const status = { audit: { kill: { state: "skipped", skipReason: "no-leak" } } } as never;
+  const config = { ipv6: true } as never;
+  const expect = (probe: string, tier: number, action: string, j: string) => {
+    const card = repairCardFor(probe, status, config);
+    assert.equal(card.tier, tier, `${probe} tier`);
+    assert.equal(card.action, action, `${probe} action`);
+    assert.ok(card.j === j, `${probe} j number`);
+    return card;
+  };
+  expect("p5", 1, "takeover", "接管");
+  expect("p6", 1, "patch:j4.3", "j4.3");
+  expect("p7", 1, "compat", "compat");
+  const p2 = expect("p2", 2, "patch:j4.1", "j4.1 / j4.8");
+  assert.ok(p2.twoStep, "L2 requires consent");
+  assert.ok(p2.chance && p2.rollback, "L2 names probability, side effects and rollback");
+  for (const probe of ["p1", "p3", "p4"]) {
+    const card = expect(probe, 3, "", "");
+    assert.equal(card.twoStep, false);
+    assert.ok(card.what && card.why && card.where, "L3 teaches all three parts");
+  }
+  expect("upstream", 3, "", "");
+  const offered = repairCardFor("p2", { audit: { kill: { state: "offered" } } } as never, config);
+  assert.equal(offered.action, "open-relay", "an open strong-kill offer goes back to its card");
+  assert.equal(repairCardFor("foreign", status, config).tier, 2);
+  const i18n = readFileSync(new URL("./i18n.tsx", import.meta.url), "utf8");
+  assert.ok(!/一键修复全部|fix everything in one click/i.test(i18n), "no fix-all promise (L5)");
+  const checklist = readFileSync(new URL("../views/Checklist.tsx", import.meta.url), "utf8");
+  assert.ok(checklist.includes("<RepairCard") && checklist.includes('probe={row.id}'), "one card per leaked row");
+  assert.ok(checklist.includes('probe="foreign"') && checklist.includes('probe="upstream"'));
+});
+
+test("M1-M5 standby never shows old numbers, freshness is honest, curve gaps stay gaps", () => {
+  const liveView = readFileSync(new URL("../components/LiveOverview.tsx", import.meta.url), "utf8");
+  assert.ok(liveView.includes('t("m.standby")'), "standby has its own no-data sentence");
+  assert.ok(!liveView.includes("invoke("), "GUI never calls the controller directly (M5)");
+  assert.ok(rust("crates/le-service/src/live.rs").includes("pub const SAMPLE_PERIOD: Duration = Duration::from_secs(1)"));
+  assert.ok(rust("crates/le-service/src/live.rs").includes("ControllerClient::with_timeout"), "bounded sampling cannot stall the heartbeat");
+
+  const takenOver = {
+    takeover: { phase: "taken-over", verify: "ok" },
+    live: {
+      ok: true,
+      source: "controller · /traffic",
+      updatedAt: "20:00:10",
+      upBps: 100,
+      downBps: 200,
+      adapterName: "LocalEgress-TUN",
+      adapterIfIndex: 35,
+      defaultRouteOwner: "LocalEgress-TUN (ifIndex 35) · our tunnel",
+      verifyResult: "ok",
+    },
+    audit: { state: "passed", expired: false, last: { tier: "passed" } },
+  } as never;
+  assert.equal(liveFreshness(takenOver, new Date(2026, 11, 29, 20, 0, 12)), "fresh");
+  assert.equal(liveFreshness(takenOver, new Date(2026, 11, 29, 20, 0, 20)), "stale", ">5 s is stale");
+  assert.equal(liveFreshness({ ...takenOver, live: { ...(takenOver as never as { live: object }).live, ok: false, error: "GET /traffic: timeout" } } as never), "unavailable");
+  assert.equal(takeoverEvidenceOk(takenOver), true);
+  assert.equal(capsuleGold(takenOver), true, "gold only when the M3 chain agrees with a passing audit");
+  const degraded = { ...takenOver, live: { ...(takenOver as never as { live: object }).live, defaultRouteOwner: "Ethernet (ifIndex 9) · not our tunnel" } };
+  assert.equal(takeoverEvidenceOk(degraded as never), false, "route mismatch degrades (M3)");
+  assert.equal(capsuleGold(degraded as never), false, "a degraded chain removes gold from the capsule");
+
+  const samples = [
+    { time: "20:00:01", up: 1, down: 2 },
+    { time: "20:00:02", up: 3, down: 4 },
+    { time: "20:00:09", up: 9, down: 10 },
+    { time: "20:00:10", up: 11, down: 12 },
+  ];
+  const segments = curveSegments(samples);
+  assert.equal(segments.length, 2, "a 7 s gap breaks the line instead of interpolating");
+  assert.equal(segments[0].length, 2);
+  assert.equal(segments[1].length, 2);
+});

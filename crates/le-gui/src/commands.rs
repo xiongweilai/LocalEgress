@@ -846,6 +846,21 @@ pub fn request_kill(
     )
 }
 
+/// K1/K2: the operator's active takeover or release intent. The window only drops a one-shot request;
+/// the service owns heal → spawn → verify (30 s ceiling), strong-kill consent, rollback and re-check.
+#[tauri::command]
+pub fn request_takeover(state: State<'_, AppState>, intent: String) -> Result<RecoveryDto, String> {
+    let intent = intent.trim().to_ascii_lowercase();
+    if !matches!(intent.as_str(), "takeover" | "release") {
+        return Err(format!("unknown takeover intent: {intent}"));
+    }
+    write_request(
+        &state.paths,
+        "takeover-request.json",
+        serde_json::json!({ "intent": intent }),
+    )
+}
+
 fn write_request(paths: &AppPaths, name: &str, body: serde_json::Value) -> Result<RecoveryDto, String> {
     let path = paths.data_dir().join(name);
     let requested_at = fsx::local_stamp();

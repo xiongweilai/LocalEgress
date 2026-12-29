@@ -6,6 +6,7 @@ import { useI18n } from "../lib/i18n";
 import type { MessageKey } from "../lib/i18n";
 import { Dot, GhostButton, SectionLabel, Tag } from "../components/Primitives";
 import { ForceKillCard } from "../components/ForceKillCard";
+import { TakeoverControl } from "../components/TakeoverControl";
 import type { Feedback } from "../App";
 
 /**
@@ -21,11 +22,15 @@ export function RelayCenter({
   config,
   onRetry,
   onFeedback,
+  onTakeover,
+  takeoverBusy,
 }: {
   snapshot: SnapshotDto | null;
   config: ConfigDto | null;
   onRetry: () => void;
   onFeedback: (feedback: Feedback) => void;
+  onTakeover: (intent: "takeover" | "release") => void;
+  takeoverBusy: boolean;
 }) {
   const { t } = useI18n();
   const status = snapshot?.status ?? null;
@@ -133,6 +138,11 @@ export function RelayCenter({
           </div>
         ) : null}
       </section>
+
+      {/* K1: the same takeover control, driven by the same status.json block as StatusOverview. */}
+      <div className="mb-4 flex justify-center">
+        <TakeoverControl status={status} onTakeover={onTakeover} busy={takeoverBusy} />
+      </div>
 
       {items.map((item) => {
         const evidence = item.probe ? probes.get(item.probe) : null;

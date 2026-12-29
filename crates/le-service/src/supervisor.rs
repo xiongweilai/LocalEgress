@@ -28,6 +28,7 @@ use le_core::probe::{handshake_kind, probe_kind};
 use le_core::render;
 use le_core::shutdown::{consume_clean, mark_clean, ExitKind};
 use le_core::status::StatusSnapshot;
+use le_core::takeover::{TakeoverEvent, TakeoverIntent, TakeoverState, TAKEOVER_TIMEOUT_MS};
 use le_core::win::adapter;
 use le_core::win::listeners::{list_tcp_listeners, TcpListenerInfo};
 use le_core::win::process::{path_of, pids_under, start_ticks};
@@ -74,6 +75,8 @@ const RECOVERY_COOLDOWN: Duration = Duration::from_secs(5);
 use crate::core_proc::{self, CoreProcess, CoreSpec};
 use crate::hotspot::{self, Action as HotspotAction, Binding, Machine as HotspotMachine, Phase};
 use crate::kill_foreign::{self, KillBook};
+use crate::live::{self, LiveSampler};
+use crate::takeover as takeover_io;
 use crate::tun_heal;
 
 /// Lab override for the core command line; unset in production.
@@ -236,6 +239,16 @@ impl Supervisor {
             core_kind: active_core.as_str().to_string(),
             ..Default::default()
         };
+        // K5: the persisted takeover intent is read before the first publish, so a window opened right after
+        // a restart already sees "意图接管·实际待机" instead of a silent standstill.
+        let boot_intent = takeover_io::load_intent(&paths);
+        if let Some(intent) = &boot_intent {
+            status.takeover.intent = intent.intent.clone();
+            status.takeover.requested_by = "boot".to_string();
+            if intent.word() == "takeover" {
+                status.takeover.reason = "服务重启后按接管意图恢复中".to_string();
+            }
+        }
         self.publish(&paths, &mut status, &logs);
 
         // The file the core is started with is rendered here, not shipped: a stale config from the previous
@@ -321,6 +334,7 @@ impl Supervisor {
                         log_offset: core_log_mark,
                         tun_baseline: tun_baseline.clone(),
                         tun_healed,
+                        budget: None,
                     },
                 );
             if ready {
@@ -427,6 +441,26 @@ impl Supervisor {
         // straight back into the same wall.
         let mut last_tun_fail = (status.service == TUN_START_FAILED).then(Instant::now);
 
+        // K5: on boot, if the core is healthy and the persisted intent is takeover, publish the taken-over
+        // state with the boot verify as evidence; otherwise restore once on the first loop tick.
+        let mut live_sampler = LiveSampler::default();
+        let mut boot_restore_pending = false;
+        if boot_intent.as_ref().is_some_and(|i| i.word() == "takeover") {
+            if status.health {
+                let stamp = local_stamp();
+                status.takeover.set_state(TakeoverState::TakenOver, &stamp);
+                status.takeover.verify = "ok".to_string();
+                status.takeover.verify_at = stamp.clone();
+                status.takeover.reason.clear();
+                status.takeover.step(format!("boot-restore: verify ok · {stamp}"));
+                self.takeover_line(&logs, "enter", &[("source", "boot"), ("result", "restored")]);
+                self.takeover_line(&logs, "result", &[("result", "ok"), ("verify", "ok"), ("source", "boot")]);
+                self.publish(&paths, &mut status, &logs);
+            } else {
+                boot_restore_pending = true;
+            }
+        }
+
         // j4.8 (K3.3/K6.4): the book that carries the two timers and the report the current offer was computed
         // from. The declined devices live **in memory only** — a rejection is "not this time", never a setting:
         // a restart (or the manual 重新申请 entry) is a new chance to ask.
@@ -438,6 +472,7 @@ impl Supervisor {
         let mut kill_skip_log = kill_foreign::SkipLog::default();
 
         let mut next_tick = Instant::now();
+        let mut next_sample = Instant::now();
         loop {
             if stop.load(Ordering::SeqCst) {
                 break;
@@ -486,6 +521,85 @@ impl Supervisor {
                 );
                 last_tun_fail = (status.service == TUN_START_FAILED).then(Instant::now);
                 kill_offer_from = None;
+                // K4: a consented strong-kill already performed the takeover. Reflect its result in the
+                // takeover state so the two entries never disagree; a refusal cancels the pending takeover.
+                if status.takeover.intent == "takeover" {
+                    let stamp = local_stamp();
+                    match status.audit.kill.result.as_str() {
+                        "ok" if status.health => {
+                            status.takeover.set_state(TakeoverState::TakenOver, &stamp);
+                            status.takeover.verify = "ok".to_string();
+                            status.takeover.verify_at = stamp.clone();
+                            status.takeover.reason.clear();
+                            status.takeover.step("kill-gate: approved and taken over");
+                            self.takeover_line(&logs, "result", &[("result", "ok"), ("verify", "ok"), ("source", "kill-approved")]);
+                        }
+                        "refused" if request.decision_word() == "rejected" => {
+                            status.takeover.set_state(TakeoverState::Standby, &stamp);
+                            status.takeover.intent = "release".to_string();
+                            status.takeover.reason = "强杀已拒绝，主动接管取消".to_string();
+                            status.takeover.step("kill-gate: 拒绝，接管取消");
+                            takeover_io::save_intent(&paths, "release", "gui", &stamp);
+                            self.takeover_line(&logs, "result", &[("result", "refused"), ("reason", "kill-declined")]);
+                        }
+                        other if !other.is_empty() => {
+                            status.takeover.set_state(TakeoverState::Standby, &stamp);
+                            status.takeover.intent = "release".to_string();
+                            status.takeover.reason = format!("强杀后接管未完成：{other}");
+                            status.takeover.step(format!("kill-gate: {other}"));
+                            takeover_io::save_intent(&paths, "release", "gui", &stamp);
+                            self.takeover_line(&logs, "result", &[("result", "failed"), ("reason", other)]);
+                        }
+                        _ => {}
+                    }
+                }
+                self.publish(&paths, &mut status, &logs);
+            }
+
+            // 0c. K1/K2: one-shot active takeover/release request. The window only writes the intent;
+            //     heal, spawn, verify, 30 s rollback and release all belong to the service.
+            if let Some(request) = takeover_io::take_request(&paths.takeover_request_file()) {
+                self.handle_takeover(
+                    &paths,
+                    &settings,
+                    active_core,
+                    &mut status,
+                    &logs,
+                    &mut audit,
+                    &mut core,
+                    stop,
+                    &mut tun_baseline,
+                    &mut tun_healed,
+                    &mut ledger,
+                    &request,
+                );
+                last_tun_fail = (status.service == TUN_START_FAILED).then(Instant::now);
+                self.publish(&paths, &mut status, &logs);
+            }
+
+            // 0d. K5: one restore attempt on boot when the persisted intent is takeover.
+            if boot_restore_pending {
+                boot_restore_pending = false;
+                let request = TakeoverIntent {
+                    intent: "takeover".to_string(),
+                    requested_by: "boot".to_string(),
+                    ..Default::default()
+                };
+                self.handle_takeover(
+                    &paths,
+                    &settings,
+                    active_core,
+                    &mut status,
+                    &logs,
+                    &mut audit,
+                    &mut core,
+                    stop,
+                    &mut tun_baseline,
+                    &mut tun_healed,
+                    &mut ledger,
+                    &request,
+                );
+                last_tun_fail = (status.service == TUN_START_FAILED).then(Instant::now);
                 self.publish(&paths, &mut status, &logs);
             }
 
@@ -642,6 +756,7 @@ impl Supervisor {
                             log_offset: core_log_mark,
                             tun_baseline,
                             tun_healed,
+                            budget: None,
                         },
                     );
                 if ready {
@@ -735,6 +850,16 @@ impl Supervisor {
                 }
                 self.publish(&paths, &mut status, &logs);
                 next_tick = Instant::now() + self.cfg.tick;
+            }
+
+            // M5: one real controller beat per second while taken-over; standby publishes no live numbers.
+            if Instant::now() >= next_sample {
+                next_sample = Instant::now() + live::SAMPLE_PERIOD;
+                if status.takeover.taken_over() && status.health && core.is_some() {
+                    live_sampler.sample(&paths, &settings, &mut status, stop);
+                } else {
+                    live_sampler.standby(&mut status);
+                }
             }
 
             sleep_unless_stopped(self.cfg.poll, stop);
@@ -1305,6 +1430,295 @@ impl Supervisor {
         logs.guard(&format!("j4.8 finished: {result} ({note})"));
     }
 
+    // ---- K: active takeover state machine ----------------------------------------------------
+
+    fn takeover_line(&self, logs: &Logs, event: &str, pairs: &[(&str, &str)]) {
+        logs.watcher.write_line(&evidence::line(&format!("takeover-{event}"), pairs)).ok();
+    }
+
+    /// K4: never bypass the strong-kill consent. The gate is the service's own `audit.kill` block — the same
+    /// five-element offer and the same cooling / hourly cap / session refusal the window already shows.
+    fn takeover_kill_gate(&self, status: &StatusSnapshot) -> Option<String> {
+        let kill = &status.audit.kill;
+        if kill.state.is_empty() {
+            return None;
+        }
+        match kill.state.as_str() {
+            "offered" => Some(format!(
+                "强杀申请待点头：{} / {} / {}",
+                kill.device_name, kill.device, kill.evidence
+            )),
+            "skipped" if matches!(
+                kill.skip_reason.as_str(),
+                "cooling" | "capped" | "silenced" | "upstream-down" | "patching"
+            ) =>
+            {
+                Some(format!("强杀门控未放行：{}", kill.skip_reason))
+            }
+            _ => None,
+        }
+    }
+
+    /// Consume one `takeover` or `release` intent, or restore one after restart (`K5`).
+    #[allow(clippy::too_many_arguments)]
+    fn handle_takeover(
+        &self,
+        paths: &AppPaths,
+        settings: &LocalEgressConfig,
+        active_core: CoreKind,
+        status: &mut StatusSnapshot,
+        logs: &Logs,
+        audit: &mut AuditRuntime,
+        core: &mut Option<CoreProcess>,
+        stop: &AtomicBool,
+        tun_baseline: &mut Option<TunnelId>,
+        tun_healed: &mut bool,
+        ledger: &mut Ledger,
+        request: &TakeoverIntent,
+    ) {
+        let word = request.word();
+        if word.is_empty() {
+            return;
+        }
+        let stamp = local_stamp();
+        let started = Instant::now();
+        let by = if request.requested_by.is_empty() { "gui" } else { &request.requested_by };
+        takeover_io::save_intent(paths, word, by, &stamp);
+        status.takeover.intent = word.to_string();
+        status.takeover.requested_by = by.to_string();
+
+        if word == "release" {
+            self.release_takeover(paths, settings, status, logs, audit, core, by, started);
+            return;
+        }
+
+        if status.takeover.taken_over() && status.health {
+            status.takeover.step("already-taken-over");
+            self.takeover_line(logs, "step", &[("step", "already-taken-over"), ("result", "noop")]);
+            self.publish(paths, status, logs);
+            return;
+        }
+
+        if let Some(block) = self.takeover_kill_gate(status) {
+            status.takeover.set_state(TakeoverState::Standby, &stamp);
+            status.takeover.reason = block.clone();
+            status.takeover.step(format!("kill-gate: {block}"));
+            self.takeover_line(
+                logs,
+                "enter",
+                &[("source", by), ("result", "blocked"), ("reason", &block)],
+            );
+            self.publish(paths, status, logs);
+            return;
+        }
+
+        let from = status.takeover.state().unwrap_or(TakeoverState::Standby);
+        let Some(next) = takeover_io::transition(from, TakeoverEvent::Enter) else {
+            logs.guard(&format!("takeover refused: illegal transition from {}", from.as_str()));
+            return;
+        };
+        status.takeover.set_state(next, &stamp);
+        status.takeover.reason.clear();
+        status.takeover.steps.clear();
+        status.takeover.verify.clear();
+        status.takeover.verify_at.clear();
+        status.takeover.elapsed_ms = 0;
+        self.takeover_line(logs, "enter", &[("source", by), ("from", from.as_str())]);
+        self.takeover_line(logs, "step", &[("step", "kill-gate"), ("result", "clear")]);
+        status.takeover.step("kill-gate: clear");
+        self.publish(paths, status, logs);
+
+        let budget = Instant::now() + Duration::from_millis(TAKEOVER_TIMEOUT_MS);
+        let heal = self.heal_before_start(paths, settings, logs, "takeover-enter");
+        *tun_baseline = heal.baseline;
+        *tun_healed = heal.healed;
+        if let Some(reason) = heal.blocked {
+            status.takeover.step("heal: blocked");
+            self.takeover_line(logs, "step", &[("step", "heal"), ("result", "blocked"), ("reason", &reason)]);
+            self.takeover_rollback(paths, status, logs, core, &reason, by, started, false);
+            return;
+        }
+        status.takeover.step("heal: ok");
+        self.takeover_line(logs, "step", &[("step", "heal"), ("result", "ok")]);
+        self.publish(paths, status, logs);
+
+        if Instant::now() >= budget {
+            self.takeover_rollback(paths, status, logs, core, "timeout-30s", by, started, true);
+            return;
+        }
+        if let Some(mut old) = core.take() {
+            old.terminate();
+        }
+        ledger.tun(TunPhase::Starting, "takeover-core-spawn", &logs.watcher);
+        let spawned = self.start_core(paths, status, logs, ledger, active_core);
+        if spawned.is_none() {
+            status.takeover.step("spawn: failed");
+            self.takeover_line(logs, "step", &[("step", "spawn"), ("result", "failed")]);
+            self.takeover_rollback(paths, status, logs, core, "no-core", by, started, false);
+            return;
+        }
+        status.takeover.step("spawn: ok");
+        self.takeover_line(logs, "step", &[("step", "spawn"), ("result", "ok")]);
+        self.publish(paths, status, logs);
+
+        let core_log_mark = core_proc::log_size(paths.root());
+        let ready = self.wait_for_controller_bounded(paths, stop, status, logs, core.as_ref(), Some(budget))
+            && self.verify_core_ready(
+                stop,
+                core,
+                ReadyCheck {
+                    paths,
+                    settings,
+                    status,
+                    logs,
+                    log_offset: core_log_mark,
+                    tun_baseline: tun_baseline.clone(),
+                    tun_healed: *tun_healed,
+                    budget: Some(budget),
+                },
+            );
+        if !ready {
+            let reason = if Instant::now() >= budget {
+                "timeout-30s".to_string()
+            } else if status.last_error.is_empty() {
+                "verify-failed".to_string()
+            } else {
+                status.last_error.clone()
+            };
+            let hit = reason == "timeout-30s";
+            self.takeover_rollback(paths, status, logs, core, &reason, by, started, hit);
+            return;
+        }
+
+        ledger.tun(TunPhase::Healthy, "takeover-verify-ok", &logs.watcher);
+        status.controller = true;
+        status.health = true;
+        status.service = "running".to_string();
+        status.recovery_blocked = false;
+        status.recovery_blocked_reason.clear();
+        let done = local_stamp();
+        status.takeover.set_state(TakeoverState::TakenOver, &done);
+        status.takeover.verify = "ok".to_string();
+        status.takeover.verify_at = done.clone();
+        status.takeover.elapsed_ms = started.elapsed().as_millis() as u64;
+        status.takeover.reason.clear();
+        status.takeover.step(format!("verify: ok · {done}"));
+        self.takeover_line(logs, "step", &[("step", "verify"), ("result", "ok"), ("at", &done)]);
+        self.takeover_line(
+            logs,
+            "result",
+            &[("result", "ok"), ("verify", "ok"), ("elapsed_ms", &status.takeover.elapsed_ms.to_string())],
+        );
+        audit.request_recheck("takeover-enter", &logs.watcher);
+        self.publish(paths, status, logs);
+        logs.guard("takeover finished: controller answered and the TUN adapter is up; a re-check was asked for");
+    }
+
+    /// K2 release: stop the core, clear a leftover adapter of ours, then ask for a fresh audit (U4 default on).
+    fn release_takeover(
+        &self,
+        paths: &AppPaths,
+        settings: &LocalEgressConfig,
+        status: &mut StatusSnapshot,
+        logs: &Logs,
+        audit: &mut AuditRuntime,
+        core: &mut Option<CoreProcess>,
+        by: &str,
+        started: Instant,
+    ) {
+        let stamp = local_stamp();
+        let from = status.takeover.state().unwrap_or(TakeoverState::Standby);
+        let Some(next) = takeover_io::transition(from, TakeoverEvent::Release) else {
+            status.takeover.set_state(TakeoverState::Standby, &stamp);
+            self.publish(paths, status, logs);
+            return;
+        };
+        status.takeover.set_state(next, &stamp);
+        status.takeover.steps.clear();
+        status.takeover.reason.clear();
+        self.takeover_line(logs, "release", &[("source", by), ("from", from.as_str())]);
+        self.publish(paths, status, logs);
+
+        if let Some(mut running) = core.take() {
+            let pid = running.pid();
+            running.terminate();
+            logs.guard(&format!("takeover release: core {pid} terminated"));
+            status.takeover.step(format!("stop: core {pid}"));
+        } else {
+            status.takeover.step("stop: no-core");
+        }
+        self.takeover_line(logs, "step", &[("step", "stop"), ("result", "ok")]);
+        status.mihomo_pid = 0;
+        status.controller = false;
+        status.health = false;
+        status.service = "running".to_string();
+        status.recovery_blocked = false;
+        status.recovery_blocked_reason.clear();
+        self.publish(paths, status, logs);
+
+        let cleared = tun_heal::remove_stale_adapter_detailed(&settings.tun.adapter_name);
+        let clear_word = match cleared.0 {
+            tun_heal::HealOutcome::Removed => "removed",
+            tun_heal::HealOutcome::NotOurs => "none",
+            tun_heal::HealOutcome::Failed(_) => "failed",
+        };
+        status.takeover.step(format!("clear: {clear_word}"));
+        self.takeover_line(logs, "step", &[("step", "clear"), ("result", clear_word)]);
+        let done = local_stamp();
+        status.takeover.set_state(TakeoverState::Standby, &done);
+        status.takeover.intent = "release".to_string();
+        status.takeover.elapsed_ms = started.elapsed().as_millis() as u64;
+        status.takeover.reason.clear();
+        status.takeover.step("recheck: asked");
+        audit.request_recheck("takeover-release", &logs.watcher);
+        self.takeover_line(
+            logs,
+            "result",
+            &[("result", "ok"), ("verify", "released"), ("elapsed_ms", &status.takeover.elapsed_ms.to_string())],
+        );
+        self.publish(paths, status, logs);
+    }
+
+    /// K2 failure / 30 s timeout: stop whatever was spawned, go back to standby, and never pretend success.
+    fn takeover_rollback(
+        &self,
+        paths: &AppPaths,
+        status: &mut StatusSnapshot,
+        logs: &Logs,
+        core: &mut Option<CoreProcess>,
+        reason: &str,
+        by: &str,
+        started: Instant,
+        timeout: bool,
+    ) {
+        if let Some(mut running) = core.take() {
+            running.terminate();
+        }
+        status.mihomo_pid = 0;
+        status.controller = false;
+        status.health = false;
+        let stamp = local_stamp();
+        status.takeover.set_state(TakeoverState::Standby, &stamp);
+        status.takeover.intent = "release".to_string();
+        status.takeover.reason = reason.to_string();
+        status.takeover.verify = if timeout { "timeout-30s".to_string() } else { reason.to_string() };
+        status.takeover.verify_at = stamp.clone();
+        status.takeover.elapsed_ms = started.elapsed().as_millis() as u64;
+        status.takeover.step(format!("rollback: {reason}"));
+        takeover_io::save_intent(paths, "release", by, &stamp);
+        self.takeover_line(logs, "step", &[("step", "rollback"), ("reason", reason)]);
+        self.takeover_line(
+            logs,
+            "result",
+            &[
+                ("result", if timeout { "rolled-back" } else { "failed" }),
+                ("verify", &status.takeover.verify),
+                ("elapsed_ms", &status.takeover.elapsed_ms.to_string()),
+            ],
+        );
+        self.publish(paths, status, logs);
+    }
+
     /// Execute a consented patch (J4) and record the outcome. Never reached without a request file: the
     /// window writes one only from an explicit button, so nothing here runs on its own (J6/U6).
     #[allow(clippy::too_many_arguments)]
@@ -1517,6 +1931,7 @@ impl Supervisor {
                 log_offset: log_mark,
                 tun_baseline: tun_baseline.clone(),
                 tun_healed: *tun_healed,
+                budget: None,
             },
         );
         if !ready {
@@ -1642,6 +2057,7 @@ impl Supervisor {
                     log_offset: log_mark,
                     tun_baseline: tun_baseline.clone(),
                     tun_healed: *tun_healed,
+                    budget: None,
                 },
             );
         if ready {
@@ -1726,6 +2142,7 @@ impl Supervisor {
                     log_offset: log_mark,
                     tun_baseline: tun_baseline.clone(),
                     tun_healed: *tun_healed,
+                    budget: None,
                 },
             );
         status.core_kind = previous.as_str().to_string();
@@ -2102,6 +2519,19 @@ impl Supervisor {
         logs: &Logs,
         core: Option<&CoreProcess>,
     ) -> bool {
+        self.wait_for_controller_bounded(paths, stop, status, logs, core, None)
+    }
+
+    /// Same probe with an explicit K2 budget: `entering` never outlives the 30 s ceiling.
+    fn wait_for_controller_bounded(
+        &self,
+        paths: &AppPaths,
+        stop: &AtomicBool,
+        status: &mut StatusSnapshot,
+        logs: &Logs,
+        core: Option<&CoreProcess>,
+        budget: Option<Instant>,
+    ) -> bool {
         let client = match ControllerClient::load(&paths.controller_file()) {
             Ok(client) => client,
             Err(err) => {
@@ -2109,7 +2539,10 @@ impl Supervisor {
                 return false;
             }
         };
-        let deadline = Instant::now() + self.cfg.liveness_timeout;
+        let mut deadline = Instant::now() + self.cfg.liveness_timeout;
+        if let Some(budget) = budget {
+            deadline = deadline.min(budget);
+        }
         let mut last = String::from("no attempt made");
         while Instant::now() < deadline {
             if stop.load(Ordering::SeqCst) {
@@ -2168,7 +2601,7 @@ impl Supervisor {
         core: &mut Option<CoreProcess>,
         check: ReadyCheck<'_>,
     ) -> bool {
-        let ReadyCheck { paths, settings, status, logs, log_offset, tun_baseline, tun_healed } = check;
+        let ReadyCheck { paths, settings, status, logs, log_offset, tun_baseline, tun_healed, budget } = check;
         // R2/L5: a verifier that stood down must say so and why — a missing line would read as "verified".
         // The expected adapter name is taken from the core that is being verified: mihomo binds the
         // configured `tun.adapter_name` (`Meta` by default), while the fork writes `tun.device-id:
@@ -2206,7 +2639,10 @@ impl Supervisor {
         // Nothing is accepted as healthy before the settle window ends, and the adapter — however healthy it
         // looks — only counts when it is not the one that was already on the machine before the spawn.
         let verified_from = Instant::now();
-        let deadline = Instant::now() + TUN_SETTLE;
+        let mut deadline = Instant::now() + TUN_SETTLE;
+        if let Some(budget) = budget {
+            deadline = deadline.min(budget);
+        }
         let healthy_at = Instant::now() + TUN_LOG_SETTLE;
         let mut last_core_tun: Option<bool> = None;
         loop {
@@ -3140,6 +3576,8 @@ struct ReadyCheck<'a> {
     tun_baseline: Option<TunnelId>,
     /// True when the cleanup confirmed the old adapter's device node is gone; a same-guid adapter is then new.
     tun_healed: bool,
+    /// K2 ceiling for a takeover attempt; a verify that cannot finish before it rolls back.
+    budget: Option<Instant>,
 }
 
 /// Where the running core choice came from. Only a default (fresh install or migrated absent field)
@@ -4156,5 +4594,47 @@ mod tests {
         // An unparseable file yields the default (empty decision), which `handle_kill` records as `refused`.
         let empty = KillRequest::from_json("not json").unwrap_or_default();
         assert_eq!(empty.decision_word(), "");
+    }
+
+    /// K4: active takeover never bypasses the strong-kill consent or its closed gates.
+    #[test]
+    fn k4_takeover_reuses_the_strong_kill_gate_without_bypassing_it() {
+        let sup = Supervisor::new(SupervisorConfig::for_root(std::env::temp_dir()));
+        let mut status = StatusSnapshot::default();
+        assert!(sup.takeover_kill_gate(&status).is_none(), "no offer means no block");
+
+        status.audit.kill.state = "offered".into();
+        status.audit.kill.device_name = "Meta Tunnel".into();
+        status.audit.kill.device = "SWD\\WINTUN\\{meta}".into();
+        status.audit.kill.evidence = "foreign-holder,route-holds-default".into();
+        let block = sup.takeover_kill_gate(&status).expect("must block on an open offer");
+        assert!(block.contains("Meta Tunnel") && block.contains("强杀申请待点头"));
+
+        for word in ["cooling", "capped", "silenced"] {
+            status.audit.kill.state = "skipped".into();
+            status.audit.kill.skip_reason = word.into();
+            let block = sup.takeover_kill_gate(&status).unwrap_or_else(|| panic!("{word} must block"));
+            assert!(block.contains(word));
+        }
+        for word in ["no-leak", "no-foreign-device", "foreign-no-default-route", "restored"] {
+            status.audit.kill.skip_reason = word.into();
+            assert!(sup.takeover_kill_gate(&status).is_none(), "{word} lets takeover proceed");
+        }
+    }
+
+    /// K2/K6: the four takeover log lines are the named evidence contract and the ceiling is 30 s.
+    #[test]
+    fn k2_takeover_log_words_and_timeout_ceiling() {
+        assert_eq!(TAKEOVER_TIMEOUT_MS, 30_000);
+        assert_eq!(live::SAMPLE_PERIOD, Duration::from_secs(1));
+        let mut status = StatusSnapshot::default();
+        status.takeover.set_state(TakeoverState::Entering, "20:00:00");
+        assert!(status.takeover.in_flight());
+        assert_eq!(status.takeover.timeout_ms, TAKEOVER_TIMEOUT_MS);
+        status.takeover.set_state(TakeoverState::Standby, "20:00:32");
+        status.takeover.intent = "takeover".into();
+        status.takeover.reason = "timeout-30s".into();
+        assert!(status.takeover.intent_mismatch());
+        assert_eq!(status.takeover.verify, "");
     }
 }

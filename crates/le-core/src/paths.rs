@@ -94,6 +94,16 @@ impl AppPaths {
     }
 
     /// j4.8: the executed kills, kept for K6's per-device hourly cap and the post-execution cooldown.
+    /// K: one-shot takeover/release request written by the GUI (`data/takeover-request.json`).
+    pub fn takeover_request_file(&self) -> PathBuf {
+        self.data_dir().join("takeover-request.json")
+    }
+
+    /// K5: persisted takeover intent, restored on service restart (`data/takeover-intent.json`).
+    pub fn takeover_intent_file(&self) -> PathBuf {
+        self.data_dir().join("takeover-intent.json")
+    }
+
     pub fn kill_state_file(&self) -> PathBuf {
         self.data_dir().join("kill-state.json")
     }

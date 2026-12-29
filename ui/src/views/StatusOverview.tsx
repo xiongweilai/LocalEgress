@@ -1,8 +1,10 @@
 import type { AdaptersDto, ConfigDto, SnapshotDto } from "../lib/ipc";
-import { egressAdapter, egressPath, formatStamp, statusZoneState, zoneConclusion } from "../lib/derive";
+import { capsuleGold, egressAdapter, egressPath, formatStamp, statusZoneState, zoneConclusion } from "../lib/derive";
 import { useI18n } from "../lib/i18n";
 import type { MessageKey } from "../lib/i18n";
 import { Dot, GhostButton, SectionLabel, Tag } from "../components/Primitives";
+import { TakeoverControl } from "../components/TakeoverControl";
+import { LiveOverview } from "../components/LiveOverview";
 
 /**
  * G5 step one — 状态总览 (home). Answers only "现在安不安全".
@@ -20,6 +22,8 @@ export function StatusOverview({
   checking,
   onOpenChecklist,
   onOpenDiagnostics,
+  onTakeover,
+  takeoverBusy,
 }: {
   snapshot: SnapshotDto | null;
   adapters: AdaptersDto | null;
@@ -28,12 +32,16 @@ export function StatusOverview({
   checking: boolean;
   onOpenChecklist: () => void;
   onOpenDiagnostics: () => void;
+  onTakeover: (intent: "takeover" | "release") => void;
+  takeoverBusy: boolean;
 }) {
   const { t } = useI18n();
   const status = snapshot?.status ?? null;
   const present = snapshot?.statusPresent ?? false;
   const audit = status?.audit ?? null;
   const zone = statusZoneState(status);
+  const gold = capsuleGold(status);
+  const capsuleKey = zone.key === "safe" && !gold ? "partial" : zone.key;
   const conclusion = present ? zoneConclusion(status, t) : null;
   const report = audit?.last ?? null;
   const preset = config?.rulesPreset || status?.preset || "";
@@ -52,12 +60,17 @@ export function StatusOverview({
 
         {/* 五态大胶囊；金色只给真通过（statusZoneState.gold / auditGold）。 */}
         <div className="relative mt-[18px] flex justify-center">
-          <div className={`gilded-btn zone-${zone.key}`}>
+          <div className={`gilded-btn zone-${capsuleKey}`} data-capsule={capsuleKey}>
             <div className="gilded-core">
               <span className="rdot" />
               <span className="gilded-text">{t(`zone.capsule.${zone.key}` as MessageKey)}</span>
             </div>
           </div>
+        </div>
+
+        {/* K1/K2: one active-takeover entry, same status source as Relay Center. */}
+        <div className="mt-3 flex justify-center">
+          <TakeoverControl status={status} onTakeover={onTakeover} busy={takeoverBusy} />
         </div>
 
         <div className="mt-3 flex flex-wrap items-center justify-center gap-2 text-[12px] text-muted">
@@ -91,6 +104,9 @@ export function StatusOverview({
           <GhostButton onClick={onOpenDiagnostics}>{t("zone.openDiagnostics")}</GhostButton>
         </div>
       </section>
+
+      {/* M: only real controller numbers while taken-over; standby shows the explicit no-data sentence. */}
+      <LiveOverview status={status} report={report} />
     </div>
   );
 }

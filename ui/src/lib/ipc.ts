@@ -41,6 +41,8 @@ export interface StatusSnapshot {
   followMessage: string;
   /** The upstream audit — the single source of the check table and the capsule (2.3.0). */
   audit: AuditStatus;
+  takeover: TakeoverStatus;
+  live: LiveData;
 }
 
 export type Verdict = "pass" | "leak" | "untested";
@@ -110,6 +112,56 @@ export interface KillOfferDto {
   skipReason: string;
   restore: boolean;
   candidates: KillCandidateDto[];
+}
+
+/** K: the service-owned takeover state machine published in status.json. */
+export interface TakeoverStatus {
+  /** `standby` | `entering` | `taken-over` | `releasing`. */
+  phase: string;
+  /** Persisted intent: `takeover` | `release` | `""`. */
+  intent: string;
+  since: string;
+  reason: string;
+  steps: string[];
+  elapsedMs: number;
+  verify: string;
+  verifyAt: string;
+  timeoutMs: number;
+  requestedBy: string;
+}
+
+/** M: one real 1 s controller sample; gaps are omitted, never interpolated. */
+export interface LiveSample {
+  time: string;
+  up: number;
+  down: number;
+}
+
+export interface LiveConnection {
+  process: string;
+  destination: string;
+  rule: string;
+  outbound: string;
+}
+
+/** M: real controller data only. `None` means "no reading", never zero and never an estimate. */
+export interface LiveData {
+  source: string;
+  updatedAt: string;
+  ok: boolean;
+  error: string;
+  upBps: number | null;
+  downBps: number | null;
+  active: number | null;
+  rows: LiveConnection[];
+  exitIp: string;
+  exitCountry: string;
+  adapterName: string;
+  adapterIfIndex: number;
+  defaultRouteOwner: string;
+  verifyResult: string;
+  verifyAt: string;
+  samples: LiveSample[];
 }
 
 export interface AuditStatus {
@@ -511,6 +563,9 @@ export const requestPatch = (item: string) => invoke<RecoveryDto>("request_patch
  * this device for this leak again in this session), `restore` (undo the last kill) or `reoffer` (clear this
  * leak's refusals for the session and let the same gate decide again). The window never removes a device itself.
  */
+/** K: active takeover or release intent; the service owns heal, spawn, verify, rollback and re-check. */
+export const requestTakeover = (intent: "takeover" | "release") =>
+  invoke<RecoveryDto>("request_takeover", { intent });
 export const requestKill = (
   decision: "approved" | "rejected" | "restore" | "reoffer",
   device: string,

@@ -7,6 +7,7 @@ import type {
   ConfigDto,
   ProbeId,
   ProbeResult,
+  LiveSample,
   StatusSnapshot,
   Verdict,
 } from "./ipc";
@@ -757,3 +758,91 @@ export function killSkipKey(reason: string): MessageKey {
   return "ck.killSkip.no-foreign-device";
 }
 
+
+// ---- K / M: takeover state and real-data freshness (pure; the view computes no verdict) ----
+
+/** K1: one button, one source. `taken-over` (or `releasing`) offers release; everything else offers takeover. */
+export function takeoverIntent(status: StatusSnapshot | null | undefined): "takeover" | "release" {
+  const phase = status?.takeover?.phase ?? "standby";
+  return phase === "taken-over" || phase === "releasing" ? "release" : "takeover";
+}
+
+/** K2: a click while entering or releasing is refused; no second request can race the state machine. */
+export function takeoverBusy(status: StatusSnapshot | null | undefined): boolean {
+  const phase = status?.takeover?.phase ?? "";
+  return phase === "entering" || phase === "releasing";
+}
+
+/** K5: intent says takeover while reality is standby — the window names the reason verbatim. */
+export function takeoverMismatchText(status: StatusSnapshot | null | undefined): string {
+  const takeover = status?.takeover;
+  if (!takeover || takeover.intent !== "takeover" || takeover.phase !== "standby") return "";
+  return `意图接管·实际待机：${takeover.reason || "原因未记录"}`;
+}
+
+/** M3: adapter + ifIndex, default-route ownership and a real verify `ok` must all agree. */
+export function takeoverEvidenceOk(status: StatusSnapshot | null | undefined): boolean {
+  const live = status?.live;
+  if (!live || status?.takeover?.phase !== "taken-over") return false;
+  return (
+    live.adapterName.length > 0 &&
+    live.adapterIfIndex > 0 &&
+    live.defaultRouteOwner.endsWith("· our tunnel") &&
+    live.verifyResult === "ok"
+  );
+}
+
+/** Seconds since `HH:MM:SS` on the same machine clock. `NaN` when absent or unparsable. */
+function secondsSinceStamp(stamp: string, now: Date): number {
+  const match = /^(\d{2}):(\d{2}):(\d{2})$/.exec(stamp.trim());
+  if (!match) return Number.NaN;
+  const at = Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]);
+  const current = now.getHours() * 3600 + now.getMinutes() * 60 + now.getSeconds();
+  let diff = current - at;
+  if (diff < -43200) diff += 86400; // midnight wrap
+  return diff;
+}
+
+export type LiveFreshness = "fresh" | "stale" | "unavailable";
+
+/** M2: no reading, or older than 5 s, never poses as fresh controller data. */
+export function liveFreshness(status: StatusSnapshot | null | undefined, now: Date = new Date()): LiveFreshness {
+  const live = status?.live;
+  if (!live || !live.ok || status?.takeover?.phase !== "taken-over" || !live.updatedAt) return "unavailable";
+  const age = secondsSinceStamp(live.updatedAt, now);
+  if (Number.isNaN(age) || age > 5) return "stale";
+  return "fresh";
+}
+
+/** M4: split the 60 s sample list at real gaps — a missing beat stays blank, never interpolated. */
+export function curveSegments(samples: LiveSample[], maxGapSeconds = 3): LiveSample[][] {
+  const segments: LiveSample[][] = [];
+  let current: LiveSample[] = [];
+  let previous: number | null = null;
+  for (const sample of samples) {
+    const at = secondsOf(sample.time);
+    const gap = previous === null || Number.isNaN(at) ? 0 : at - previous;
+    if (current.length > 0 && (!Number.isFinite(gap) || gap <= 0 || gap > maxGapSeconds)) {
+      segments.push(current);
+      current = [];
+    }
+    current.push(sample);
+    if (Number.isFinite(at)) previous = at;
+  }
+  if (current.length > 0) segments.push(current);
+  return segments;
+}
+
+function secondsOf(stamp: string): number {
+  const parts = stamp.split(":").map(Number);
+  if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return Number.NaN;
+  return parts[0] * 3600 + parts[1] * 60 + parts[2];
+}
+
+/** K2 capsule: a taken-over capsule can only be gold when the M3 chain agrees; any mismatch degrades it. */
+export function capsuleGold(status: StatusSnapshot | null | undefined): boolean {
+  const base = statusZoneState(status).gold;
+  if (!base) return false;
+  if (status?.takeover?.phase === "taken-over") return takeoverEvidenceOk(status);
+  return true;
+}

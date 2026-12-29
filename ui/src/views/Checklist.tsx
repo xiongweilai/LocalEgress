@@ -1,4 +1,5 @@
-import type { ProbeId, ProbeResult, SnapshotDto } from "../lib/ipc";
+import type { ConfigDto, ProbeId, ProbeResult, SnapshotDto } from "../lib/ipc";
+import type { RepairAction } from "../lib/repair";
 import {
   auditRows,
   auditTierText,
@@ -11,6 +12,7 @@ import {
 import { useI18n } from "../lib/i18n";
 import type { MessageKey } from "../lib/i18n";
 import { Dot, GhostButton, SectionLabel, Tag } from "../components/Primitives";
+import { RepairCard } from "../components/RepairCard";
 
 /**
  * G5 step one — 检查表. Answers only "漏在哪".
@@ -22,13 +24,22 @@ import { Dot, GhostButton, SectionLabel, Tag } from "../components/Primitives";
  */
 export function Checklist({
   snapshot,
+  config,
   onOpenDiagnostics,
+  onRepairAction,
+  onRecheck,
+  busy,
 }: {
   snapshot: SnapshotDto | null;
+  config: ConfigDto | null;
   onOpenDiagnostics: () => void;
+  onRepairAction: (action: RepairAction) => void;
+  onRecheck: () => void;
+  busy: boolean;
 }) {
   const { t } = useI18n();
-  const audit = snapshot?.status?.audit ?? null;
+  const status = snapshot?.status ?? null;
+  const audit = status?.audit ?? null;
   const report = audit?.last ?? null;
   const rows = auditRows(report);
   const probes = new Map<ProbeId, ProbeResult>((report?.probes ?? []).map((probe) => [probe.probe, probe]));
@@ -55,6 +66,29 @@ export function Checklist({
         ) : (
           <div className="px-2 pb-1 text-[12px] text-faint">{t("audit.noResult")}</div>
         )}
+
+        {audit?.kill?.state === "offered" ? (
+          <RepairCard
+            probe="foreign"
+            status={status}
+            config={config}
+            known={false}
+            onAction={onRepairAction}
+            onRecheck={onRecheck}
+            busy={busy}
+          />
+        ) : null}
+        {report?.tier === "upstream-down" ? (
+          <RepairCard
+            probe="upstream"
+            status={status}
+            config={config}
+            known={false}
+            onAction={onRepairAction}
+            onRecheck={onRecheck}
+            busy={busy}
+          />
+        ) : null}
 
         <div className="border-t border-[var(--stroke)] pt-1">
           {rows.map((row) => {
@@ -89,6 +123,17 @@ export function Checklist({
                   {formatMillis(row.millis)}
                   {row.path !== "none" ? ` · ${t(`audit.path.${row.path}` as MessageKey)}` : ""}
                 </span>
+                {probe?.verdict === "leak" ? (
+                  <RepairCard
+                    probe={row.id}
+                    status={status}
+                    config={config}
+                    known={Boolean(known)}
+                    onAction={onRepairAction}
+                    onRecheck={onRecheck}
+                    busy={busy}
+                  />
+                ) : null}
               </div>
             );
           })}
