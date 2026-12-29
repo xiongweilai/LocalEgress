@@ -1490,10 +1490,15 @@ impl Supervisor {
     ) -> bool {
         let ReadyCheck { paths, settings, status, logs, log_offset, tun_baseline, tun_healed } = check;
         // R2/L5: a verifier that stood down must say so and why — a missing line would read as "verified".
+        // The expected adapter name is taken from the core that is being verified: mihomo binds the
+        // configured `tun.adapter_name` (`Meta` by default), while the fork writes `tun.device-id:
+        // LocalEgress-TUN` in its translated YAML and never creates an adapter called `Meta`. Searching
+        // for the wrong core's name can only report a healthy tunnel as absent (or a leftover as serving).
+        let tun_name = expected_tun_adapter_name(settings);
+        let core_name = settings.core.as_str();
         let note = |result: &str, pairs: &[(&str, &str)]| {
-            let mut all: Vec<(&str, &str)> = vec![("result", result)];
-            all.extend_from_slice(pairs);
-            logs.watcher.write_line(&evidence::line("verify", &all)).ok();
+            let line = verify_evidence_line(core_name, &tun_name, result, pairs);
+            logs.watcher.write_line(&line).ok();
         };
         // A hermetic run spawns a stub core: it will never build the tunnel, and the adapter already on the
         // machine belongs to whatever real service is installed. Both rules are about the shipped core.
@@ -1506,7 +1511,6 @@ impl Supervisor {
         // here short-circuited this whole check on every install that never wrote the field — the core was
         // declared healthy within a second of answering 9090, one second before mihomo logged its TUN error.
         // The runtime flag is the only honest answer to "is the tunnel expected right now".
-        let tun_name = settings.tun.adapter_name.trim().to_string();
         if !tun_check_applies(status.hotspot_compat, settings.tun.enabled, &tun_name) {
             let reason = if status.hotspot_compat {
                 "hotspot-yielding"
@@ -2565,6 +2569,31 @@ fn tun_error_line(paths: &AppPaths, log_offset: u64) -> Option<String> {
         .find(|line| TUN_START_ERROR_MARKERS.iter().any(|marker| line.contains(marker)))
 }
 
+/// The adapter name the current core is expected to create.
+///
+/// mihomo renders `tun.interface-name` from the app config (`Meta` by default, or a user-chosen name);
+/// the fork translation always overwrites that key with `tun.device-id: LocalEgress-TUN`. Verification
+/// therefore cannot use one fixed name for both cores.
+fn expected_tun_adapter_name(settings: &LocalEgressConfig) -> String {
+    match settings.core {
+        CoreKind::Mihomo => settings.tun.adapter_name.trim().to_string(),
+        CoreKind::ClashRs => clashrs::FORK_TUN_DEVICE_ID.to_string(),
+    }
+}
+
+/// One `verify` evidence line, with the core and the expected adapter name ahead of the detail pairs so
+/// every reader can see which adapter this core was actually checked against.
+fn verify_evidence_line(
+    core: &str,
+    tun_name: &str,
+    result: &str,
+    pairs: &[(&str, &str)],
+) -> String {
+    let mut all: Vec<(&str, &str)> = vec![("result", result), ("core", core), ("name", tun_name)];
+    all.extend_from_slice(pairs);
+    evidence::line("verify", &all)
+}
+
 /// Whether the tunnel check applies at all to this start.
 ///
 /// The only way to skip it is **the runtime** hotspot-compat flag — the one that means "the phone owns the
@@ -2757,6 +2786,63 @@ mod tests {
         assert!(!tun_check_applies(true, true, "Meta"));
         assert!(!tun_check_applies(false, false, "Meta"));
         assert!(!tun_check_applies(false, true, "   "));
+    }
+
+    #[test]
+    fn verify_expects_the_adapter_name_of_the_core_it_is_checking() {
+        // mihomo: the configured tun.adapter_name, which ships as Meta.
+        let mut cfg = LocalEgressConfig::default();
+        assert_eq!(cfg.core, CoreKind::Mihomo);
+        assert_eq!(expected_tun_adapter_name(&cfg), "Meta");
+        // mihomo still follows a user-chosen adapter name rendered into its YAML.
+        cfg.tun.adapter_name = "MyTun".to_string();
+        assert_eq!(expected_tun_adapter_name(&cfg), "MyTun");
+        // fork: always LocalEgress-TUN, whatever tun.adapter_name the app config still carries.
+        cfg.tun.adapter_name = "Meta".to_string();
+        cfg.core = CoreKind::ClashRs;
+        assert_eq!(expected_tun_adapter_name(&cfg), "LocalEgress-TUN");
+    }
+
+    #[test]
+    fn verify_evidence_names_the_core_and_the_expected_adapter() {
+        let mut cfg = LocalEgressConfig::default();
+        let line = verify_evidence_line(
+            cfg.core.as_str(),
+            &expected_tun_adapter_name(&cfg),
+            "ok",
+            &[("core-tun", "true"), ("adapter", "if35"), ("baseline", "none"), ("healed", "0")],
+        );
+        assert_eq!(
+            line,
+            "verify result=ok core=mihomo name=Meta core-tun=true adapter=if35 baseline=none healed=0"
+        );
+        println!("SAMPLE {line}");
+
+        cfg.core = CoreKind::ClashRs;
+        let line = verify_evidence_line(
+            cfg.core.as_str(),
+            &expected_tun_adapter_name(&cfg),
+            "ok",
+            &[("core-tun", "true"), ("adapter", "if42"), ("baseline", "none"), ("healed", "0")],
+        );
+        assert_eq!(
+            line,
+            "verify result=ok core=clash-rs name=LocalEgress-TUN core-tun=true adapter=if42 baseline=none healed=0"
+        );
+        println!("SAMPLE {line}");
+
+        // A fork that has not created its adapter is reported against LocalEgress-TUN, not Meta.
+        let line = verify_evidence_line(
+            cfg.core.as_str(),
+            &expected_tun_adapter_name(&cfg),
+            "failed",
+            &[("reason", "not-serving"), ("adapter", "absent")],
+        );
+        assert_eq!(
+            line,
+            "verify result=failed core=clash-rs name=LocalEgress-TUN reason=not-serving adapter=absent"
+        );
+        println!("SAMPLE {line}");
     }
 
     fn tunnel(guid: &str, if_index: u32) -> TunnelId {

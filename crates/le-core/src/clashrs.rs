@@ -31,6 +31,12 @@ pub const FORK_FAKE_IP_RANGE: &str = "100.99.0.1/16";
 pub const FORK_FAKE_IP_RANGE6: &str = "fd99:1234::1/64";
 pub const FORK_TUN_GATEWAY_V6: &str = "fd99:1234::1/64";
 
+/// The adapter name the fork core creates for its TUN (`tun.device-id`).
+///
+/// The fork translation writes this unconditionally: the app-level `tun.adapter_name` stays `Meta`
+/// for mihomo's rendered config, but `LocalEgress-Engine` never binds an adapter called `Meta`.
+pub const FORK_TUN_DEVICE_ID: &str = "LocalEgress-TUN";
+
 /// Translation outcome. `warnings` is the complete list of things that changed or could not be
 /// expressed; the caller logs each line and puts it in the delivery report.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,7 +100,7 @@ pub fn translate(mihomo_yaml: &str) -> Translated {
             if let Some(rest) = trimmed.strip_prefix("interface-name:") {
                 let value = rest.trim();
                 // F3: never expose the `Meta` / upstream adapter name to the OS.
-                let fork_device_id = "\"LocalEgress-TUN\"";
+                let fork_device_id = format!("\"{FORK_TUN_DEVICE_ID}\"");
                 out.push(format!("  device-id: {fork_device_id}"));
                 tun_device_id_present = true;
                 warnings.push(format!(
@@ -189,8 +195,9 @@ pub fn translate(mihomo_yaml: &str) -> Translated {
 
     if !tun_device_id_present {
         warnings.push(
-            "no tun.interface-name was present; fork core will use its default device-id LocalEgress-TUN"
-                .to_string(),
+            format!(
+                "no tun.interface-name was present; fork core will use its default device-id {FORK_TUN_DEVICE_ID}"
+            ),
         );
     }
 
@@ -328,7 +335,7 @@ mod tests {
             let _ = std::fs::write(path, &translated.yaml);
         }
         assert!(check(&translated.yaml).is_empty(), "{:?}", check(&translated.yaml));
-        assert!(translated.yaml.contains("  device-id: \"LocalEgress-TUN\""));
+        assert!(translated.yaml.contains(&format!("  device-id: \"{FORK_TUN_DEVICE_ID}\"")));
         assert!(!translated.yaml.contains("  interface-name: \"Meta\""));
         assert!(!translated.yaml.contains("198.18.0.1/16"));
         assert!(translated.yaml.contains("  fake-ip-range: 100.99.0.1/16"));

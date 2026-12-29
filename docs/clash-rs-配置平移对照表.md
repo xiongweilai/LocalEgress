@@ -110,3 +110,14 @@
 | `160.79.104.10` | pass | pass |
 
 真机样测原文见 `evidence/fork/p7-dns-sample.txt`（`dns.listen 127.0.0.1:1053`，UDP DNS 原始报文十六进制 + 解码 A/AAAA），复核演算见 `p7-verdict-crosscheck.txt`；PATCH 400 原文见 `p7-patch-tun-400.txt`。样测与 F5 同批验：**本批只采集样测原文，F5 真机六步与七探针整批未跑**，详见 `交付报告-P7整改.md`。
+
+## 7. verify 网卡名按当前核心期望判定
+
+`verify_core_ready` 不再用单一网卡名检查隧道，而是由 `expected_tun_adapter_name(settings)` 按当前核心（`settings.core`，切换时取目标配置、回滚时取恢复配置）给出：
+
+| 当前核心 | 期望网卡名 | 依据 |
+| --- | --- | --- |
+| `mihomo` | `tun.adapter_name.trim()`，出厂默认 `Meta` | 渲染进 mihomo YAML 的 `tun.interface-name` |
+| `clash-rs` | `LocalEgress-TUN`（`clashrs::FORK_TUN_DEVICE_ID`） | 翻译层固定写入 `tun.device-id`，fork 不创建 `Meta` |
+
+`verify` 证据行在 `result=` 后固定带 `core=` 与 `name=`，样测原文见 `evidence/fork/verify-adapter-name-sample.txt`。
