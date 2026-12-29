@@ -1,4 +1,6 @@
-# clash-rs 0.14.1 配置平移对照表（N2 / N3.3 / N3.4）
+# clash-rs 0.14.1 / fork 态配置平移对照表（N2 / N3.3 / N3.4 / B 案 F4）
+
+> B 案 fork 态：`core-src` 本地分支 `localegress-fork` 已补 `/configs tun` 自答（F1）、`/traffic` 与 `/logs`（F2）、指纹默认值（F3）与只读治理端点（F4）。下文 §1–§4 为 A 案原样核实测基线，§5 为 fork 态逐条差异。
 
 判定方法（真机非特权可执行的部分，证据见 `D:\LocalEgress-clashrs-test\evidence\`）：
 - `clash-rs.exe -t --strict-config -f <yaml>`：严格拒绝未知字段；
@@ -67,3 +69,23 @@
 | 路由表 / WFP 规则 | mihomo auto-route + strict-route | clash-rs `auto-route` + Windows WFP（严格路由时） | 真机未测 |
 
 本包不提前改指纹充进度；上表作为 B 案 fork 改动清单的输入。
+
+## 5. fork 态差异逐条解释（F4）
+
+| 项 | A 案原样（v0.14.1 / 04a85af） | B 案 fork 态（localegress-fork） | 差异来源与判读 |
+| --- | --- | --- | --- |
+| `dns.fake-ip-range` | `198.18.0.1/16` | `100.99.0.1/16`（翻译层改写 + 核心默认同步改） | F3：离开 `198.18.0.0/15` 指纹段；**差异登记**：Local `audit.rs` P7 仍以 `198.18.0.0/15` 判假地址，按铁律 5 未改探针判定，待未来拍板 |
+| `dns.fake-ip-range6` | 默认空 | `fd99:1234::1/64`（翻译层补写 + 核心默认同步改） | F3：v6 假地址段一并换；与 `tun.gateway-v6` 同段 |
+| `tun.gateway-v6`（`ipv6: true`） | 翻译层写 `fd00:1234::1/64` | `fd99:1234::1/64`，与 v6 假地址池对齐 | F3/F4 |
+| `tun.device-id` | 翻译层 `device-id: "Meta"`；核心缺省 `utun1989` | `LocalEgress-TUN`（翻译层与核心默认一致） | F3：不带 clash/mihomo/Meta 字样，与 Local 命名一致；真机网卡列表待核 |
+| 进程名 | `clash-rs.exe` | `LocalEgress-Engine.exe`（`le_core::FORK_CORE_EXE`） | F3：不带上游字样；真机进程列表待核 |
+| `GET /configs` | 无 `tun` 对象 | `tun: {"enable":bool,"interface-name":...,"device-id":...,"ipv6":...,"interface-visible":...}` + 顶层 `interface-name` | F1：来自 `oxi-tun` 真实生命周期任务与系统网卡表，非配置请求值；TUN 回滚时 `enable=false` |
+| `PATCH /configs` 带 `tun` | 静默忽略（字段不存在） | `400 Bad Request` 明确报错 | F1：禁止静默吞；热点兼容场景若走此 PATCH 将显式失败，登记为已知限制 |
+| `GET /traffic` | 404（仅 `/ws/traffic`） | `{"up":u64,"down":u64}`；WS Upgrade 转交 `/ws/traffic` | F2：与速率卡同一 `StatisticsManager::now()` 采样 |
+| `GET /logs` | 404（仅 `/ws/logs`） | `LogEvent` JSON 数组（`?level=&limit=`，2000 条环形缓冲）；WS Upgrade 转交 `/ws/logs` | F2：无 mihomo 时间戳字段，登记为未补字段，不伪造 |
+| `GET /version` | `{"version":"0.14.1","meta":false,"commit":"04a85af"}` | `{"version":"0.14.1","commit":"04a85af"}` | F3：保留版本号与 commit 可追溯，去 `meta` 品牌标记 |
+| `GET /` | `{"hello":"clash-rs"}` | `{"hello":"LocalEgress-Engine"}` | F3 |
+| `GET /localegress/governance` | 无 | 只读：`core`、`version`、`commit`、`tun`、`ipv6-takeover`、`dns-resolver-ipv6`、`enhanced-mode`、`fake-ip-filter-count` | F4：仅服务层采集，`status.json` audit 块仍是唯一真相，GUI 不直连 |
+| `find-process-mode` | 翻译层移除并告警 | 不变（补不了，告警保留） | F4：上游无进程查找后端，接受即假报 |
+| `dns.fake-ip-filter-mode` | 翻译层移除并告警 | 不变（补不了，告警保留） | F4：上游内建黑名单语义 |
+| `proxies[].type: http` | 翻译层移除代理与组引用并告警 | 不变（补不了，告警保留） | F4：上游无 HTTP 出站，新增属追功能（铁律 7） |

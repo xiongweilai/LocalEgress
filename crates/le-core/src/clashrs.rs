@@ -1,4 +1,4 @@
-//! Config translation layer: LocalEgress (mihomo) YAML → clash-rs 0.14.1 YAML.
+//! Config translation layer: LocalEgress (mihomo) YAML → forked LocalEgress-Engine YAML.
 //!
 //! The translation starts from [`crate::render::render`] output — it never re-invents the user's rules,
 //! exclusions, DNS policy or controller binding. Only the fields clash-rs cannot accept are rewritten,
@@ -13,10 +13,13 @@
 //!   `tun.{enable,stack,mtu,dns-hijack,auto-route,auto-detect-interface,strict-route,route-exclude-address}`,
 //!   `proxies` (socks5), `proxy-groups` (select/fallback), `rules` (PROCESS-NAME, IP-CIDR, AND,
 //!   DOMAIN-SUFFIX, GEOSITE, GEOIP, MATCH).
-//! * translated: `tun.interface-name` → `tun.device-id`; `ipv6: true` additionally emits
-//!   `tun.gateway-v6` so clash-rs installs an IPv6 TUN gateway and full IPv6 routes.
-//! * unsupported: `find-process-mode`, `dns.fake-ip-filter-mode`, `proxies[].type: http`,
-//!   `/configs -> tun.enable` (controller self-answer), `/traffic`, `/logs`.
+//! * translated: `tun.interface-name` (`Meta`) → `tun.device-id` (`LocalEgress-TUN`, F3);
+//!   `ipv6: true` additionally emits `tun.gateway-v6: "fd99:1234::1/64"` aligned with the
+//!   fork's IPv6 fake-ip pool (F3); `dns.fake-ip-range` moves off `198.18.0.1/16` to
+//!   `100.99.0.1/16` with `dns.fake-ip-range6: "fd99:1234::1/64"` (F3).
+//! * unsupported (kept as explicit warnings, F4): `find-process-mode`,
+//!   `dns.fake-ip-filter-mode`, `proxies[].type: http`.
+//! * fixed in the fork core (F1/F2): `/configs -> tun.enable`, `/traffic`, `/logs`.
 
 /// Translation outcome. `warnings` is the complete list of things that changed or could not be
 /// expressed; the caller logs each line and puts it in the delivery report.
@@ -80,21 +83,42 @@ pub fn translate(mihomo_yaml: &str) -> Translated {
         if in_tun {
             if let Some(rest) = trimmed.strip_prefix("interface-name:") {
                 let value = rest.trim();
-                out.push(format!("  device-id: {value}"));
+                // F3: never expose the `Meta` / upstream adapter name to the OS.
+                let fork_device_id = "\"LocalEgress-TUN\"";
+                out.push(format!("  device-id: {fork_device_id}"));
                 tun_device_id_present = true;
                 warnings.push(format!(
-                    "translated tun.interface-name {value} → tun.device-id {value} \
-                     (clash-rs names its Wintun adapter via device-id, default utun1989)"
+                    "translated tun.interface-name {value} → tun.device-id {fork_device_id} \
+                     (F3: fork default adapter name, never Meta/utun1989)"
                 ));
                 continue;
             }
             if trimmed.starts_with("stack: gvisor") {
                 warnings.push(
-                    "semantic difference tun.stack=gvisor: clash-rs 0.14.1 accepts the key but \
+                    "semantic difference tun.stack=gvisor: the fork core accepts the key but \
                      routes all four stack names through its native smoltcp stack, not mihomo's gVisor"
                         .to_string(),
                 );
             }
+        }
+
+        if section == "dns" && trimmed.starts_with("fake-ip-range:") {
+            out.push("  fake-ip-range: 100.99.0.1/16".to_string());
+            warnings.push(
+                "F3: translated dns.fake-ip-range 198.18.0.1/16 → 100.99.0.1/16 \
+                 (no upstream 198.18 fingerprint; add dns.fake-ip-range6 fd99:1234::1/64)"
+                    .to_string(),
+            );
+            continue;
+        }
+
+        if section == "dns" && trimmed.starts_with("fake-ip-range6:") {
+            out.push("  fake-ip-range6: \"fd99:1234::1/64\"".to_string());
+            warnings.push(
+                "F3: translated dns.fake-ip-range6 → fd99:1234::1/64 (ULA, aligned with tun.gateway-v6)"
+                    .to_string(),
+            );
+            continue;
         }
 
         if section == "dns" && trimmed.starts_with("fake-ip-filter-mode:") {
@@ -135,17 +159,27 @@ pub fn translate(mihomo_yaml: &str) -> Translated {
     // private /64 in the TUN, never a real external prefix.
     if ipv6_enabled && !out.iter().any(|line| line.trim().starts_with("gateway-v6:")) {
         let at = out.iter().rposition(|line| line.trim() == "tun:").unwrap_or(0);
-        out.insert(at + 1, "  gateway-v6: \"fd00:1234::1/64\"".to_string());
+        out.insert(at + 1, "  gateway-v6: \"fd99:1234::1/64\"".to_string());
         warnings.push(
-            "translated ipv6: true → added tun.gateway-v6: fd00:1234::1/64 \
-             (clash-rs requires an explicit TUN IPv6 gateway to carry IPv6 traffic)"
+            "translated ipv6: true → added tun.gateway-v6: fd99:1234::1/64 \
+             (fork requires an explicit TUN IPv6 gateway, aligned with the F3 IPv6 fake-ip pool)"
                 .to_string(),
         );
     }
 
+    if !out.iter().any(|line| line.trim().starts_with("fake-ip-range6:")) {
+        if let Some(at) = out.iter().rposition(|line| line.trim() == "dns:") {
+            out.insert(at + 1, "  fake-ip-range6: \"fd99:1234::1/64\"".to_string());
+            warnings.push(
+                "F3: added dns.fake-ip-range6 fd99:1234::1/64 (ULA fake-ip v6 pool, no 198.18 fingerprint)"
+                    .to_string(),
+            );
+        }
+    }
+
     if !tun_device_id_present {
         warnings.push(
-            "no tun.interface-name was present; clash-rs will use its default device-id utun1989"
+            "no tun.interface-name was present; fork core will use its default device-id LocalEgress-TUN"
                 .to_string(),
         );
     }
@@ -284,8 +318,11 @@ mod tests {
             let _ = std::fs::write(path, &translated.yaml);
         }
         assert!(check(&translated.yaml).is_empty(), "{:?}", check(&translated.yaml));
-        assert!(translated.yaml.contains("  device-id: \"Meta\""));
+        assert!(translated.yaml.contains("  device-id: \"LocalEgress-TUN\""));
         assert!(!translated.yaml.contains("  interface-name: \"Meta\""));
+        assert!(!translated.yaml.contains("198.18.0.1/16"));
+        assert!(translated.yaml.contains("  fake-ip-range: 100.99.0.1/16"));
+        assert!(translated.yaml.contains("  fake-ip-range6: \"fd99:1234::1/64\""));
         assert!(!translated.yaml.contains("find-process-mode:"));
         assert!(!translated.yaml.contains("fake-ip-filter-mode:"));
         // Four translation/omission warnings, all named explicitly.
@@ -296,7 +333,7 @@ mod tests {
         // The four translation concerns survive unchanged.
         for marker in [
             "+.claude.ai",
-            "198.18.0.1/16",
+            "100.99.0.1/16",
             "https://1.1.1.1/dns-query#PROXY",
             "GEOSITE,cn,DIRECT",
             "PROCESS-NAME,",
@@ -311,7 +348,7 @@ mod tests {
         let source = rendered(|cfg| cfg.ip.ipv6 = true);
         let translated = translate(&source);
         assert!(translated.yaml.contains("ipv6: true"));
-        assert!(translated.yaml.contains("  gateway-v6: \"fd00:1234::1/64\""));
+        assert!(translated.yaml.contains("  gateway-v6: \"fd99:1234::1/64\""));
         assert!(translated.warnings.iter().any(|w| w.contains("gateway-v6")));
         assert!(check(&translated.yaml).is_empty());
     }

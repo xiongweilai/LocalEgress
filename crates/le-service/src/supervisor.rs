@@ -2632,16 +2632,16 @@ fn has_shipped_core(paths: &AppPaths) -> bool {
         .iter()
         .any(|kind| paths.core_dir(*kind).join(match kind {
             CoreKind::Mihomo => "mihomo.exe",
-            CoreKind::ClashRs => "clash-rs.exe",
+            CoreKind::ClashRs => le_core::FORK_CORE_EXE,
         }).is_file())
 }
 
-/// Live cores of ours: images under `bin\mihomo\mihomo.exe` or `bin\clash-rs\clash-rs.exe`.
+/// Live cores of ours: images under `bin\mihomo\mihomo.exe` or `bin\clash-rs\LocalEgress-Engine.exe`.
 fn stray_cores(paths: &AppPaths) -> Vec<le_core::journal::ProcessIdentity> {
     let mut out = Vec::new();
     for (dir, image) in [
         (paths.core_dir(CoreKind::Mihomo), "mihomo.exe"),
-        (paths.core_dir(CoreKind::ClashRs), "clash-rs.exe"),
+        (paths.core_dir(CoreKind::ClashRs), le_core::FORK_CORE_EXE),
     ] {
         match pids_under(&dir) {
             Ok(found) => out.extend(found.into_iter().filter(|id| {
@@ -3128,7 +3128,7 @@ mod tests {
             fs::create_dir_all(&dir).expect("dir");
             fs::write(dir.join(match kind {
                 CoreKind::Mihomo => "mihomo.exe",
-                CoreKind::ClashRs => "clash-rs.exe",
+                CoreKind::ClashRs => le_core::FORK_CORE_EXE,
             }), b"stub").expect("binary");
             assert!(has_shipped_core(&paths));
             fs::remove_dir_all(&dir).expect("cleanup");

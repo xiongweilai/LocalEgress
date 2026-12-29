@@ -17,6 +17,10 @@
 //! assert!(!status.recovery_is_blocked());
 //! ```
 
+/// Fork core image name (F3): LocalEgress-owned process identity, no
+/// `clash`/`mihomo`/`Meta` brand string. Lives in `bin\clash-rs\`.
+pub const FORK_CORE_EXE: &str = "LocalEgress-Engine.exe";
+
 pub mod audit;
 pub mod clashrs;
 pub mod config;

@@ -148,7 +148,7 @@ impl CoreSpec {
         };
         let exe = match kind {
             le_core::CoreKind::Mihomo => "mihomo.exe",
-            le_core::CoreKind::ClashRs => "clash-rs.exe",
+            le_core::CoreKind::ClashRs => le_core::FORK_CORE_EXE,
         };
         Self {
             exe: core_dir.join(exe),
@@ -556,7 +556,7 @@ mod tests {
 
         let clash = CoreSpec::for_core(&root, le_core::CoreKind::ClashRs);
         let clash_dir = root.join("bin").join("clash-rs");
-        assert_eq!(clash.exe, clash_dir.join("clash-rs.exe"));
+        assert_eq!(clash.exe, clash_dir.join(le_core::FORK_CORE_EXE));
         assert_eq!(clash.cwd, clash_dir);
         assert_eq!(
             clash.args,
