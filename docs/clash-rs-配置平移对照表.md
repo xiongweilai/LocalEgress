@@ -121,3 +121,17 @@
 | `clash-rs` | `LocalEgress-TUN`（`clashrs::FORK_TUN_DEVICE_ID`） | 翻译层固定写入 `tun.device-id`，fork 不创建 `Meta` |
 
 `verify` 证据行在 `result=` 后固定带 `core=` 与 `name=`，样测原文见 `evidence/fork/verify-adapter-name-sample.txt`。
+
+## 8. G2 fork 隧道带 v6（p2 治理）
+
+真机现状：fork 接管治 p5，p2 仍 leak（本地 /64 回显），隧道未带 v6。翻译层现在无条件为 fork 生成：
+
+| 键 | 值 | 依据 |
+| --- | --- | --- |
+| `tun.gateway-v6` | `fd99:1234::1/64`（`FORK_TUN_GATEWAY_V6`） | fork 的 `TunConfig.gateway_v6`：设置即启用 TUN IPv6；`oxi-tun::all_traffic_routes(gateway_v6.is_some())` 安装 v6 两半默认路由 |
+| `tun.route-address` | `[0.0.0.0/0, "::/0"]`（`FORK_ROUTE_ADDRESS`） | `::/0` 使 IPv6 进入 TUN；IPv4 默认必须并列，否则 `routes()` 会关掉 `route_all` 只剩 v6 路由、IPv4 接管反而丢失 |
+| `dns.fake-ip-range6` | `fd99:1234::1/64` | 与 G1 读到的 fork 假段一致（v4 在前 v6 在后的稳定标签 `100.99.0.0/16,fd99:1234::/64`） |
+
+`check()` 的 `0.0.0.0` 毒路由不变量仅对 `route-address:` 这一行豁免：该键是 fork 的声明式 TUN 路由集，不是系统 `route add` 条目；其余行仍严格禁止 `0.0.0.0`。`p2` 探针代码一行未改（`ipv6_verdict` 保持原口径），切回 mihomo 后 p2 仍是已知 leak，不靠改探针凑绿。上游/系统不支持 v6 时 p2 的 echo 源不可达 → `untested` + `no-echo-source`，不假 pass。
+
+风险登记：v6 全栈可能影响局域网/Tailscale 路由；冲突如实报并回滚（回滚到 `ip.ipv6=false` 的配置或切回 mihomo 核）。真机 p2 判定与两态 compat 复核需管理员会话，本批只给配置、严格校验与 DNS 样测原文。

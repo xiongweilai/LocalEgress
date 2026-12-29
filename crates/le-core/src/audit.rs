@@ -675,6 +675,9 @@ pub fn fake_ip_pool_from_core_yaml(core: crate::config::CoreKind, yaml: &str) ->
             })
             .collect();
     }
+    // G2: keep the evidence label in family order (IPv4, then IPv6) whatever order the generated
+    // config declared the ranges in. Only the presentation is normalised; the pool itself is the same.
+    ranges.sort_by_key(|range| range.contains(':'));
     let pool = FakeIpPool::from_cidrs(ranges);
     (!pool.is_empty()).then_some(pool)
 }

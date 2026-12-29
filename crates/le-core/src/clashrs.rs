@@ -37,6 +37,12 @@ pub const FORK_TUN_GATEWAY_V6: &str = "fd99:1234::1/64";
 /// for mihomo's rendered config, but `LocalEgress-Engine` never binds an adapter called `Meta`.
 pub const FORK_TUN_DEVICE_ID: &str = "LocalEgress-TUN";
 
+/// G2: the TUN route set the fork starts with. `route-address ::/0` is what makes the fork's
+/// Windows route/WFP layer carry IPv6, and the IPv4 default is kept beside it so adding the v6
+/// prefix never quietly drops the IPv4 takeover. Both are declarative TUN routes, not system
+/// `route add` entries; the poison-route rule in `check()` exempts this one line.
+pub const FORK_ROUTE_ADDRESS: &str = "[0.0.0.0/0, \"::/0\"]";
+
 /// Translation outcome. `warnings` is the complete list of things that changed or could not be
 /// expressed; the caller logs each line and puts it in the delivery report.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,17 +176,26 @@ pub fn translate(mihomo_yaml: &str) -> Translated {
         out.push(line.to_string());
     }
 
-    // clash-rs only creates an IPv6 TUN gateway when `tun.gateway-v6` is present; without it the
-    // Windows filter policy blocks off-TUN IPv6 and a v6 leak (p2) cannot be治. The address is a
-    // private /64 in the TUN, never a real external prefix.
-    if ipv6_enabled && !out.iter().any(|line| line.trim().starts_with("gateway-v6:")) {
+    // G2: the fork TUN always carries IPv6, even when the app-level `ip.ipv6` is false. Without an
+    // explicit `tun.gateway-v6` the Windows filter policy blocks off-TUN IPv6 and p2 cannot be治;
+    // `route-address ::/0` installs the v6 halves of the default route while the IPv4 default
+    // beside it keeps the IPv4 takeover intact. The gateway is a private ULA /64 in the TUN and is
+    // the same segment G1 reads as the fork's fake-ip6 pool.
+    let tun_at = out.iter().rposition(|line| line.trim() == "tun:").unwrap_or(0);
+    if !out.iter().any(|line| line.trim().starts_with("gateway-v6:")) {
+        out.insert(tun_at + 1, format!("  gateway-v6: \"{}\"", FORK_TUN_GATEWAY_V6));
+        warnings.push(format!(
+            "G2: added tun.gateway-v6: {FORK_TUN_GATEWAY_V6} (fork TUN IPv6 gateway, aligned with \
+             dns.fake-ip-range6; app-level ipv6={ipv6_enabled} is left as configured)"
+        ));
+    }
+    if !out.iter().any(|line| line.trim().starts_with("route-address:")) {
         let at = out.iter().rposition(|line| line.trim() == "tun:").unwrap_or(0);
-        out.insert(at + 1, format!("  gateway-v6: \"{}\"", FORK_TUN_GATEWAY_V6));
-        warnings.push(
-            "translated ipv6: true → added tun.gateway-v6: fd99:1234::1/64 \
-             (fork requires an explicit TUN IPv6 gateway, aligned with the F3 IPv6 fake-ip pool)"
-                .to_string(),
-        );
+        out.insert(at + 1, format!("  route-address: {FORK_ROUTE_ADDRESS}"));
+        warnings.push(format!(
+            "G2: added tun.route-address: {FORK_ROUTE_ADDRESS} (::/0 carries IPv6 into the TUN; \
+             0.0.0.0/0 keeps the IPv4 takeover; risk: v6 full-stack may affect LAN/Tailscale routes)"
+        ));
     }
 
     if !out.iter().any(|line| line.trim().starts_with("fake-ip-range6:")) {
@@ -250,11 +265,27 @@ pub fn check(yaml: &str) -> Vec<String> {
     if !yaml.ends_with('\n') {
         violations.push("file must end with a newline".to_string());
     }
+    // G2: `tun.route-address` is the fork's declarative TUN route set, not a `route add` entry.
+    // Its IPv4 default is needed so adding ::/0 does not drop the IPv4 takeover.
     if let Some(line) = lines.iter().find(|line| {
-        line.split(|c: char| !(c.is_ascii_digit() || c == '.'))
-            .any(|token| token == "0.0.0.0")
+        !line.trim_start().starts_with("route-address:")
+            && line
+                .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+                .any(|token| token == "0.0.0.0")
     }) {
         violations.push(format!("0.0.0.0 must never appear: {}", line.trim()));
+    }
+    let gateway_v6 = lines.iter().filter(|line| line.trim().starts_with("gateway-v6:")).count();
+    if gateway_v6 != 1 {
+        violations.push(format!("tun.gateway-v6 must appear exactly once, found {gateway_v6}"));
+    }
+    let route_address = lines.iter().filter(|line| line.trim().starts_with("route-address:")).count();
+    if route_address != 1 {
+        violations.push(format!("tun.route-address must appear exactly once, found {route_address}"));
+    } else if let Some(line) = lines.iter().find(|line| line.trim().starts_with("route-address:")) {
+        if !line.contains("::/0") {
+            violations.push("tun.route-address must contain ::/0 for G2".to_string());
+        }
     }
     let controllers: Vec<&&str> =
         lines.iter().filter(|line| line.starts_with("external-controller:")).collect();
@@ -368,6 +399,39 @@ mod tests {
         assert!(translated.yaml.contains("  gateway-v6: \"fd99:1234::1/64\""));
         assert!(translated.warnings.iter().any(|w| w.contains("gateway-v6")));
         assert!(check(&translated.yaml).is_empty());
+    }
+
+    #[test]
+    fn g2_fork_tunnel_carries_ipv6_even_when_app_ipv6_is_off() {
+        let source = rendered(|_| {});
+        assert!(source.contains("ipv6: false"), "the app config really leaves IPv6 off");
+        let translated = translate(&source);
+        // G2: TUN v6 does not depend on the app-level network-v6 claim.
+        assert!(translated.yaml.contains("ipv6: false"));
+        assert!(translated.yaml.contains(&format!("  gateway-v6: \"{FORK_TUN_GATEWAY_V6}\"")));
+        assert!(translated.yaml.contains(&format!("  route-address: {FORK_ROUTE_ADDRESS}")));
+        assert!(translated.yaml.contains("::/0"), "IPv6 default route is declared");
+        assert!(translated.yaml.contains("0.0.0.0/0"), "IPv4 takeover is not dropped");
+        assert!(translated.yaml.contains("  fake-ip-range6: \"fd99:1234::1/64\""));
+        assert!(translated.warnings.iter().any(|w| w.contains("G2: added tun.gateway-v6")));
+        assert!(translated.warnings.iter().any(|w| w.contains("G2: added tun.route-address")));
+        assert!(check(&translated.yaml).is_empty(), "{:?}", check(&translated.yaml));
+        // G1 reads this very segment as the fork's pool, so the two must not drift.
+        assert_eq!(
+            crate::audit::fake_ip_pool_from_core_yaml(
+                crate::config::CoreKind::ClashRs,
+                &translated.yaml
+            )
+            .unwrap()
+            .label(),
+            "100.99.0.0/16,fd99:1234::/64"
+        );
+        let tun = translated.yaml.split("tun:\n").nth(1).unwrap().split("\n\n").next().unwrap();
+        println!("G2_TUN_SECTION_BEGIN");
+        for line in tun.lines() {
+            println!("G2_TUN {line}");
+        }
+        println!("G2_TUN_SECTION_END");
     }
 
     #[test]
