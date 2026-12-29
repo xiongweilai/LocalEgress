@@ -3,6 +3,8 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { ConfirmDialog } from "./components/Confirm";
 import type { ConfirmRequest } from "./components/Confirm";
 import { TopNav, NAV_ITEMS } from "./components/TopNav";
+import { ZoneNav, ZONES } from "./components/ZoneNav";
+import type { ZoneId } from "./components/ZoneNav";
 import type { ViewId } from "./components/TopNav";
 import { TitleBar } from "./components/TitleBar";
 import { AmbientCanvas } from "./components/AmbientCanvas";
@@ -20,6 +22,8 @@ import type {
 } from "./lib/ipc";
 import { Adapters } from "./views/Adapters";
 import { Checks } from "./views/Checks";
+import { Checklist } from "./views/Checklist";
+import { StatusOverview } from "./views/StatusOverview";
 import { Connections } from "./views/Connections";
 import { Overview } from "./views/Overview";
 import { Quality } from "./views/Quality";
@@ -69,6 +73,12 @@ export function feedbackOf(report: WriteReportDto, t: Translate): Feedback {
 export default function App() {
   const { t } = useI18n();
   const [view, setView] = useState<ViewId>("overview");
+  // G5 step one: five-zone layout with a one-step rollback to the previous (legacy) layout.
+  const [layout, setLayout] = useState<"zones" | "legacy">("zones");
+  const [zone, setZone] = useState<ZoneId>("status");
+  /** The old check area, now a diagnostics subpage of the zone layout. */
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const [checkBusy, setCheckBusy] = useState(false);
   const [diag, setDiag] = useState<DiagDto | null>(null);
   const [diagError, setDiagError] = useState("");
   const [exporting, setExporting] = useState(false);
@@ -170,6 +180,19 @@ export default function App() {
       setFeedback({ tone: "bad", text: ipc.errorText(err) });
     } finally {
       setProbing(false);
+    }
+  }, []);
+
+  /** G5 "立即检查": ask the service for a fresh report; the audit block in status.json stays the truth. */
+  const onCheckNow = useCallback(async () => {
+    setCheckBusy(true);
+    try {
+      await ipc.requestAudit();
+      setEpoch((value) => value + 1);
+    } catch (err) {
+      setFeedback({ tone: "bad", text: ipc.errorText(err) });
+    } finally {
+      setCheckBusy(false);
     }
   }, []);
 
@@ -396,6 +419,7 @@ export default function App() {
     ViewId,
     string
   >;
+  const zoneLabels = Object.fromEntries(ZONES.map((item) => [item.id, t(item.label)])) as Record<ZoneId, string>;
   const subtitle = snapshot?.status.time
     ? formatStamp(snapshot.status.time)
     : snapshotError
@@ -430,14 +454,83 @@ export default function App() {
       </div>
       <div className="relative z-[1] shrink-0">
         <TitleBar subtitle={subtitle} version={version} />
-        <TopNav active={view} onSelect={setView} labels={navLabels} />
+        {layout === "zones" ? null : <TopNav active={view} onSelect={setView} labels={navLabels} />}
       </div>
+      {layout === "zones" ? (
+        <ZoneNav
+          active={zone}
+          onSelect={(id) => {
+            setZone(id);
+            setDiagnosticsOpen(false);
+          }}
+          onRollback={() => {
+            setLayout("legacy");
+            setDiagnosticsOpen(false);
+          }}
+        />
+      ) : (
+        <button
+          type="button"
+          onClick={() => setLayout("zones")}
+          className="relative z-[1] shrink-0 self-start px-4 py-1 text-[11px] text-faint hover:text-ink"
+        >
+          {t("zone.forward")}
+        </button>
+      )}
       {confirm ? (
         <ConfirmDialog request={confirm} busy={switchBusy} onCancel={() => setConfirm(null)} />
       ) : null}
       <main className="relative z-[1] min-h-0 flex-1 overflow-y-auto">
         <div className="px-9 py-7">
-            {view === "overview" ? (
+            {layout === "zones" && !diagnosticsOpen && zone === "status" ? (
+              <StatusOverview
+                snapshot={snapshot}
+                adapters={adapters}
+                config={config}
+                onCheckNow={() => void onCheckNow()}
+                checking={checkBusy}
+                onOpenChecklist={() => setZone("checklist")}
+                onOpenDiagnostics={() => setDiagnosticsOpen(true)}
+              />
+            ) : null}
+            {layout === "zones" && !diagnosticsOpen && zone === "checklist" ? (
+              <Checklist snapshot={snapshot} onOpenDiagnostics={() => setDiagnosticsOpen(true)} />
+            ) : null}
+            {layout === "zones" && diagnosticsOpen ? (
+              <div>
+                <button
+                  type="button"
+                  onClick={() => setDiagnosticsOpen(false)}
+                  className="mb-3 text-[11.5px] text-faint hover:text-ink"
+                >
+                  ← {zoneLabels[zone]}
+                </button>
+                <Checks
+                  checks={checks ?? []}
+                  checksError={checksError}
+                  snapshot={snapshot}
+                  config={config}
+                  onExport={() => void onExport()}
+                  exporting={exporting}
+                  diag={diag}
+                  diagError={diagError}
+                  onOpenRoot={onOpenRoot}
+                  onOpenSettings={() => {
+                    setLayout("legacy");
+                    setView("settings");
+                  }}
+                  onRetryRecovery={() => void onRecovery()}
+                  recovering={recovering}
+                  recoveryNote={recoveryNote}
+                  diagnostics
+                  onOpenChecklist={() => {
+                    setDiagnosticsOpen(false);
+                    setZone("checklist");
+                  }}
+                />
+              </div>
+            ) : null}
+            {layout === "legacy" && view === "overview" ? (
               <Overview
                 snapshot={snapshot}
                 adapters={adapters}
@@ -453,7 +546,7 @@ export default function App() {
                 actions={actions}
               />
             ) : null}
-            {view === "upstream" ? (
+            {layout === "legacy" && view === "upstream" ? (
               <Upstream
                 config={config}
                 listeners={listeners ?? []}
@@ -463,7 +556,7 @@ export default function App() {
                 actions={actions}
               />
             ) : null}
-            {view === "connections" ? (
+            {layout === "legacy" && view === "connections" ? (
               <Connections
                 data={connections}
                 error={connectionsError}
@@ -473,12 +566,12 @@ export default function App() {
                 onOpenChecks={() => setView("checks")}
               />
             ) : null}
-            {view === "rules" ? (
+            {layout === "legacy" && view === "rules" ? (
               <Rules report={feedback} onSave={onSaveRules} busy={busyAction === "rules"} />
             ) : null}
-            {view === "quality" ? <Quality data={quality} error={qualityError} /> : null}
-            {view === "adapters" ? <Adapters data={adapters} error={adaptersError} /> : null}
-            {view === "checks" ? (
+            {layout === "legacy" && view === "quality" ? <Quality data={quality} error={qualityError} /> : null}
+            {layout === "legacy" && view === "adapters" ? <Adapters data={adapters} error={adaptersError} /> : null}
+            {layout === "legacy" && view === "checks" ? (
               <Checks
                 checks={checks ?? []}
                 checksError={checksError}
@@ -495,7 +588,7 @@ export default function App() {
                 recoveryNote={recoveryNote}
               />
             ) : null}
-            {view === "settings" ? <Settings config={config} actions={actions} /> : null}
+            {layout === "legacy" && view === "settings" ? <Settings config={config} actions={actions} /> : null}
           </div>
         </main>
     </div>

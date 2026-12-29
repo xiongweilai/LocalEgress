@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   auditGold,
   auditRows,
@@ -24,6 +25,7 @@ import {
   recoveryOutcome,
   verdictTone,
   auditStandby,
+  statusZoneState,
   standbyTone,
   standbyPatch,
   standbyPatchCannotCarryV6,
@@ -601,3 +603,47 @@ test("the WebRTC leak is said as a consequence, with both addresses", () => {
     "audit.p5Note#1.2.3.4/5.6.7.8",
   );
 });
+
+test("G5 five-state capsule is a pure projection of the audit block", () => {
+  // Gold only for a finished seven-pass report.
+  const safe = withAudit({ state: "passed", last: report() });
+  assert.deepEqual(statusZoneState(safe), { key: "safe", tone: "ok", gold: true });
+  // An expired report or a passed-with-untested tier downgrades the capsule.
+  const partial = withAudit({ state: "passed", last: report({ tier: "passed-with-untested" }) });
+  assert.deepEqual(statusZoneState(partial).key, "partial");
+  assert.equal(statusZoneState(partial).gold, false);
+  assert.equal(statusZoneState(withAudit({ state: "passed", expired: true })).key, "partial");
+  assert.equal(statusZoneState(withAudit({ state: "checking" })).key, "checking");
+  assert.equal(statusZoneState(withAudit({ state: "patching" })).key, "checking");
+  assert.equal(statusZoneState(withAudit({ state: "leak-found" })).key, "leak");
+  assert.equal(statusZoneState(withAudit({ state: "upstream-down" })).key, "down");
+  assert.equal(statusZoneState(withAudit({ state: "" })).key, "unknown");
+  assert.equal(statusZoneState(null).gold, false);
+});
+
+test("G5 passed-with-untested wording is fixed and the check table keeps all seven rows", () => {
+  const t = ((key: string, vars?: Record<string, string | number>) =>
+    vars && typeof vars.n === "number" ? `${key}#${vars.n}` : key) as unknown as Translate;
+  const oneUntested = report({
+    tier: "passed-with-untested",
+    probes: [
+      probe("p1", "pass"),
+      probe("p2", "pass"),
+      probe("p3", "untested"),
+      probe("p4", "pass"),
+      probe("p5", "pass"),
+      probe("p6", "pass"),
+      probe("p7", "pass"),
+    ],
+  });
+  assert.equal(auditTierText(oneUntested, t), "audit.tier.passed-with-untested#0");
+  const rows = auditRows(oneUntested);
+  assert.equal(rows.length, 7, "untested and leak rows are never folded away");
+  assert.equal(rows[2].verdict, "untested");
+  assert.equal(rows[2].sentinel, true);
+  assert.equal(sentinelUntested(oneUntested), true);
+  // The Chinese wording is pinned literally in the dictionary, not paraphrased by a view.
+  const i18n = readFileSync(new URL("./i18n.tsx", import.meta.url), "utf8");
+  assert.ok(i18n.includes('"audit.tier.passed-with-untested": "检查完成 · {n} 项未测"'));
+});
+

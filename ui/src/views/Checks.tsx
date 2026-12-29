@@ -98,6 +98,9 @@ export function Checks({
   onRetryRecovery,
   recovering,
   recoveryNote,
+  /** G5: when shown as the diagnostics subpage, the audit table stays in 检查表 (one truth). */
+  diagnostics = false,
+  onOpenChecklist,
 }: {
   checks: CheckDto[];
   checksError: string;
@@ -115,6 +118,8 @@ export function Checks({
   recovering: boolean;
   /** What the last recovery produced, read back from the snapshot. Rendered here, right under the TUN row. */
   recoveryNote: string;
+  diagnostics?: boolean;
+  onOpenChecklist?: () => void;
 }) {
   const { t } = useI18n();
   const [active, setActive] = useState<ActiveResult | null>(null);
@@ -203,11 +208,21 @@ export function Checks({
 
   return (
     <div className="mx-auto max-w-[920px]">
-      <AuditPanel
-        audit={snapshot?.status?.audit ?? null}
-        onRun={() => void runAudit()}
-        running={auditBusy}
-      />
+      {/* G5: the old check area is a diagnostics subpage and does not compete with 检查表 for the truth. */}
+      {diagnostics ? (
+        <section className="card mb-5">
+          <div className="flex flex-wrap items-center gap-2 px-2 py-2">
+            <span className="text-[12px] text-muted">{t("zone.diagnostics")} · {t("zone.checklist.projection")}</span>
+            <GhostButton onClick={() => onOpenChecklist?.()}>{t("zone.nav.checklist")}</GhostButton>
+          </div>
+        </section>
+      ) : (
+        <AuditPanel
+          audit={snapshot?.status?.audit ?? null}
+          onRun={() => void runAudit()}
+          running={auditBusy}
+        />
+      )}
 
       <section className="card mb-5">
         <div className="flex items-baseline justify-between">

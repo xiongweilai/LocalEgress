@@ -150,6 +150,47 @@ export function webrtcLeakSentence(evidence: string, t: Translate): string {
   return t("audit.p5Note", { public: publicIp, exit });
 }
 
+/**
+ * G5 status overview: the five-state capsule is a *projection* of `status.audit`.
+ *
+ * Nothing here computes a verdict of its own: the audit's state word, its tier and its expiry flag are
+ * the only inputs. `gold` is true only for a finished seven-pass report (auditGold), so "金色只给真通过".
+ */
+export type ZoneState = "safe" | "partial" | "checking" | "leak" | "down" | "unknown";
+
+export function statusZoneState(status: StatusSnapshot | null | undefined): {
+  key: ZoneState;
+  tone: Tone;
+  gold: boolean;
+} {
+  const audit = auditState(status);
+  if (!audit) return { key: "unknown", tone: "idle", gold: false };
+  switch (audit.state) {
+    case "checking":
+      return { key: "checking", tone: "idle", gold: false };
+    case "patching":
+      return { key: "checking", tone: "warn", gold: false };
+    case "leak-found":
+      return { key: "leak", tone: "bad", gold: false };
+    case "upstream-down":
+      return { key: "down", tone: "bad", gold: false };
+    case "passed":
+      if (audit.expired) return { key: "partial", tone: "warn", gold: false };
+      return audit.last?.tier === "passed"
+        ? { key: "safe", tone: "ok", gold: true }
+        : { key: "partial", tone: "warn", gold: false };
+    default:
+      return { key: "unknown", tone: "idle", gold: false };
+  }
+}
+
+/** The overview's one sentence: the audit's own sentence when it is active, else the service headline. */
+export function zoneConclusion(status: StatusSnapshot | null | undefined, t: Translate): { tone: Tone; text: string } {
+  const auditSentenceText = auditSentence(status, t);
+  if (auditSentenceText) return auditSentenceText;
+  return headline({ present: status !== null && status !== undefined, status: status ?? ({} as StatusSnapshot) }, t, status?.upstream ? "upstream" : "direct");
+}
+
 /** The gold claim: a report that finished, had no untested probe and has not expired. */
 export function auditGold(status: StatusSnapshot | null | undefined): boolean {
   const audit = auditState(status);
@@ -240,6 +281,7 @@ export function auditTierText(report: AuditReport | null | undefined, t: Transla
     case "passed":
       return t("audit.tier.passed");
     case "passed-with-untested":
+      // G5: fixed wording "检查完成 · N 项未测" — the check finished, N probes were not measured.
       return t("audit.tier.passed-with-untested", { n: untested });
     case "leak-found":
       return t("audit.tier.leak-found", { n: leaks });

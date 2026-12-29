@@ -451,6 +451,46 @@ html[data-theme="dark"] .toggle-on {
   .gilded-btn.idle .rdot {
     background: var(--faint);
   }
+  .gilded-btn.idle .rdot {
+    background: var(--faint);
+  }
+
+  /* G5 five-state capsule: only `zone-safe` keeps the gold ring. Every other state turns the spin
+     off and colours the core from the same semantic tokens the rest of the interface uses. */
+  .gilded-btn.zone-partial::before,
+  .gilded-btn.zone-checking::before,
+  .gilded-btn.zone-leak::before,
+  .gilded-btn.zone-down::before,
+  .gilded-btn.zone-unknown::before {
+    animation: none;
+    opacity: 0.75;
+  }
+  .gilded-btn.zone-partial::before {
+    background: conic-gradient(from 0deg, rgba(245, 158, 11, 0.15), rgba(245, 158, 11, 0.75), rgba(245, 158, 11, 0.15));
+  }
+  .gilded-btn.zone-checking::before {
+    background: conic-gradient(from 0deg, rgba(59, 130, 246, 0.15), rgba(59, 130, 246, 0.7), rgba(59, 130, 246, 0.15));
+  }
+  .gilded-btn.zone-leak::before,
+  .gilded-btn.zone-down::before {
+    background: conic-gradient(from 0deg, rgba(239, 68, 68, 0.15), rgba(239, 68, 68, 0.75), rgba(239, 68, 68, 0.15));
+  }
+  .gilded-btn.zone-unknown::before {
+    background: conic-gradient(from 0deg, rgba(113, 113, 122, 0.1), rgba(161, 161, 170, 0.45), rgba(113, 113, 122, 0.1));
+  }
+  .gilded-btn.zone-partial .gilded-core { color: var(--warn); }
+  .gilded-btn.zone-checking .gilded-core { color: var(--blue); }
+  .gilded-btn.zone-leak .gilded-core,
+  .gilded-btn.zone-down .gilded-core { color: var(--bad); }
+  .gilded-btn.zone-unknown .gilded-core { color: var(--muted); }
+  .gilded-btn.zone-partial .rdot { background: var(--warn); }
+  .gilded-btn.zone-checking .rdot { background: var(--blue); }
+  .gilded-btn.zone-leak .rdot,
+  .gilded-btn.zone-down .rdot { background: var(--bad); }
+  .gilded-btn.zone-unknown .rdot { background: var(--faint); }
+
+  /* Five-zone nav: the reserved chips must read as reserved, not as clickable destinations. */
+  .zone-nav-chip[disabled] { cursor: default; }
 
   .frost-snow {
     position: absolute;
