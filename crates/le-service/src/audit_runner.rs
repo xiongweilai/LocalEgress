@@ -25,7 +25,7 @@ use le_core::audit::{
     exit_verdict, ipv6_verdict, site_region_verdict, system_proxy_verdict, webrtc_verdict, AuditEvent, AuditReport,
     AuditState, AuditStatus, AuditTier, ExitSource, KnownLeak, ProbeId, ProbeResult, Verdict,
 };
-use le_core::config::{LocalEgressConfig, UpstreamKind};
+use le_core::config::{CoreKind, LocalEgressConfig, UpstreamKind};
 use le_core::fsx::{local_stamp, read_text, RotatingLogger};
 use le_core::probe::{fetch_via_proxy, handshake_kind, Endpoint, IpProbe};
 use le_core::status::StatusSnapshot;
@@ -150,25 +150,56 @@ struct Probes<'a> {
     timeout: Duration,
     retry: u32,
     sites: &'a [String],
+    /// G1: the core the service is actually running right now, not the one `settings` was read with.
+    /// The P7 evidence line and the pool it judges against both come from this.
+    core: CoreKind,
     /// P7 core-aware extension: the fake-IP pool of the core running right now.
     fake_pool: le_core::audit::FakeIpPool,
 }
 
-/// Read P7's fake-IP pool from the config the current core actually starts with, so a switch to the
-/// fork core changes the judged range with it. A lab root with no generated config falls back to
-/// the core-kind default; neither path invents a pool.
-fn core_fake_ip_pool(settings: &LocalEgressConfig) -> le_core::audit::FakeIpPool {
-    fake_pool_for_paths(&AppPaths::discover(), settings)
+/// Read P7's fake-IP pool from the config the *current* core starts with, so a switch to the fork core
+/// changes the judged range with it. `settings` may still carry the boot-time core (G1's exact fault);
+/// only `core` decides which generated config is read. A lab root with no generated config falls back
+/// to that core kind's default; neither path invents a pool.
+fn core_fake_ip_pool(core: CoreKind, settings: &LocalEgressConfig) -> le_core::audit::FakeIpPool {
+    fake_pool_for_paths(&AppPaths::discover(), core, settings)
 }
 
-fn fake_pool_for_paths(paths: &AppPaths, settings: &LocalEgressConfig) -> le_core::audit::FakeIpPool {
-    let file = paths.generated_config_for(settings.core);
+fn fake_pool_for_paths(
+    paths: &AppPaths,
+    core: CoreKind,
+    settings: &LocalEgressConfig,
+) -> le_core::audit::FakeIpPool {
+    let file = paths.generated_config_for(core);
     if let Ok(text) = fs::read_to_string(&file) {
-        if let Some(pool) = le_core::audit::fake_ip_pool_from_core_yaml(settings.core, &text) {
+        if let Some(pool) = le_core::audit::fake_ip_pool_from_core_yaml(core, &text) {
             return pool;
         }
     }
-    le_core::audit::fake_ip_pool(settings.core, &settings.dns.fake_ip_range)
+    le_core::audit::fake_ip_pool(core, &settings.dns.fake_ip_range)
+}
+
+/// G1: the P7 evidence line, built from the live core and its pool rather than from the config the
+/// service booted with. Pure so a core switch can be checked as two exact lines without touching the
+/// network.
+fn p7_evidence(
+    core: CoreKind,
+    pool: &le_core::audit::FakeIpPool,
+    compat_on: bool,
+    readings: &[String],
+    fake: Option<&str>,
+) -> String {
+    let mut evidence = format!(
+        "core={};pool={};compat={};sample={}",
+        core.as_str(),
+        pool.label(),
+        if compat_on { "on" } else { "off" },
+        join(readings, ";")
+    );
+    if let Some(fake) = fake {
+        evidence.push_str(&format!(";fake={fake}"));
+    }
+    evidence
 }
 
 impl<'a> Probes<'a> {
@@ -572,16 +603,7 @@ impl<'a> Probes<'a> {
         }
         let verdict = le_core::audit::p7_verdict_for(answered, fake.as_deref(), &self.fake_pool);
         let millis = elapsed(started);
-        let mut evidence = format!(
-            "core={};pool={};compat={};sample={}",
-            self.settings.core.as_str(),
-            self.fake_pool.label(),
-            if compat_on { "on" } else { "off" },
-            join(&readings, ";")
-        );
-        if let Some(fake) = &fake {
-            evidence.push_str(&format!(";fake={fake}"));
-        }
+        let evidence = p7_evidence(self.core, &self.fake_pool, compat_on, &readings, fake.as_deref());
         match verdict {
             Verdict::Pass => ProbeResult::pass(ProbeId::P7, evidence, millis, "system"),
             Verdict::Leak => ProbeResult::leak(
@@ -1005,6 +1027,9 @@ pub struct AuditRuntime {
     /// T2.4: set when the traffic path changed under the last report (a recovery took over); the next tick
     /// re-checks even if the S5 fingerprint and the M3 age both say "nothing to do".
     recheck_due: bool,
+    /// G1: the core the supervisor is running now. Updated on every heartbeat and after a core switch,
+    /// so a P7 line never wears the boot-time core after the core changed.
+    core: CoreKind,
 }
 
 impl Default for AuditRuntime {
@@ -1022,6 +1047,7 @@ impl Default for AuditRuntime {
             known: Vec::new(),
             known_path: None,
             recheck_due: false,
+            core: CoreKind::Mihomo,
         }
     }
 }
@@ -1029,6 +1055,13 @@ impl Default for AuditRuntime {
 impl AuditRuntime {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// G1: point the runtime at the core the service is actually running. Called at boot, before every
+    /// heartbeat check and after a successful core switch or rollback, so the P7 label follows the core
+    /// instead of the boot-time `settings.core` cache.
+    pub fn set_core(&mut self, core: CoreKind) {
+        self.core = core;
     }
 
     /// Copy the audit block into the snapshot the service is about to publish.
@@ -1298,7 +1331,8 @@ impl AuditRuntime {
             timeout: Duration::from_millis(settings.audit.probe_timeout_ms),
             retry: settings.audit.probe_retry,
             sites: &settings.audit.sites,
-            fake_pool: core_fake_ip_pool(settings),
+            core: self.core,
+            fake_pool: core_fake_ip_pool(self.core, settings),
         };
         let report = probes.run_all(id, trigger, &mut self.status, publish);
 
@@ -1468,14 +1502,14 @@ mod tests {
         let fallback = le_core::audit::fake_ip_pool(cfg.core, &cfg.dns.fake_ip_range);
 
         // No generated config: a lab root falls back to the core-kind default, never invents a pool.
-        assert_eq!(fake_pool_for_paths(&paths, &cfg), fallback);
+        assert_eq!(fake_pool_for_paths(&paths, cfg.core, &cfg), fallback);
 
         fs::write(
             paths.generated_config_for(cfg.core),
             "dns:\n  enable: true\n  fake-ip-range: 100.99.0.1/16\n  fake-ip-range6: \"fd99:1234::1/64\"\n",
         )
         .unwrap();
-        let pool = fake_pool_for_paths(&paths, &cfg);
+        let pool = fake_pool_for_paths(&paths, cfg.core, &cfg);
         assert_eq!(pool.label(), "100.99.0.0/16,fd99:1234::/64");
         assert!(pool.contains("100.99.0.2"));
         assert!(pool.contains("fd99:1234::4"));
@@ -1483,11 +1517,71 @@ mod tests {
 
         // A config with no declared pool goes back to the default instead of widening the judgment.
         fs::write(paths.generated_config_for(cfg.core), "dns:\n  enable: true\n").unwrap();
-        assert_eq!(fake_pool_for_paths(&paths, &cfg), fallback);
+        assert_eq!(fake_pool_for_paths(&paths, cfg.core, &cfg), fallback);
 
         // The mihomo core keeps its own pool even next to a fork config on disk.
         cfg.core = le_core::config::CoreKind::Mihomo;
-        assert_eq!(fake_pool_for_paths(&paths, &cfg).label(), "198.18.0.0/15");
+        assert_eq!(fake_pool_for_paths(&paths, cfg.core, &cfg).label(), "198.18.0.0/15");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn p7_evidence_follows_the_live_core_not_the_boot_settings_cache() {
+        // G1: the real-machine fault at 2026-12-29 16:44 was "fork took over, yet the p7 line still said
+        // core=mihomo;pool=198.18.0.0/15 while the sample was 100.99.0.34". `settings` here keeps the
+        // boot-time mihomo core on purpose: only the live core may decide the label and the pool.
+        let root = std::env::temp_dir().join(format!("le-g1-p7-{}", std::process::id()));
+        let paths = AppPaths::from_root(&root);
+        fs::create_dir_all(paths.core_dir(CoreKind::Mihomo)).unwrap();
+        fs::create_dir_all(paths.core_dir(CoreKind::ClashRs)).unwrap();
+        fs::write(
+            paths.generated_config_for(CoreKind::Mihomo),
+            "dns://n  enable: true\n  fake-ip-range: 198.18.0.1/16\n",
+        )
+        .unwrap();
+        fs::write(
+            paths.generated_config_for(CoreKind::ClashRs),
+            "dns://n  enable: true\n  fake-ip-range: 100.99.0.1/16\n  fake-ip-range6: \"fd99:1234::1/64\"\n",
+        )
+        .unwrap();
+        let cfg = LocalEgressConfig::default();
+        assert_eq!(cfg.core, CoreKind::Mihomo, "the boot-time cache stays mihomo");
+
+        let mihomo = CoreKind::Mihomo;
+        let fork = CoreKind::ClashRs;
+        let pool_mihomo = fake_pool_for_paths(&paths, mihomo, &cfg);
+        let pool_fork = fake_pool_for_paths(&paths, fork, &cfg);
+        assert_eq!(pool_mihomo.label(), "198.18.0.0/15");
+        assert_eq!(pool_fork.label(), "100.99.0.0/16,fd99:1234::/64");
+
+        let before = p7_evidence(mihomo, &pool_mihomo, true, &["claude.ai=198.18.0.34".into()], Some("198.18.0.34"));
+        let after = p7_evidence(fork, &pool_fork, true, &["claude.ai=100.99.0.34".into()], Some("100.99.0.34"));
+        let line_before = ProbeResult::leak(ProbeId::P7, "fake-ip-answered", before.clone(), 12, "system").log_line(1);
+        let line_after = ProbeResult::leak(ProbeId::P7, "fake-ip-answered", after.clone(), 12, "system").log_line(1);
+
+        assert!(line_before.contains("core=mihomo;pool=198.18.0.0/15"), "{line_before}");
+        assert!(line_after.contains("core=clash-rs;pool=100.99.0.0/16,fd99:1234::/64"), "{line_after}");
+        assert!(line_after.contains("sample=claude.ai=100.99.0.34"), "{line_after}");
+        assert_ne!(line_before, line_after);
+        println!("SAMPLE {line_before}");
+        println!("SAMPLE {line_after}");
+
+        // The old behaviour, reconstructed: judging a fork sample with the boot-time mihomo pool.
+        let stale = p7_evidence(cfg.core, &pool_mihomo, true, &["claude.ai=100.99.0.34".into()], None);
+        let stale_line = ProbeResult::pass(ProbeId::P7, stale, 12, "system").log_line(1);
+        assert!(stale_line.contains("core=mihomo;pool=198.18.0.0/15"), "{stale_line}");
+        assert!(stale_line.contains("sample=claude.ai=100.99.0.34"), "{stale_line}");
+        assert_eq!(
+            le_core::audit::p7_verdict_for(true, Some("100.99.0.34"), &pool_mihomo),
+            Verdict::Pass,
+            "the wrong pool is what let the fork sample pass"
+        );
+        assert_eq!(
+            le_core::audit::p7_verdict_for(true, Some("100.99.0.34"), &pool_fork),
+            Verdict::Leak,
+            "the fork pool judges its own segment"
+        );
+        println!("SAMPLE {stale_line}");
         let _ = fs::remove_dir_all(&root);
     }
 

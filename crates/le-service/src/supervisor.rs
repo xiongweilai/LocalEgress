@@ -248,6 +248,9 @@ impl Supervisor {
         // behaviour this milestone replaces. The audit goes first; a core is only spawned when the user has
         // asked for a takeover (patch j4.1) or when the audit is switched off in the config.
         let mut audit = AuditRuntime::new();
+        // G1: the audit's core label starts at the core this run will spawn, and is refreshed each tick
+        // from status.core_kind so a live switch is seen at the next check.
+        audit.set_core(active_core);
         // T3.2: the leak book is loaded before the first check, so a leak the machine has carried since the
         // previous boot still reads as "known since <that time>", not as a fresh finding.
         audit.load_known(paths.known_leaks_file());
@@ -615,6 +618,8 @@ impl Supervisor {
                 // The audit rides the heartbeat: one manual request, one upstream change, one expiry — all
                 // merged by its own debounce, so a flapping upstream cannot write a report per second.
                 if settings.audit.is_enabled() {
+                    // G1: the live core, not the boot-time settings cache, decides the P7 label and pool.
+                    audit.set_core(CoreKind::from_str_lossy(&status.core_kind));
                     let fingerprint = audit_runner::fingerprint(&status);
                     let base = status.clone();
                     let publish_audit = |state: &le_core::audit::AuditStatus| {
