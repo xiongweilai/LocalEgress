@@ -97,8 +97,17 @@ export interface KillCandidate {
   friendlyName: string;
   /** `own` | `foreign` | `unknown`. */
   class: string;
-  /** `name-not-ours`, `foreign-holder`, `route-holds-default`, `desc-other-product`, `own-core-running`. */
+  /** `name-not-ours`, `foreign-holder`, `route-holds-default`, `desc-other-product`, `own-core-running`,
+   *  `stale-node`. */
   evidence: string;
+  /** The PnP status word (`OK`, `Unknown`, …) the device table carried. */
+  status: string;
+  /** The adapter's ifIndex; 0 when the node has no adapter in the IP stack. */
+  ifIndex: number;
+  /** True when this device carries `0.0.0.0/0` — the only device a kill may be offered for. */
+  carriesDefault: boolean;
+  /** True for a residual PnP node left behind by a closed product: told, never offered. */
+  stale: boolean;
 }
 
 export interface KillStatus {

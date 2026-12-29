@@ -94,7 +94,31 @@ function killSkipKey(reason: string) {
   if (reason === "capped") return "ck.killSkip.capped";
   if (reason === "silenced") return "ck.killSkip.silenced";
   if (reason === "restored") return "ck.killSkip.restored";
+  if (reason === "foreign-no-default-route") return "ck.killSkip.foreign-no-default-route";
   return "ck.killSkip.no-foreign-device";
+}
+
+/// j4.8 evidence words (3rd rectification, 2026-12-29): the card must say *why* a device was classified, and the
+/// device rows must be readable when the gate offered nothing at all ("where is the strong kill?").
+const KILL_EVIDENCE_KEY: Array<[string, MessageKey]> = [
+  ["name-not-ours", "ck.killEv.nameNotOurs"],
+  ["foreign-holder", "ck.killEv.foreignHolder"],
+  ["route-holds-default", "ck.killEv.routeHoldsDefault"],
+  ["desc-other-product", "ck.killEv.descOtherProduct"],
+  ["own-core-running", "ck.killEv.ownCoreRunning"],
+  ["stale-node", "ck.killEv.staleNode"],
+];
+
+function killEvidenceText(evidence: string, t: Translate): string {
+  const words = evidence
+    .split(",")
+    .map((token) => token.trim())
+    .filter((token) => token.length > 0)
+    .map((token) => {
+      const found = KILL_EVIDENCE_KEY.find(([literal]) => literal === token);
+      return found ? t(found[1]) : token;
+    });
+  return words.length > 0 ? words.join(" + ") : t("ck.killEv.none");
 }
 
 interface ActiveLine {
@@ -349,13 +373,37 @@ export function Checks({
         kill.state === "executing" ||
         kill.result ||
         kill.restore ||
-        kill.skipReason === "silenced") ? (
+        kill.skipReason === "silenced" ||
+        // 3rd rectification: a leak that the gate could not offer for still names every TUN device it looked at, so
+        // "there is no strong-kill card" never means "the build has no strong kill".
+        kill.candidates.length > 0) ? (
         <section className="card mb-5">
           <div className="flex items-center gap-2 px-2 text-[12.5px]">
             <Dot tone={kill.result === "ok" ? "ok" : "warn"} size={6} />
             <span className="text-ink">{t("ck.killTitle")}</span>
             <span className="ml-auto text-[11px] tabular-nums text-faint">{kill.since}</span>
           </div>
+          {kill.candidates.length > 0 ? (
+            <div className="mt-1 px-2 text-[12px] leading-relaxed text-muted">
+              <div className="text-faint">{t("ck.killDevicesTitle", { n: String(kill.candidates.length) })}</div>
+              {kill.candidates.map((candidate) => (
+                <div key={candidate.instanceId}>
+                  <span className="text-ink">{candidate.friendlyName}</span>
+                  <span className="text-faint">
+                    {" · "}
+                    {candidate.class}
+                    {" · "}
+                    {killEvidenceText(candidate.evidence, t)}
+                  </span>
+                  {candidate.stale ? (
+                    <div className="text-faint">{t("ck.killDeviceStale")}</div>
+                  ) : !candidate.carriesDefault && candidate.class === "foreign" ? (
+                    <div className="text-faint">{t("ck.killDeviceOffPath")}</div>
+                  ) : null}
+                </div>
+              ))}
+            </div>
+          ) : null}
           {kill.state === "offered" ? (
             <>
               {/* K3.2: identity · trigger · what it can and cannot fix · what it costs · how often. */}

@@ -49,6 +49,32 @@ The Rust + Tauri line. The legacy C# 1.1.7 client lives on the `legacy-csharp` b
 - **Log names recorded.** The K7 section of the doc now maps every name in the package to the implemented one and
   says which are new (`kill-skip`, `kill-rollback`) and which are not implemented (`decision=expired`).
 
+### Fixed — after the B1 field run (`整改包三-j4.8真机.md`)
+
+The first field run of 2.3.2 (2026-12-29 09:33) produced no card, and the log said why: three Wintun nodes, all
+`unknown`, `Meta evidence=none`, `kill-skip reason=no-foreign-device foreign=0`, repeated every ~3 seconds.
+
+- **The device↔adapter join never matched.** `Get-NetAdapter` spells the id `SWD\Wintun\{…}` while the PnP table
+  spells it `SWD\WINTUN\{…}`; the comparison was `-ceq`, so every device came back with `ifIndex=0` and an empty
+  description — `route-holds-default` and `desc-other-product` could not speak at all. Now `-ieq`, and
+  `-IncludeHidden` keeps a disconnected adapter in the join.
+- **`foreign-holder` is attributed per device by the default route** (`kill_foreign::holder_instance`): a TUN-mode
+  core only captures traffic through the adapter that carries `0.0.0.0/0`, and a node without an adapter cannot be
+  held. The fact lands on that single adapter; two carriers or none ⇒ nobody. The old "exactly one Wintun device"
+  rule meant a three-node machine attributed it to nobody, which is exactly what B1 hit.
+- **A residual node is never a target.** `stale-node` is recorded and explained, never counted as a positive class,
+  and a node without an adapter is always `unknown`.
+- **The offer only names the leak's path** (`audit::kill_offer_target`): `foreign` **and** `carriesDefault`. A
+  device with no default route is listed but never offered, and the gate says so in its own word —
+  `foreign-no-default-route`. Killing an adapter the traffic never crosses would disconnect somebody's VPN and
+  leave the leak in place.
+- **`silenced` / `capped` were unreachable**: the "no device to remove" door closed first, so the refusal state and
+  its 重新申请 entry could never appear. Those two now pass that door.
+- **`kill-classify` / `kill-skip` are written per change** (`ClassifyLog` / `SkipLog`), plus one `class=gone` row
+  when a node disappears. A wall of identical rows is not evidence.
+- **The checks page names every device it looked at**, with each evidence class in words, "residual node (no
+  adapter)" and "carries no default route" spelled out — the card appears even when the gate offered nothing.
+
 ## 2.3.1 — 2026-12-29
 
 **After the first real-machine run of 2.3.0: the probes measure again, standby stops looking broken, and a known

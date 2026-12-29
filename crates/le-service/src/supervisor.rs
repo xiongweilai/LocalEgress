@@ -378,6 +378,9 @@ impl Supervisor {
         let mut kill_book = KillBook::load(&paths.kill_state_file());
         let mut kill_declined: Vec<String> = Vec::new();
         let mut kill_offer_from: Option<String> = None;
+        // 3rd rectification: the two log gates that keep repeated heartbeats out of `watcher.log`.
+        let mut kill_classify_log = kill_foreign::ClassifyLog::default();
+        let mut kill_skip_log = kill_foreign::SkipLog::default();
 
         let mut next_tick = Instant::now();
         loop {
@@ -643,6 +646,8 @@ impl Supervisor {
                         patching,
                         &kill_book,
                         &kill_declined,
+                        &mut kill_classify_log,
+                        &mut kill_skip_log,
                         &mut kill_offer_from,
                     );
                     audit.mirror(&mut status);
@@ -818,8 +823,9 @@ impl Supervisor {
     /// j4.8 (K2/K6): decide whether a strong-kill may be offered, and publish the offer for the window.
     ///
     /// Called once per finished report. The classification costs two PowerShell calls, so it is only made when
-    /// a trigger leak exists — a passing or upstream-down table never pays for it, and `kill-skip` is written
-    /// only when there was something to skip (a line per passing report would be noise, not evidence).
+    /// a trigger leak exists — a passing or upstream-down table never pays for it. Both log lines are written
+    /// **per change** (`ClassifyLog` / `SkipLog`): the 09:33 field log repeated the same block every heartbeat,
+    /// which Muse cannot read as evidence (3rd rectification).
     #[allow(clippy::too_many_arguments)]
     fn refresh_kill(
         &self,
@@ -831,10 +837,14 @@ impl Supervisor {
         patching: bool,
         book: &KillBook,
         declined: &[String],
+        classify_log: &mut kill_foreign::ClassifyLog,
+        skip_log: &mut kill_foreign::SkipLog,
         offer_from: &mut Option<String>,
     ) {
         if !settings.audit.is_enabled() {
             audit.status.kill = le_core::audit::KillStatus::default();
+            classify_log.clear();
+            skip_log.clear();
             return;
         }
         // An execution owns the block until it closes it (K4); a report arriving mid-kill must not rewrite it.
@@ -855,6 +865,8 @@ impl Supervisor {
                 audit.status.kill.device_name.clear();
             }
             *offer_from = None;
+            classify_log.clear();
+            skip_log.clear();
             return;
         }
         let trigger_word = le_core::audit::kill_trigger_word(&trigger);
@@ -879,7 +891,11 @@ impl Supervisor {
             foreign_holders,
             &default_indexes,
         );
-        for candidate in &candidates {
+        // 3rd rectification (2026-12-29): the field log repeated the same three `kill-classify` rows and the same
+        // `kill-skip` line every ~3 seconds. A row is now written when a device's class/evidence/status changes,
+        // once when a node disappears, and never otherwise.
+        let (changed, gone) = classify_log.diff(&candidates);
+        for candidate in changed {
             logs.watcher
                 .write_line(&evidence::line(
                     "kill-classify",
@@ -888,27 +904,49 @@ impl Supervisor {
                         ("instance", &candidate.instance_id),
                         ("class", &candidate.class),
                         ("evidence", if candidate.evidence.is_empty() { "none" } else { &candidate.evidence }),
+                        ("carries-default", if candidate.carries_default { "1" } else { "0" }),
+                    ],
+                ))
+                .ok();
+        }
+        for (instance, name) in gone {
+            logs.watcher
+                .write_line(&evidence::line(
+                    "kill-classify",
+                    &[
+                        ("device", &name),
+                        ("instance", &instance),
+                        ("class", "gone"),
+                        ("evidence", "node-removed"),
                     ],
                 ))
                 .ok();
         }
 
-        let foreign: Vec<&le_core::audit::KillCandidate> =
-            candidates.iter().filter(|candidate| candidate.class == "foreign").collect();
+        // The offer can only name a device whose adapter carries the leak's path (3rd rectification):
+        // `0.0.0.0/0` on its ifIndex, and `foreign` from two positive evidence classes.
+        let on_path: Vec<&le_core::audit::KillCandidate> = candidates
+            .iter()
+            .filter(|candidate| candidate.class == "foreign" && candidate.carries_default)
+            .collect();
+        let off_path = candidates
+            .iter()
+            .filter(|candidate| candidate.class == "foreign" && !candidate.carries_default)
+            .count();
         let key_of = |candidate: &le_core::audit::KillCandidate| {
             format!("{}|{}", kill_foreign::fingerprint(&candidate.friendly_name), trigger_word)
         };
-        let eligible: Vec<&le_core::audit::KillCandidate> = foreign
+        let eligible: Vec<&le_core::audit::KillCandidate> = on_path
             .iter()
             .copied()
             .filter(|candidate| {
                 !declined.contains(&key_of(candidate)) && !book.capped(&candidate.friendly_name, now)
             })
             .collect();
-        let silenced = !foreign.is_empty()
+        let silenced = !on_path.is_empty()
             && eligible.is_empty()
-            && foreign.iter().all(|candidate| declined.contains(&key_of(candidate)));
-        let capped = !foreign.is_empty() && eligible.is_empty() && !silenced;
+            && on_path.iter().all(|candidate| declined.contains(&key_of(candidate)));
+        let capped = !on_path.is_empty() && eligible.is_empty() && !silenced;
 
         let upstream_down = audit
             .status
@@ -920,6 +958,7 @@ impl Supervisor {
         let gate = le_core::audit::KillGate {
             trigger_leaks: trigger.clone(),
             foreign_devices: eligible.len(),
+            foreign_off_path: off_path,
             upstream_up: !upstream_down,
             patching,
             cooling: book.cooling(now),
@@ -937,7 +976,11 @@ impl Supervisor {
         };
         match le_core::audit::kill_decision(&gate) {
             le_core::audit::KillDecision::Offer => {
-                let chosen = eligible[0];
+                let pool: Vec<le_core::audit::KillCandidate> =
+                    eligible.iter().map(|candidate| (*candidate).clone()).collect();
+                let chosen = le_core::audit::kill_offer_target(&pool)
+                    .cloned()
+                    .unwrap_or_else(|| pool[0].clone());
                 next.state = "offered".to_string();
                 next.since = local_stamp();
                 next.device = chosen.instance_id.clone();
@@ -965,16 +1008,27 @@ impl Supervisor {
                 next.skip_reason = reason.to_string();
                 next.applied_this_hour = 0;
                 next.limit_this_hour = kill_foreign::CAP_PER_HOUR as u32;
-                logs.watcher
-                    .write_line(&evidence::line(
-                        "kill-skip",
-                        &[
-                            ("reason", reason),
-                            ("trigger", &trigger_word),
-                            ("foreign", &foreign.len().to_string()),
-                        ],
-                    ))
-                    .ok();
+                // One line per changed skip state — the field log wrote the same `no-foreign-device` row every
+                // heartbeat, which is not evidence (3rd rectification).
+                let signature = format!(
+                    "{reason}|{trigger_word}|{}|{}|{}",
+                    on_path.len(),
+                    off_path,
+                    eligible.len()
+                );
+                if skip_log.changed(&signature) {
+                    logs.watcher
+                        .write_line(&evidence::line(
+                            "kill-skip",
+                            &[
+                                ("reason", reason),
+                                ("trigger", &trigger_word),
+                                ("foreign", &on_path.len().to_string()),
+                                ("off-path", &off_path.to_string()),
+                            ],
+                        ))
+                        .ok();
+                }
             }
         }
         audit.status.kill = next;

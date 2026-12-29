@@ -66,12 +66,17 @@ pub struct Removal {
 /// The PnP view is the authority here for the same reason it is in `tun_heal`: a node outlives its adapter, and
 /// a classification that only saw the adapter table would call a half-dead device "not there".
 pub fn list_wintun_devices() -> Result<Vec<TunDevice>, String> {
+    // The adapter join is case-insensitive on purpose (3rd rectification, 2026-12-29): the PnP instance id reads
+    // `SWD\WINTUN\{…}` while the adapter's `PnpDeviceID` reads `SWD\Wintun\{…}`, so the old `-ceq` matched nothing
+    // and *every* device arrived with ifIndex 0 and an empty description. That is why B1's field log carried
+    // `evidence=none` for all three devices and `route-holds-default` / `desc-other-product` could never speak.
+    // `-IncludeHidden` also keeps a not-yet-connected adapter in the join instead of dropping it.
     let script = "$ErrorActionPreference='SilentlyContinue'; \
          $devs = @(Get-PnpDevice -Class Net -ErrorAction SilentlyContinue | \
            Where-Object { $_.InstanceId -like 'SWD\\WINTUN\\*' }); \
          foreach ($d in $devs) { \
-           $ada = @(Get-NetAdapter -ErrorAction SilentlyContinue | \
-             Where-Object { $_.PnpDeviceID -ceq $d.InstanceId }); \
+           $ada = @(Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | \
+             Where-Object { $_.PnpDeviceID -ieq $d.InstanceId }); \
            $idx = 0; $desc = ''; $ips = ''; \
            if ($ada.Count -gt 0) { \
              $idx = [int]$ada[0].ifIndex; $desc = [string]$ada[0].InterfaceDescription; \
@@ -122,10 +127,13 @@ pub fn default_route_indexes() -> Vec<u32> {
 ///   no removal is offered. j4.8's whole field case (B1/B2) is the *other* state: the other VPN holds the
 ///   adapter so our core never started, which is exactly when the evidence classes do separate.
 /// * the device-bound evidence classes are `name-not-ours`, `route-holds-default` and `desc-other-product`;
-///   `foreign-holder` is the one **indirect** class, and it is only attached when it can be attributed to a
-///   single device — see [`holder_is_attributable`]. Two of them must agree (K1.2), because any one alone is a
-///   guess: a leftover of ours behind a stale route, a tailscale adapter on a machine with no holders at all, a
-///   mihomo fork described as wireguard.
+///   `foreign-holder` is the one **indirect** class and is attached to at most one device — see
+///   [`holder_instance`]. Two positive classes must agree (K1.2), because any one alone is a guess: a leftover of
+///   ours behind a stale route, a tailscale adapter on a machine with no holders at all, a mihomo fork described
+///   as wireguard.
+/// * a **`stale` node** (PnP node with no adapter at all — what a closed product leaves behind) is always
+///   `unknown`: it cannot carry traffic, so it cannot be the leak's path, and it must never be offered. The
+///   evidence still says why (`stale-node`), because the operator asked "what are these three cards".
 pub fn classify(
     devices: &[TunDevice],
     our_name: &str,
@@ -136,58 +144,90 @@ pub fn classify(
     if core_running {
         return devices
             .iter()
-            .map(|device| candidate(device, "unknown", vec!["own-core-running"]))
+            .map(|device| candidate(device, "unknown", vec!["own-core-running"], default_indexes))
             .collect();
     }
-    let holder_evidence = holder_is_attributable(devices.len(), foreign_holders);
+    let holder = holder_instance(devices, default_indexes, foreign_holders);
     let ours = our_name.trim().to_ascii_lowercase();
     devices
         .iter()
         .map(|device| {
             let name = device.friendly_name.trim().to_ascii_lowercase();
             let name_is_ours = !ours.is_empty() && (name == ours || name == format!("{ours} tunnel"));
+            let carries_default =
+                device.if_index != 0 && default_indexes.contains(&device.if_index);
+            let stale = device.if_index == 0;
             let mut evidence: Vec<&str> = Vec::new();
             if !name_is_ours {
                 evidence.push("name-not-ours");
             }
-            if holder_evidence {
+            if holder.as_deref() == Some(device.instance_id.as_str()) {
                 evidence.push("foreign-holder");
             }
-            if device.if_index != 0 && default_indexes.contains(&device.if_index) {
+            if carries_default {
                 evidence.push("route-holds-default");
             }
             let description = device.description.to_ascii_lowercase();
             if OTHER_PRODUCT_DESCRIPTIONS.iter().any(|product| description.contains(product)) {
                 evidence.push("desc-other-product");
             }
-            let class = if evidence.len() >= 2 { "foreign" } else { "unknown" };
-            candidate(device, class, evidence)
+            if stale {
+                evidence.push("stale-node");
+            }
+            let positive = evidence
+                .iter()
+                .filter(|token| !matches!(**token, "stale-node" | "own-core-running"))
+                .count();
+            let class = if !stale && positive >= 2 { "foreign" } else { "unknown" };
+            candidate(device, class, evidence, default_indexes)
         })
         .collect()
 }
 
-/// Whether the `foreign-holder` fact may be attached to a device (review 2, 2026-12-29).
+/// Which single device a running foreign core may be attributed to (review 2 + 3rd rectification, 2026-12-29).
 ///
-/// `core_holders` answers a machine-wide question — "is a core of another install running" — not "which device
-/// does it hold". Binding it to every device is how a two-adapter machine could read `name-not-ours` on one
-/// device and a stranger's process as evidence against **the other** one. The attribution rule is deliberately
-/// narrow: exactly one Wintun device exists, so the holder can only be holding that one. With two or more
-/// devices the fact is worth nothing per device and is dropped; those devices must then be called by their own
-/// device-bound evidence, or not at all.
-pub fn holder_is_attributable(device_count: usize, foreign_holders: usize) -> bool {
-    device_count == 1 && foreign_holders > 0
+/// `foreign_holders` answers a machine-wide question — "is a core of another install running" — not "which
+/// device does it hold". The old rule attached the fact to a device only on a one-device machine, which on B1's
+/// field machine (three Wintun nodes) meant *no device at all* could use it: `Meta` stayed `unknown` and the card
+/// never appeared.
+///
+/// The rule now is per device and physical: a TUN-mode core captures traffic only through the adapter that holds
+/// `0.0.0.0/0`, and a node without an adapter cannot be held at all. So the holder is attributed to the **single**
+/// device whose adapter carries the default route; none when two devices carry it, because the count cannot say
+/// which one is his, and none when no device carries it, because then no held adapter is on the path.
+pub fn holder_instance(
+    devices: &[TunDevice],
+    default_indexes: &[u32],
+    foreign_holders: usize,
+) -> Option<String> {
+    if foreign_holders == 0 {
+        return None;
+    }
+    let mut carrying = devices
+        .iter()
+        .filter(|device| device.if_index != 0 && default_indexes.contains(&device.if_index));
+    let first = carrying.next()?;
+    if carrying.next().is_some() {
+        return None;
+    }
+    Some(first.instance_id.clone())
 }
 
 fn candidate(
     device: &TunDevice,
     class: &str,
     evidence: Vec<&str>,
+    default_indexes: &[u32],
 ) -> le_core::audit::KillCandidate {
     le_core::audit::KillCandidate {
         instance_id: device.instance_id.clone(),
         friendly_name: device.friendly_name.clone(),
         class: class.to_string(),
         evidence: evidence.join(","),
+        status: device.status.clone(),
+        if_index: device.if_index,
+        carries_default: device.if_index != 0 && default_indexes.contains(&device.if_index),
+        stale: device.if_index == 0,
     }
 }
 
@@ -354,6 +394,78 @@ impl KillBook {
     }
 }
 
+/// Keeps the classification log from repeating itself (3rd rectification, 2026-12-29).
+///
+/// The B1 field log carried a `kill-classify` block and a `kill-skip` line every ~3 seconds with nothing changed:
+/// three devices × one row per report. Muse reads evidence by the line, so a wall of identical rows is not
+/// evidence, it is noise. This keeps the last signature per device and lets the caller write a row only when it
+/// changes — and one row when a node disappears, because "gone" is a change the operator must be able to date.
+#[derive(Debug, Default)]
+pub struct ClassifyLog {
+    /// instance id → `name|class|evidence` as last written.
+    seen: std::collections::BTreeMap<String, String>,
+}
+
+impl ClassifyLog {
+    /// The rows to write this round: devices whose class or evidence changed, plus the nodes that vanished.
+    ///
+    /// Returns `(changed, gone)` where `gone` is `(instance id, last known name)`.
+    pub fn diff<'a>(
+        &mut self,
+        candidates: &'a [le_core::audit::KillCandidate],
+    ) -> (Vec<&'a le_core::audit::KillCandidate>, Vec<(String, String)>) {
+        let mut changed = Vec::new();
+        let mut current: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+        for candidate in candidates {
+            let signature = format!(
+                "{}|{}|{}|{}",
+                candidate.friendly_name, candidate.class, candidate.evidence, candidate.status
+            );
+            if self.seen.get(&candidate.instance_id) != Some(&signature) {
+                changed.push(candidate);
+            }
+            current.insert(candidate.instance_id.clone(), signature);
+        }
+        let gone = self
+            .seen
+            .iter()
+            .filter(|(instance_id, _)| !current.contains_key(*instance_id))
+            .map(|(instance_id, signature)| {
+                let name = signature.split('|').next().unwrap_or("").to_string();
+                (instance_id.clone(), name)
+            })
+            .collect();
+        self.seen = current;
+        (changed, gone)
+    }
+
+    /// Forget everything — used when the audit is switched off, so the next offer starts a fresh record.
+    pub fn clear(&mut self) {
+        self.seen.clear();
+    }
+}
+
+/// One line per **change** of the skip state, for the same reason as [`ClassifyLog`].
+#[derive(Debug, Default)]
+pub struct SkipLog {
+    last: String,
+}
+
+impl SkipLog {
+    /// True when this exact skip (reason + trigger + counts) has not been written before.
+    pub fn changed(&mut self, signature: &str) -> bool {
+        if self.last == signature {
+            return false;
+        }
+        self.last = signature.to_string();
+        true
+    }
+
+    pub fn clear(&mut self) {
+        self.last.clear();
+    }
+}
+
 fn run_powershell(script: &str) -> Result<(Option<i32>, String), String> {
     let output = Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
@@ -436,20 +548,75 @@ mod tests {
     }
 
     #[test]
-    fn a_holder_is_only_evidence_when_there_is_one_device_to_hold() {
-        // Review 2 (2026-12-29): `core_holders` is a machine-wide fact, so it can only be attached when exactly
-        // one Wintun device exists. Otherwise a stranger's process would count against an unrelated adapter.
-        assert!(holder_is_attributable(1, 1));
-        assert!(!holder_is_attributable(2, 1));
-        assert!(!holder_is_attributable(3, 2));
-        assert!(!holder_is_attributable(1, 0));
+    fn a_holder_is_attributed_to_the_single_device_that_carries_the_default_route() {
+        // Review 2 (2026-12-29) then 3rd rectification: `core_holders` is machine-wide, so it may only land on a
+        // device the core physically could be holding — a live adapter that owns `0.0.0.0/0`, and only when there
+        // is exactly one such adapter.
+        let live = vec![device("m", "Meta", 20, "Wintun Userspace Tunnel", &["198.18.0.2"])];
+        assert_eq!(holder_instance(&live, &[20], 1).as_deref(), Some("SWD\\WINTUN\\m"));
+        assert!(holder_instance(&live, &[20], 0).is_none());
+        // No route on any adapter: no device is on the path, so nothing may be named.
+        assert!(holder_instance(&live, &[], 1).is_none());
+        // Two adapters both carrying the default route: the count cannot say which one is his.
+        let two = vec![
+            device("a", "Meta", 12, "Wintun Userspace Tunnel", &["198.18.0.1"]),
+            device("b", "Meta", 20, "Wintun Userspace Tunnel", &["198.18.0.2"]),
+        ];
+        assert!(holder_instance(&two, &[12, 20], 1).is_none());
+        // A residual node cannot be held: it has no adapter at all.
+        let ghost = vec![TunDevice { instance_id: "SWD\\WINTUN\\g".to_string(), friendly_name: "Meta Tunnel".to_string(), status: "Unknown".to_string(), ..TunDevice::default() }];
+        assert!(holder_instance(&ghost, &[], 1).is_none());
     }
 
     #[test]
-    fn two_devices_never_reach_foreign_on_a_machine_wide_holder() {
-        // Two adapters, one foreign core running, both behind a default route. Neither device may use the
-        // holder, so each has at most one class of its own → `unknown`. This is the misfire the review named:
-        // before the fix, both would have been `foreign` and the card would have offered the wrong one.
+    fn the_b1_field_table_now_names_the_path_device() {
+        // 2026-12-29 09:33 field, verbatim: `Xray Tunnel` (Unknown, no adapter), `Tailscale Tunnel` (node present,
+        // no adapter in that run) and `Meta Tunnel` on the default route, with a foreign core alive. Before the
+        // fix all three read `unknown` / `evidence=none` and no offer was ever made.
+        let devices = vec![
+            TunDevice { instance_id: "SWD\\WINTUN\\x".to_string(), friendly_name: "Xray Tunnel".to_string(), status: "Unknown".to_string(), ..TunDevice::default() },
+            TunDevice { instance_id: "SWD\\WINTUN\\t".to_string(), friendly_name: "Tailscale Tunnel".to_string(), status: "Unknown".to_string(), ..TunDevice::default() },
+            device("m", "Meta Tunnel", 20, "Wintun Userspace Tunnel", &["198.18.0.1"]),
+        ];
+        let classified = classify(&devices, "Meta", false, 1, &[20]);
+        assert_eq!(classified[0].class, "unknown");
+        assert_eq!(classified[0].evidence, "name-not-ours,stale-node");
+        assert!(classified[0].stale);
+        assert_eq!(classified[1].class, "unknown");
+        assert_eq!(classified[1].evidence, "name-not-ours,stale-node");
+        // The path device: named holder + the default route it carries.
+        assert_eq!(classified[2].class, "foreign");
+        assert_eq!(classified[2].evidence, "foreign-holder,route-holds-default");
+        assert!(classified[2].carries_default);
+        assert!(!classified[2].stale);
+        // And the offer policy picks exactly that one.
+        let chosen = le_core::audit::kill_offer_target(&classified).expect("offerable");
+        assert_eq!(chosen.friendly_name, "Meta Tunnel");
+    }
+
+    #[test]
+    fn a_live_other_product_adapter_is_foreign_but_never_on_the_path() {
+        // Tailscale connected, Meta on the default route: Tailscale is honestly `foreign` (its description says
+        // so), yet it carries no default route, so the offer may not name it.
+        let devices = vec![
+            device("t", "Tailscale", 5, "Tailscale Tunnel", &["100.101.102.103"]),
+            device("m", "Meta Tunnel", 20, "Wintun Userspace Tunnel", &["198.18.0.1"]),
+        ];
+        let classified = classify(&devices, "Meta", false, 1, &[20]);
+        assert_eq!(classified[0].class, "foreign");
+        assert_eq!(classified[0].evidence, "name-not-ours,desc-other-product");
+        assert!(!classified[0].carries_default);
+        assert_eq!(classified[1].evidence, "foreign-holder,route-holds-default");
+        assert_eq!(
+            le_core::audit::kill_offer_target(&classified).map(|c| c.friendly_name.as_str()),
+            Some("Meta Tunnel")
+        );
+    }
+
+    #[test]
+    fn two_path_devices_keep_the_holder_off_both() {
+        // Two `Meta` adapters behind a default route and one foreign core: neither may use the count, so both read
+        // their own device-bound evidence only → `unknown`, never a guess.
         let devices = vec![
             device("a", "Meta", 12, "Wintun Userspace Tunnel", &["198.18.0.1"]),
             device("b", "Meta", 20, "Wintun Userspace Tunnel", &["198.18.0.2"]),
@@ -458,15 +625,24 @@ mod tests {
         assert_eq!(classified[0].class, "unknown");
         assert_eq!(classified[1].class, "unknown");
         assert_eq!(classified[1].evidence, "route-holds-default");
-        // …while the same machine with two device-bound classes on one device still reads `foreign`.
-        let mixed = vec![
-            device("a", "Tailscale", 31, "Tailscale Tunnel", &[]),
-            device("b", "Meta", 20, "Wintun Userspace Tunnel", &[]),
-        ];
-        let classified = classify(&mixed, "Meta", false, 1, &[]);
-        assert_eq!(classified[0].class, "foreign");
-        assert_eq!(classified[0].evidence, "name-not-ours,desc-other-product");
-        assert_eq!(classified[1].class, "unknown");
+        assert!(le_core::audit::kill_offer_target(&classified).is_none());
+    }
+
+    #[test]
+    fn a_residual_node_of_another_product_is_still_never_offered() {
+        // Tailscale's node survives after its client was closed. Two evidences do speak (its name and its
+        // description), but a node with no adapter cannot be the path — it is told, and never foreign.
+        let devices = vec![TunDevice {
+            instance_id: "SWD\\WINTUN\\t".to_string(),
+            friendly_name: "Tailscale Tunnel".to_string(),
+            status: "Unknown".to_string(),
+            description: String::new(),
+            ..TunDevice::default()
+        }];
+        let classified = classify(&devices, "Meta", false, 1, &[]);
+        assert_eq!(classified[0].class, "unknown");
+        assert_eq!(classified[0].evidence, "name-not-ours,stale-node");
+        assert!(le_core::audit::kill_offer_target(&classified).is_none());
     }
 
     #[test]
@@ -524,6 +700,42 @@ mod tests {
         let silent = parse_trailer("nothing at all");
         assert_eq!(silent.code, None);
         assert!(!silent.gone);
+    }
+
+    #[test]
+    fn the_classify_log_writes_a_row_per_change_and_one_per_vanished_node() {
+        let cand = |id: &str, name: &str, class: &str, evidence: &str| le_core::audit::KillCandidate {
+            instance_id: format!("SWD\\WINTUN\\{id}"),
+            friendly_name: name.to_string(),
+            class: class.to_string(),
+            evidence: evidence.to_string(),
+            status: "OK".to_string(),
+            ..Default::default()
+        };
+        let mut log = ClassifyLog::default();
+        let first = vec![cand("m", "Meta Tunnel", "foreign", "foreign-holder,route-holds-default")];
+        assert_eq!(log.diff(&first).0.len(), 1);
+        // The same three devices on the next heartbeat write nothing: that is the 3-second wall the field log had.
+        assert!(log.diff(&first).0.is_empty());
+        assert!(log.diff(&first).0.is_empty());
+        // A changed class is a change and is written once.
+        let changed = vec![cand("m", "Meta Tunnel", "unknown", "stale-node")];
+        assert_eq!(log.diff(&changed).0.len(), 1);
+        assert!(log.diff(&changed).0.is_empty());
+        // A node that disappears is dated, not silently dropped.
+        let (rows, gone) = log.diff(&[]);
+        assert!(rows.is_empty());
+        assert_eq!(gone, vec![("SWD\\WINTUN\\m".to_string(), "Meta Tunnel".to_string())]);
+    }
+
+    #[test]
+    fn the_skip_log_writes_once_per_state() {
+        let mut log = SkipLog::default();
+        assert!(log.changed("no-foreign-device|p5|0|0"));
+        assert!(!log.changed("no-foreign-device|p5|0|0"));
+        assert!(log.changed("foreign-no-default-route|p5|1|0"));
+        log.clear();
+        assert!(log.changed("foreign-no-default-route|p5|1|0"));
     }
 
     #[test]

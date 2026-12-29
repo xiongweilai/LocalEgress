@@ -708,9 +708,22 @@ pub struct KillCandidate {
     pub friendly_name: String,
     /// `own` | `foreign` | `unknown`.
     pub class: String,
-    /// Which independent evidence spoke, comma-joined (`name-not-ours`, `holder-outside-root`, `route-through`,
-    /// `desc-other-product`). Kept verbatim in the log line and shown to the operator.
+    /// Which independent evidence spoke, comma-joined (`name-not-ours`, `foreign-holder`, `route-holds-default`,
+    /// `desc-other-product`, `own-core-running`, `stale-node`). Kept verbatim in the log line and shown to the
+    /// operator.
     pub evidence: String,
+    /// The PnP status word the device table carried (`OK`, `Unknown`, …). Shown with the device so a residual node
+    /// is not mistaken for a live tunnel.
+    pub status: String,
+    /// The adapter's `ifIndex`; 0 when the PnP node has no adapter in the IP stack at all.
+    pub if_index: u32,
+    /// True when this device's adapter carries `0.0.0.0/0`. Only such a device can be the leak's path, and only
+    /// such a device is ever offered (3rd rectification, 2026-12-29: B1 offered nothing because the path device
+    /// was never identified; naming a device that carries no traffic would not stop the leak either).
+    pub carries_default: bool,
+    /// True when the node has no adapter (a residual left behind by a closed product). Such a node can never be
+    /// `foreign` on its own, is never offered, and the card spells it out.
+    pub stale: bool,
 }
 
 /// j4.8's state for `status.json`. The window renders this and nothing else (spec K7.3: one source of truth).
@@ -762,8 +775,12 @@ pub enum KillDecision {
 pub struct KillGate {
     /// The probes that leaked this round, narrowed to the two that may trigger a kill (`p2`, `p5`).
     pub trigger_leaks: Vec<String>,
-    /// How many TUN devices the classification called `foreign`.
+    /// How many TUN devices the classification called `foreign` **and** that carry the default route — the only
+    /// ones whose removal can cut the leak path.
     pub foreign_devices: usize,
+    /// Foreign devices exist but none of them carries the default route: a kill would remove something without
+    /// stopping the leak, so it is not offered (3rd rectification).
+    pub foreign_off_path: usize,
     pub upstream_up: bool,
     pub patching: bool,
     /// A strong-kill ran inside the cooldown window (K6.3).
@@ -777,7 +794,10 @@ pub struct KillGate {
 /// Decide whether j4.8 may be offered. Order matters for the sentence the operator reads:
 ///
 /// * no trigger leak → nothing to kill for (K2.2: `untested`, the sentinel, and p1/p4/p6/p7-alone never trigger);
-/// * no foreign device → nothing to remove (K1.5: tell the leak, offer the existing patch items);
+/// * no foreign device on the leak path → nothing to remove. Two different words, because the operator's next move
+///   differs: no foreign device at all means the existing patch items are the answer (K1.5), while a foreign device
+///   that carries no default route means the leak does not run through any TUN this build can name
+///   (`foreign-no-default-route`, 3rd rectification);
 /// * upstream down → recover the upstream first, a kill cannot fix a vanished upstream (K2.1.4);
 /// * already patching → one thing at a time (M5);
 /// * the operator's own "no" beats every timer (K3.3), then the cooldown, then the hourly cap.
@@ -785,7 +805,12 @@ pub fn kill_decision(gate: &KillGate) -> KillDecision {
     if gate.trigger_leaks.is_empty() {
         return KillDecision::Skip("no-leak");
     }
-    if gate.foreign_devices == 0 {
+    // A refusal or a spent cap is about a device that *does* exist: the operator must still be told why that
+    // device is not being offered (the 重新申请 entry lives on that state), so those two pass this door.
+    if gate.foreign_devices == 0 && !gate.silenced && !gate.capped {
+        if gate.foreign_off_path > 0 {
+            return KillDecision::Skip("foreign-no-default-route");
+        }
         return KillDecision::Skip("no-foreign-device");
     }
     if !gate.upstream_up {
@@ -815,6 +840,27 @@ pub fn kill_trigger_word(leaks: &[String]) -> String {
         }
     }
     parts.join("+")
+}
+
+/// Which device the offer may name, out of everything the classification saw.
+///
+/// Only a `foreign` device that carries `0.0.0.0/0` can be the leak's path: removing a device the traffic never
+/// crosses would disconnect somebody else's VPN and leave the leak exactly where it was (3rd rectification,
+/// 2026-12-29 — B1's field machine had `Xray Tunnel` / `Tailscale Tunnel` / `Meta Tunnel` and no offer, because the
+/// path device was never separated from the two residual nodes). Among several path devices the stronger evidence
+/// wins, and a named holder outranks a bare route: it says a running core is holding *this* adapter.
+pub fn kill_offer_target(candidates: &[KillCandidate]) -> Option<&KillCandidate> {
+    candidates
+        .iter()
+        .filter(|candidate| candidate.class == "foreign" && candidate.carries_default)
+        .max_by_key(|candidate| evidence_strength(&candidate.evidence))
+}
+
+/// How much a comma-joined evidence list says: a named holder first, then the number of independent classes.
+fn evidence_strength(evidence: &str) -> usize {
+    let classes = evidence.split(',').filter(|token| !token.trim().is_empty()).count();
+    let holder = evidence.split(',').any(|token| token.trim() == "foreign-holder");
+    usize::from(holder) * 100 + classes
 }
 
 /// P6: a loopback proxy pointing at a dead port is the only leak this probe can prove. A corporate upstream
@@ -1269,9 +1315,10 @@ mod tests {
         assert_eq!(kill_decision(&open), KillDecision::Offer);
 
         // Every skip is its own word, in the order the operator reads them.
-        let cases: [(KillGate, &'static str); 7] = [
+        let cases: [(KillGate, &'static str); 8] = [
             (KillGate { trigger_leaks: vec![], ..open.clone() }, "no-leak"),
             (KillGate { foreign_devices: 0, ..open.clone() }, "no-foreign-device"),
+            (KillGate { foreign_devices: 0, foreign_off_path: 2, ..open.clone() }, "foreign-no-default-route"),
             (KillGate { upstream_up: false, ..open.clone() }, "upstream-down"),
             (KillGate { patching: true, ..open.clone() }, "patching"),
             (KillGate { silenced: true, ..open.clone() }, "silenced"),
@@ -1286,6 +1333,58 @@ mod tests {
         // so the card can say "you said no" instead of a vague "not now".
         let both = KillGate { cooling: true, silenced: true, ..open.clone() };
         assert_eq!(kill_decision(&both), KillDecision::Skip("silenced"));
+    }
+
+    #[test]
+    fn the_offer_names_the_path_device_and_never_a_residual_node() {
+        // The 3rd-rectification field machine: two residual Wintun nodes and one live `Meta` on the default route.
+        let candidates = vec![
+            KillCandidate {
+                instance_id: "SWD\\WINTUN\\x".to_string(),
+                friendly_name: "Xray Tunnel".to_string(),
+                class: "unknown".to_string(),
+                evidence: "name-not-ours,stale-node".to_string(),
+                status: "Unknown".to_string(),
+                if_index: 0,
+                carries_default: false,
+                stale: true,
+            },
+            KillCandidate {
+                instance_id: "SWD\\WINTUN\\t".to_string(),
+                friendly_name: "Tailscale Tunnel".to_string(),
+                class: "foreign".to_string(),
+                evidence: "name-not-ours,desc-other-product".to_string(),
+                status: "OK".to_string(),
+                if_index: 5,
+                carries_default: false,
+                stale: false,
+            },
+            KillCandidate {
+                instance_id: "SWD\\WINTUN\\m".to_string(),
+                friendly_name: "Meta Tunnel".to_string(),
+                class: "foreign".to_string(),
+                evidence: "foreign-holder,route-holds-default".to_string(),
+                status: "OK".to_string(),
+                if_index: 20,
+                carries_default: true,
+                stale: false,
+            },
+        ];
+        let chosen = kill_offer_target(&candidates).expect("the path device is offerable");
+        assert_eq!(chosen.friendly_name, "Meta Tunnel");
+
+        // Two path devices: the one a running core is named on wins, not whichever came first in the table.
+        let mut both_path = candidates.clone();
+        both_path[1].carries_default = true;
+        both_path[1].evidence = "name-not-ours,desc-other-product,route-holds-default".to_string();
+        assert_eq!(kill_offer_target(&both_path).expect("offerable").friendly_name, "Meta Tunnel");
+
+        // Nothing on the path: no offer, whatever else the table says.
+        let mut off_path = candidates.clone();
+        for candidate in &mut off_path {
+            candidate.carries_default = false;
+        }
+        assert!(kill_offer_target(&off_path).is_none());
     }
 
     #[test]
