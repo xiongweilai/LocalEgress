@@ -3,7 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { ConfirmDialog } from "./components/Confirm";
 import type { ConfirmRequest } from "./components/Confirm";
 import { TopNav, NAV_ITEMS } from "./components/TopNav";
-import { ZoneNav, ZONES } from "./components/ZoneNav";
+import { ZoneNav } from "./components/ZoneNav";
 import type { ZoneId } from "./components/ZoneNav";
 import type { ViewId } from "./components/TopNav";
 import { TitleBar } from "./components/TitleBar";
@@ -24,6 +24,11 @@ import { Adapters } from "./views/Adapters";
 import { Checks } from "./views/Checks";
 import { Checklist } from "./views/Checklist";
 import { StatusOverview } from "./views/StatusOverview";
+import { RelayCenter } from "./views/RelayCenter";
+import { CoreManagement } from "./views/CoreManagement";
+import { SettingsZone } from "./views/SettingsZone";
+import { Diagnostics } from "./views/Diagnostics";
+import type { DiagnosticsTab } from "./views/Diagnostics";
 import { Connections } from "./views/Connections";
 import { Overview } from "./views/Overview";
 import { Quality } from "./views/Quality";
@@ -78,7 +83,9 @@ export default function App() {
   const [zone, setZone] = useState<ZoneId>("status");
   /** The old check area, now a diagnostics subpage of the zone layout. */
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const [diagnosticsTab, setDiagnosticsTab] = useState<DiagnosticsTab>("checks");
   const [checkBusy, setCheckBusy] = useState(false);
+  const [coreBusy, setCoreBusy] = useState(false);
   const [diag, setDiag] = useState<DiagDto | null>(null);
   const [diagError, setDiagError] = useState("");
   const [exporting, setExporting] = useState(false);
@@ -112,6 +119,9 @@ export default function App() {
 
   const configReader = useCallback(() => ipc.readConfig(), [epoch]);
   const { value: config } = usePolled(configReader, 30000);
+
+  const coreInfoReader = useCallback(() => ipc.readCoreInfo(), [epoch]);
+  const { value: coreInfo } = usePolled(coreInfoReader, 5000);
 
   // Boot gate: the first snapshot and config are the two facts every view depends on. Until they land,
   // primary actions are disabled so the user cannot click into an empty/half-loaded state. A 5 s stall is
@@ -182,6 +192,28 @@ export default function App() {
       setProbing(false);
     }
   }, []);
+
+  /** H2 核心管理: drop a core-switch request; the service owns heal/spawn/verify and automatic rollback. */
+  const onSwitchCore = useCallback(async (target: "mihomo" | "clash-rs") => {
+    setCoreBusy(true);
+    try {
+      await ipc.requestCoreSwitch(target);
+      setEpoch((value) => value + 1);
+      await new Promise((resolve) => window.setTimeout(resolve, 6000));
+      const after = await ipc.readSnapshot();
+      setEpoch((value) => value + 1);
+      const notice = after.status.lastError;
+      setFeedback(
+        notice
+          ? { tone: "warn", text: notice }
+          : { tone: "ok", text: `${t("zone.core.switch")}: ${target}` },
+      );
+    } catch (err) {
+      setFeedback({ tone: "bad", text: ipc.errorText(err) });
+    } finally {
+      setCoreBusy(false);
+    }
+  }, [t]);
 
   /** G5 "立即检查": ask the service for a fresh report; the audit block in status.json stays the truth. */
   const onCheckNow = useCallback(async () => {
@@ -419,7 +451,6 @@ export default function App() {
     ViewId,
     string
   >;
-  const zoneLabels = Object.fromEntries(ZONES.map((item) => [item.id, t(item.label)])) as Record<ZoneId, string>;
   const subtitle = snapshot?.status.time
     ? formatStamp(snapshot.status.time)
     : snapshotError
@@ -496,39 +527,77 @@ export default function App() {
             {layout === "zones" && !diagnosticsOpen && zone === "checklist" ? (
               <Checklist snapshot={snapshot} onOpenDiagnostics={() => setDiagnosticsOpen(true)} />
             ) : null}
+            {layout === "zones" && !diagnosticsOpen && zone === "relay" ? (
+              <RelayCenter
+                snapshot={snapshot}
+                config={config}
+                onRetry={() => setEpoch((value) => value + 1)}
+                onFeedback={setFeedback}
+              />
+            ) : null}
+            {layout === "zones" && !diagnosticsOpen && zone === "core" ? (
+              <CoreManagement
+                snapshot={snapshot}
+                coreInfo={coreInfo}
+                onSwitchCore={(target) => void onSwitchCore(target)}
+                switching={coreBusy}
+                onOpenDiagnostics={() => {
+                  setDiagnosticsTab("checks");
+                  setDiagnosticsOpen(true);
+                }}
+              />
+            ) : null}
+            {layout === "zones" && !diagnosticsOpen && zone === "settings" ? (
+              <SettingsZone
+                config={config}
+                actions={{
+                  ...actions,
+                  onOpenDiagnostics: () => {
+                    setDiagnosticsTab("upstream");
+                    setDiagnosticsOpen(true);
+                  },
+                }}
+              />
+            ) : null}
             {layout === "zones" && diagnosticsOpen ? (
-              <div>
-                <button
-                  type="button"
-                  onClick={() => setDiagnosticsOpen(false)}
-                  className="mb-3 text-[11.5px] text-faint hover:text-ink"
-                >
-                  ← {zoneLabels[zone]}
-                </button>
-                <Checks
-                  checks={checks ?? []}
-                  checksError={checksError}
-                  snapshot={snapshot}
-                  config={config}
-                  onExport={() => void onExport()}
-                  exporting={exporting}
-                  diag={diag}
-                  diagError={diagError}
-                  onOpenRoot={onOpenRoot}
-                  onOpenSettings={() => {
-                    setLayout("legacy");
-                    setView("settings");
-                  }}
-                  onRetryRecovery={() => void onRecovery()}
-                  recovering={recovering}
-                  recoveryNote={recoveryNote}
-                  diagnostics
-                  onOpenChecklist={() => {
-                    setDiagnosticsOpen(false);
-                    setZone("checklist");
-                  }}
-                />
-              </div>
+              <Diagnostics
+                initialTab={diagnosticsTab}
+                onBack={() => {
+                  setDiagnosticsOpen(false);
+                  setZone("status");
+                }}
+                checks={checks ?? []}
+                checksError={checksError}
+                snapshot={snapshot}
+                config={config}
+                listeners={listeners ?? []}
+                listenersError={listenersError}
+                reloadSignal={epoch}
+                connections={connections}
+                connectionsError={connectionsError}
+                quality={quality}
+                qualityError={qualityError}
+                adapters={adapters}
+                adaptersError={adaptersError}
+                feedback={feedback}
+                busy={busyAction}
+                onSaveUpstream={onSaveUpstream}
+                onSwitchUpstream={onSwitchUpstream}
+                switching={switchBusy}
+                onDismissFeedback={() => setFeedback(null)}
+                onSaveRules={onSaveRules}
+                onExport={() => void onExport()}
+                exporting={exporting}
+                diag={diag}
+                diagError={diagError}
+                onOpenRoot={onOpenRoot}
+                onOpenSettings={() => setDiagnosticsTab("upstream")}
+                onRetryRecovery={() => void onRecovery()}
+                recovering={recovering}
+                recoveryNote={recoveryNote}
+                onFeedback={setFeedback}
+                onRefresh={() => setEpoch((value) => value + 1)}
+              />
             ) : null}
             {layout === "legacy" && view === "overview" ? (
               <Overview

@@ -647,3 +647,47 @@ test("G5 passed-with-untested wording is fixed and the check table keeps all sev
   assert.ok(i18n.includes('"audit.tier.passed-with-untested": "检查完成 · {n} 项未测"'));
 });
 
+test("H2 strong-kill offer card is carried over verbatim as display only", () => {
+  const i18n = readFileSync(new URL("./i18n.tsx", import.meta.url), "utf8");
+  const card = readFileSync(new URL("../components/ForceKillCard.tsx", import.meta.url), "utf8");
+  const keys = [...i18n.matchAll(/"(ck\.kill[^"]+|ck\.standbyPatchConfirm)":/g)].map((m) => m[1]);
+  // 42 ck.kill* keys + ck.standbyPatchConfirm, each in both dictionaries.
+  assert.equal(keys.length, 86, "43 keys in English and 43 in Chinese");
+  assert.ok(i18n.includes('"ck.killTitle": "强杀对面 TUN"'));
+  assert.ok(i18n.includes('"ck.killReoffer": "重新申请"'));
+  assert.ok(i18n.includes('"ck.killSkip.silenced": "你说过这次不用；本会话不再提这个设备与这个泄露的组合。"'));
+  assert.ok(card.includes('t("zone.relay.unimplemented")'), "card registers j4.8 as unimplemented");
+  assert.ok(card.includes('t("zone.relay.killOnlyDisplay")'), "display-only note is visible");
+  assert.ok(!card.includes("requestKill"), "the window never sends a kill decision");
+  assert.ok(!card.includes("<GhostButton onClick={() => (armedKill"), "no execution arming");
+});
+
+test("H3 legacy nav is hidden, placeholder wording gone, no mihomo wording in the UI", () => {
+  const i18n = readFileSync(new URL("./i18n.tsx", import.meta.url), "utf8");
+  const nav = readFileSync(new URL("../components/ZoneNav.tsx", import.meta.url), "utf8");
+  const app = readFileSync(new URL("../App.tsx", import.meta.url), "utf8");
+  const diag = readFileSync(new URL("../views/Diagnostics.tsx", import.meta.url), "utf8");
+  assert.ok(!i18n.includes("zone.reserved"), "reserved placeholder key removed");
+  assert.ok(!i18n.includes("zone.corePlaceholder"), "core placeholder key removed");
+  // Exception: 核心管理区如实显示当前核心/回滚目标名（zone.core.rollbackMihomo）。
+  const outsideCoreZone = i18n.replace(/"zone\.core\.rollbackMihomo":[^\n]*\n/g, "");
+  assert.ok(!outsideCoreZone.includes("mihomo"), "no mihomo wording left outside core management");
+  assert.ok(app.includes('useState<"zones" | "legacy">("zones")'), "five-zone layout is the default");
+  assert.ok(nav.includes('t("zone.rollback")'), "one-step rollback switch is kept");
+  // Not a single legacy capability was lost: every retired view is mounted in the diagnostics subpage.
+  for (const name of ["Adapters", "Checks", "Connections", "Quality", "Rules", "Upstream"]) {
+    assert.ok(diag.includes(name), `${name} still reachable in diagnostics`);
+  }
+});
+
+test("H4 compat on by default and a compat change triggers cache flush plus re-check", () => {
+  const settings = readFileSync(new URL("../views/SettingsZone.tsx", import.meta.url), "utf8");
+  const ipc = readFileSync(new URL("./ipc.ts", import.meta.url), "utf8");
+  assert.ok(settings.includes("config?.agentCompat ?? true"), "compat defaults on in the draft");
+  assert.ok(settings.includes("ipc.flushDnsCache()"), "OS DNS cache is flushed on compat change");
+  assert.ok(settings.includes("ipc.requestAudit()"), "a fresh check is requested on compat change");
+  assert.ok(settings.includes('t("zone.settings.recheckNotice")'), "re-check is announced, not silent");
+  assert.ok(ipc.includes("auditMaxAgeS?: number"), "expiry is configurable");
+  assert.ok(ipc.includes("autoPatch?: boolean"), "patch policy is configurable");
+});
+

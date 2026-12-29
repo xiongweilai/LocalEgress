@@ -75,6 +75,35 @@ export interface AuditReport {
   message: string;
 }
 
+/** H2 补位中心: the 2.3.2 strong-kill offer shape, displayed verbatim (never executed here). */
+export interface KillCandidateDto {
+  friendlyName: string;
+  instanceId: string;
+  class: string;
+  evidence: string;
+  stale: boolean;
+  carriesDefault: boolean;
+}
+
+export interface KillOfferDto {
+  state: string;
+  device: string;
+  deviceName: string;
+  evidence: string;
+  trigger: string;
+  triggerEvidence: string;
+  carryV6: boolean;
+  appliedThisHour: number;
+  limitThisHour: number;
+  since: string;
+  result: string;
+  resultNote: string;
+  recheck: string;
+  skipReason: string;
+  restore: boolean;
+  candidates: KillCandidateDto[];
+}
+
 export interface AuditStatus {
   /** `checking` | `passed` | `leak-found` | `patching` | `upstream-down`; empty when the audit is off. */
   state: string;
@@ -89,6 +118,8 @@ export interface AuditStatus {
   last: AuditReport | null;
   /** T3.2: leaks seen before with the same fingerprint, persisted across restarts (`data/known-leaks.json`). */
   knownLeaks: KnownLeak[];
+  /** Absent in the 3.0 service baseline: j4.8 decision logic is not carried into this build. */
+  kill?: KillOfferDto | null;
 }
 
 /** T3.2: one leak already recorded, so a daily repeat is not dressed up as a new finding. */
@@ -184,8 +215,27 @@ export interface ConfigDto {
   logKeep: number;
   controllerEnabled: boolean;
   controllerPort: number;
-  /** Selected core (`mihomo` | `clash-rs`). Absent means `mihomo`. */
+  /** Selected core (`mihomo` | `clash-rs`). H1: absent means `clash-rs`. */
   coreKind: string;
+  autoPatch: boolean;
+  auditEnabled: boolean;
+  auditMaxAgeS: number;
+  auditDebounceS: number;
+}
+
+/** H2 核心管理: service-collected fingerprint facts; the GUI only displays them. */
+export interface CoreInfoDto {
+  coreKind: string;
+  version: string;
+  controllerOk: boolean;
+  tunEnable: boolean;
+  tunAdapter: string;
+  adapterPresent: boolean;
+  expectedProcess: string;
+  processName: string;
+  processRunning: boolean;
+  fakeIpPool: string;
+  configGenerated: boolean;
 }
 
 export type CheckState = "ok" | "warn" | "bad" | "unknown";
@@ -352,6 +402,10 @@ export interface SettingsEditDto {
   logKeep: number;
   agentCompat: boolean;
   agentCompatDomains: string[];
+  autoPatch?: boolean;
+  auditEnabled?: boolean;
+  auditMaxAgeS?: number;
+  auditDebounceS?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -429,6 +483,7 @@ export const readVersion = () => invoke<VersionDto>("read_version");
 export const listListeners = () => invoke<ListenerDto[]>("list_listeners");
 export const listAdapters = () => invoke<AdaptersDto>("list_adapters");
 export const readConfig = () => invoke<ConfigDto>("read_config");
+export const readCoreInfo = () => invoke<CoreInfoDto>("read_core_info");
 export const readChecks = () => invoke<CheckDto[]>("read_checks");
 export const readConnections = () => invoke<ConnectionsDto>("read_connections");
 
