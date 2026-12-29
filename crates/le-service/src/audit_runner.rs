@@ -937,6 +937,30 @@ pub enum Startup {
     Standby,
 }
 
+/// The startup posture after a report.
+///
+/// R4.2: the default posture is to stay out of the way — this is not "stand by *because* all seven passed",
+/// an unresolved leak stands by too and waits for a consented patch. J6 with the v6 gate: `auto_patch` may
+/// only take over when the takeover can actually clear the leak; a v4-only tunnel re-checks the same P2 leak
+/// and rolls back (2.3.1 field, 07:43), so it never runs unattended. Pure, so the gate is testable without a
+/// run.
+fn startup_after(
+    tier: Option<AuditTier>,
+    status: &le_core::audit::AuditStatus,
+    settings: &LocalEgressConfig,
+) -> Startup {
+    if settings.audit.stands_by_default() {
+        return Startup::Standby;
+    }
+    if tier == Some(AuditTier::Passed) {
+        return Startup::Proceed;
+    }
+    if settings.audit.auto_patch && status.patchable_when(settings.ip.ipv6).contains(&"j4.1") {
+        return Startup::Proceed;
+    }
+    Startup::Standby
+}
+
 pub struct AuditRuntime {
     pub status: AuditStatus,
     next_id: u64,
@@ -1113,18 +1137,7 @@ impl AuditRuntime {
         self.run(settings, watcher, "service-start", publish);
 
         let tier = self.status.tier();
-        // R4.2: the default posture is to stay out of the way. This is not "stand by *because* all seven
-        // passed" — an unresolved leak stands by too, telling first and waiting for a consented patch.
-        if settings.audit.stands_by_default() {
-            return Startup::Standby;
-        }
-        if tier == Some(AuditTier::Passed) {
-            return Startup::Proceed;
-        }
-        if settings.audit.auto_patch && self.status.patchable().contains(&"j4.1") {
-            return Startup::Proceed;
-        }
-        Startup::Standby
+        startup_after(tier, &self.status, settings)
     }
 
     /// One heartbeat: manual request, patch request, upstream watch, expiry, debounce.
@@ -1308,7 +1321,7 @@ impl AuditRuntime {
     }
 
     /// Close a patch with its outcome (L10). `result` is `ok` / `rolled-back` / `rollback-failed` /
-    /// `not-implemented`.
+    /// `not-implemented` / `refused` (the request itself cannot be honoured on this machine).
     pub fn patch_finish(&mut self, item: &str, result: &str, note: &str, watcher: &RotatingLogger, recovered: bool) {
         watcher
             .write_line(&format!("patch-result item={item} result={result} note={}", tidy(note.to_string())))
@@ -1338,6 +1351,12 @@ impl AuditRuntime {
     /// The window asked for a patch the service must refuse (j4.2/j4.4 are proposals, not code yet).
     pub fn patch_refuse(&mut self, item: &str, reason: &str, watcher: &RotatingLogger) {
         self.patch_finish(item, "not-implemented", reason, watcher, false);
+    }
+
+    /// The request names a real item, but this machine cannot honour it — the v6 gate. Logged as `refused`,
+    /// not as a failure of the mechanism: nothing was run, so nothing can have failed.
+    pub fn patch_refused(&mut self, item: &str, reason: &str, watcher: &RotatingLogger) {
+        self.patch_finish(item, "refused", reason, watcher, false);
     }
 
     fn enter(&mut self, state: AuditState, reason: &str, watcher: &RotatingLogger) {
@@ -1545,6 +1564,76 @@ mod tests {
         assert_eq!(reading(&probe, "ip"), "1.2.3.4");
         assert_eq!(reading(&probe, "country"), "SG");
         assert_eq!(extract(&probe.evidence, "sources="), "1.2.3.4");
+    }
+
+    #[test]
+    fn auto_patch_never_takes_over_a_leak_the_tunnel_cannot_carry() {
+        // The v6 gate, service side: a P2-only report on a v4-only tunnel must not let auto_patch proceed.
+        // 2.3.1 field, 07:43, is the evidence: that takeover rolled back after the same p2 leak.
+        let mut settings = LocalEgressConfig::default();
+        settings.audit.standby_default = Some(false);
+        settings.audit.auto_patch = true;
+        settings.ip.ipv6 = false;
+
+        let v6_only = || AuditStatus {
+            state: "leak-found".to_string(),
+            last: Some(AuditReport {
+                tier: Some(AuditTier::LeakFound),
+                probes: vec![
+                    ProbeResult::leak(ProbeId::P2, "local-prefix-echoed", "echo=x;local=y", 1, "direct-v6"),
+                    ProbeResult::pass(ProbeId::P1, "", 1, "upstream-socks5"),
+                ],
+                ..AuditReport::default()
+            }),
+            ..AuditStatus::default()
+        };
+        assert_eq!(startup_after(Some(AuditTier::LeakFound), &v6_only(), &settings), Startup::Standby);
+
+        // The same leak on a tunnel that carries v6 is the case j4.1 exists for.
+        settings.ip.ipv6 = true;
+        assert_eq!(startup_after(Some(AuditTier::LeakFound), &v6_only(), &settings), Startup::Proceed);
+
+        // A dead proxy residue is j4.3's business, not j4.1's: auto_patch stays off the tunnel either way.
+        settings.ip.ipv6 = false;
+        let residue = AuditStatus {
+            state: "leak-found".to_string(),
+            last: Some(AuditReport {
+                tier: Some(AuditTier::LeakFound),
+                probes: vec![ProbeResult::leak(ProbeId::P6, "dead-loopback", "enable=1", 1, "system")],
+                ..AuditReport::default()
+            }),
+            ..AuditStatus::default()
+        };
+        assert_eq!(startup_after(Some(AuditTier::LeakFound), &residue, &settings), Startup::Standby);
+
+        // And a passing report proceeds as it always did.
+        assert_eq!(startup_after(Some(AuditTier::Passed), &residue, &settings), Startup::Proceed);
+    }
+
+    #[test]
+    fn a_refused_patch_says_refused_not_failed() {
+        // The gate's log line: `result=refused`, and the reason survives in the status note. A proposal that is
+        // not in this build stays `not-implemented` — the two must not be confused.
+        let dir = std::env::temp_dir().join(format!(
+            "le-patch-refused-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let log = RotatingLogger::new(dir.join("watcher.log"), 10, 5);
+        let mut runtime = AuditRuntime::new();
+        runtime.patch_refused("j4.1", "v6-not-carried: the tunnel does not carry IPv6", &log);
+        runtime.patch_refuse("j4.2", "this mechanism is a proposal", &log);
+
+        let text = std::fs::read_to_string(log.path()).unwrap_or_default();
+        assert!(text.contains("patch-result item=j4.1 result=refused note=v6-not-carried"), "{text}");
+        assert!(text.contains("patch-result item=j4.2 result=not-implemented"), "{text}");
+        assert!(!runtime.patching, "a refused patch is closed, not left patching");
+        assert!(runtime.status.patch_item.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// L8's state line, as one line, with the from/to/reason triple the operations reader greps for.

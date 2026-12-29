@@ -447,9 +447,17 @@ impl AuditStatus {
     /// The leaks that a patch item can address, in J4 order: `["j4.1","j4.2","j4.3","j4.4"]`.
     /// P1/P4/P5 leaks (J4.5) are told, never patched, so they are not in this list.
     pub fn patchable(&self) -> Vec<&'static str> {
+        self.patchable_when(true)
+    }
+
+    /// `patchable`, narrowed by what the tunnel can carry. `carry_v6` is the core's own `ip.ipv6`: on a
+    /// v4-only tunnel a P2 leak cannot be cleared by any takeover — 2.3.1 field, 07:43, started j4.1,
+    /// verified, re-checked the same `p2 leak` and rolled back — so j4.1 is not listed then. The service
+    /// and the window ask the same question, so neither can offer a fix that is known to roll back.
+    pub fn patchable_when(&self, carry_v6: bool) -> Vec<&'static str> {
         let Some(report) = self.last.as_ref() else { return Vec::new() };
         let mut items = Vec::new();
-        if report.leaks_at(ProbeId::P2) {
+        if report.leaks_at(ProbeId::P2) && carry_v6 {
             items.push("j4.1");
         }
         if report.leaks_at(ProbeId::P3) {
@@ -462,6 +470,11 @@ impl AuditStatus {
             items.push("j4.4");
         }
         items
+    }
+
+    /// The one reason a consented j4.1 must be refused: the leak is IPv6 and the tunnel does not carry it.
+    pub fn j4_1_blocked_by_v6(&self, carry_v6: bool) -> bool {
+        !carry_v6 && self.patchable_when(true).contains(&"j4.1")
     }
 }
 
@@ -1031,6 +1044,42 @@ mod tests {
         // P4 is J4.5: told, never patched. P2/P6 map to j4.1/j4.3 in that order.
         assert_eq!(status.patchable(), vec!["j4.1", "j4.3"]);
         assert_eq!(status.leaks(), 3);
+    }
+
+    #[test]
+    fn a_v4_only_tunnel_offers_no_j4_1() {
+        // 2.3.1 field, 07:43: j4.1 on a v4-only tunnel took over, re-checked the same p2 leak and rolled
+        // back. The item must not be listed when the tunnel cannot carry the leak away.
+        let v6_only = AuditReport {
+            tier: Some(AuditTier::LeakFound),
+            probes: vec![leak(ProbeId::P2), pass(ProbeId::P1), pass(ProbeId::P4)],
+            ..Default::default()
+        };
+        let status = AuditStatus { state: "leak-found".to_string(), last: Some(v6_only), ..Default::default() };
+        assert_eq!(status.patchable_when(false), Vec::<&str>::new());
+        assert_eq!(status.patchable_when(true), vec!["j4.1"]);
+        assert!(status.j4_1_blocked_by_v6(false));
+        assert!(!status.j4_1_blocked_by_v6(true));
+
+        // A co-existing P6 leak keeps its own fixer: j4.3 can still clear the residue, the v6 gate is only
+        // about j4.1.
+        let both = AuditReport {
+            tier: Some(AuditTier::LeakFound),
+            probes: vec![leak(ProbeId::P2), leak(ProbeId::P6)],
+            ..Default::default()
+        };
+        let status = AuditStatus { state: "leak-found".to_string(), last: Some(both), ..Default::default() };
+        assert_eq!(status.patchable_when(false), vec!["j4.3"]);
+        assert!(status.j4_1_blocked_by_v6(false), "j4.1 itself is still gated");
+
+        // No P2 leak, nothing gated.
+        let residue = AuditReport {
+            tier: Some(AuditTier::LeakFound),
+            probes: vec![leak(ProbeId::P6)],
+            ..Default::default()
+        };
+        let status = AuditStatus { state: "leak-found".to_string(), last: Some(residue), ..Default::default() };
+        assert!(!status.j4_1_blocked_by_v6(false));
     }
 
     #[test]

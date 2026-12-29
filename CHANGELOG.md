@@ -62,7 +62,7 @@ WebRTC leak stops reading like news.** (整改施工包二 T1–T5; merge and ta
 - **The patch entry does not offer a fix it cannot deliver.** 2.3.1 field, 07:43: with `ip.ipv6=false` the j4.1
   takeover started, verified, re-checked `p2 leak`, and honestly rolled back — after deleting and recreating the
   shared `Meta` adapter, which the user's other VPN then rebuilds. `standbyPatch` now takes the core's `ipv6`
-  reading and, when the tunnel cannot carry v6, offers nothing for a v6-only leak and says why (j4.6 pending).
+  reading and, when the tunnel cannot carry v6, offers nothing for a v6-only leak and says why (j4.7 pending).
 - **The window names itself `gui`** in the request files, so the service logs `patch-enter item=… by=gui` —
   the word R5 names — instead of `by=LocalEgress window`.
 

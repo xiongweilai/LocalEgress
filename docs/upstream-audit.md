@@ -102,17 +102,31 @@ weight on the *leak* side:
 The table keeps all seven rows. A sentinel row is **never** shown as `pass` and never hidden; when the sentinel
 answers `untested`, the panel adds one line saying that this reading can only prove a leak.
 
+**A gold report is not reachable on a v6-carrying WAN while `ip.ipv6=false`** (2026-12-29 decision, R5-1). P2
+then reads `leak` on every run — a correct reading, not a probe fault — so `tier` is `leak-found` and the gold
+capsule stays dark, no matter how well the other six probes do. That is the shipped product stance: the way to a
+gold report is j4.7 (the tunnel carrying IPv6, or an explicit decision that v6-egress is known behaviour), not
+a looser verdict rule. Do not "fix" P2 to make the capsule light: this paragraph exists so nobody tries.
+
 ## Patch items (J4)
 
 A leak is told first (J3). A patch runs only when the operator asks for it — `auto_patch` is off.
 
-| item | leak | action | status in 2.3.0 |
+| item | leak | action | status |
 | --- | --- | --- | --- |
-| j4.1 | P2 | start the core and let the existing TUN carry v6 away from the adapter | **implemented** (consent + re-check + rollback) |
+| j4.1 | P2 | start the core and let the tunnel carry traffic off the physical adapter | **implemented** (consent + re-check + rollback), **gated**: offered only when the tunnel carries IPv6 (`ip.ipv6=true`) |
 | j4.2 | P3 | take the resolvers over | proposal only; `patch-result … not-implemented` |
 | j4.3 | P6 | clear the dead loopback proxy residue in the user hive | **implemented** (window clears, service re-checks P6) |
 | j4.4 | P7 | switch the fake-IP mode off | proposal only; `patch-result … not-implemented` |
 | j4.5 | P1/P4/P5 | tell only — nothing is patched | by design |
+| j4.6 (proposal) | P5 | WebRTC/UDP out of the tunnel (`docs/雷霆检查-2.3.1-WebRTC补位提案.md`) | proposal only — **this number is the UDP item** |
+| j4.7 (proposal) | P2 | make the tunnel carry IPv6 | proposal only — the item that would make P2's leak clearable |
+
+Both the service and the window ask `patchable_when(carry_v6)`: on a v4-only tunnel a p2 leak has no patch, so
+j4.1 is neither listed nor run. A request that names it anyway is closed with
+`patch-result item=j4.1 result=refused note=v6-not-carried: …` — refused, not failed, because nothing ran.
+Field evidence (2.3.1, 07:43) is what set this: the takeover started, verified, re-read the same leak and rolled
+back, at the cost of deleting and recreating the shared `Meta` adapter.
 
 A patch that fails its own re-check is rolled back: j4.1 terminates the core it started
 (`patch-rollback item=j4.1 core=terminated adapter=released routes=untouched`), and the state returns to

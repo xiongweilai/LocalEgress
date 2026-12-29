@@ -424,7 +424,9 @@ impl Supervisor {
                     // meanings: "recover the tunnel" in an audit-off install, "take over against J1" in a
                     // standby one. The window now shows the补位 button instead; this line is the safety net
                     // for a request written by an older window.
-                    let patchable = status.audit.patchable();
+                    // Service-side twin of the window's gate: a v4-only tunnel cannot clear a v6 leak, so j4.1
+                    // is not listed there either (2.3.1 field, 07:43: takeover → same p2 leak → rollback).
+                    let patchable = status.audit.patchable_when(settings.ip.ipv6);
                     let patchable_word = if patchable.is_empty() { "none".to_string() } else { patchable.join(",") };
                     logs.watcher
                         .write_line(&evidence::line(
@@ -642,6 +644,21 @@ impl Supervisor {
 
         match item {
             "j4.1" => {
+                // The gate (2.3.1 field, 07:43): on a v4-only tunnel the takeover starts, verifies, re-checks
+                // the same `p2 leak` and rolls back — after deleting and recreating the shared `Meta` adapter
+                // that the user's other VPN then rebuilds. A known-inert patch is refused, not run.
+                if status.audit.j4_1_blocked_by_v6(settings.ip.ipv6) {
+                    audit.patch_refused(
+                        "j4.1",
+                        "v6-not-carried: the tunnel does not carry IPv6 (ip.ipv6=false), so this takeover would re-check the same P2 leak and roll back; j4.7 is the item that would carry it",
+                        &logs.watcher,
+                    );
+                    publish_with(status, audit, logs);
+                    logs.guard(
+                        "patch j4.1 refused: the tunnel does not carry IPv6, so the takeover cannot clear P2",
+                    );
+                    return;
+                }
                 // The declared mechanism (U10): the consented takeover starts the core exactly like a normal
                 // start — same heal, same verifier — and the re-check decides whether the leak is gone.
                 audit.patch_enter("j4.1", by, &logs.watcher);
