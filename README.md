@@ -4,12 +4,17 @@ Local egress governance layer for Windows. It turns any local SOCKS5/HTTP proxy 
 
 LocalEgress is **not** a proxy client: it does not provide nodes, subscriptions, or protocols. It sits between your existing local proxy app and Windows.
 
-Version **2.3.1** — Rust + Tauri v2 rewrite of the legacy C# 1.1.7 client (archived on the `legacy-csharp` branch).
+Version **2.3.2** — Rust + Tauri v2 rewrite of the legacy C# 1.1.7 client (archived on the `legacy-csharp` branch).
+
+2.3.2 adds j4.8, the strong-kill: when another product's TUN is what holds a P2/P5 leak, the window offers to
+remove **that device node** — only after the operator nods, never a process, never on a timer — then takes over
+and re-checks per item. It is not p2's cure: on a v4-only tunnel the card says so before the click.
+(`docs/雷霆检查-2.3.2-强杀对面TUN.md`; what is still unverified: `docs/雷霆检查-2.3.2-未测试清单.md`.)
 
 2.3.1 is the first real-machine follow-up: the IPv6 / key-site-region / AI-domain probes measure again behind
 HTTPS (T1), standby no longer paints the old check table red and its recovery entry now *is* the audit's patch
 chain (T2), and a WebRTC leak that has been seen before is labelled with its first sighting instead of reading
-as news (T3). Merge and tags stay frozen until the T-package review and the six-step run pass.
+as news (T3).
 
 ## Highlights
 

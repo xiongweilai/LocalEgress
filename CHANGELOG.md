@@ -2,6 +2,79 @@
 
 The Rust + Tauri line. The legacy C# 1.1.7 client lives on the `legacy-csharp` branch and is not listed here.
 
+## 2.3.2 — 2026-12-29
+
+**j4.8: the one item that removes something which is not ours, and only after the operator nods.** (施工包
+`展开稿与施工包-强杀对面TUN.md`; mechanism and log contract in `docs/雷霆检查-2.3.2-强杀对面TUN.md`.)
+
+### Added — j4.8 (K1–K7)
+
+- **K1 classification** (`le-service::kill_foreign::classify`): `own` / `foreign` / `unknown`, and `foreign`
+  needs **two independent evidence classes** (`name-not-ours`, `foreign-holder`, `route-holds-default`,
+  `desc-other-product`). A shared friendly name is not evidence: 2.3.1 field, our tunnel and the other VPN are
+  both `Meta`. While our own core runs, **every device is `unknown`** — two identical adapters cannot be told
+  apart in the PnP view, and a guess there deletes our own tunnel.
+- **K2 gate** (`audit::kill_decision`, pure): only this round's `p2`/`p5` leak triggers; `untested`, the
+  sentinel and p7-alone never do. Skips are their own words — `no-leak`, `no-foreign-device`, `upstream-down`,
+  `patching`, `silenced`, `cooling`, `capped`.
+- **K3 consent**: the service only publishes an offer (`status.json` → `audit.kill`); the window writes
+  `data/kill-request.json` (`approved`/`rejected`/`restore`), consumed once. An approval that names a device the
+  service did not offer is refused. Nothing here can run on a timer (X8).
+- **K4 execution**: snapshot → re-classify → `kill-apply` → `pnputil /remove-device <instance id>` (≤2 attempts)
+  → the PnP table asked again → takeover through the same heal/spawn/verify as a normal start → one full
+  re-check read back **per item** (`p2:…,p5:…,p7:…`). No process is ever touched (X7).
+- **K5 rollback and restore**: a kill that does not clear every triggering leak is rolled back, half-fixed
+  included (V3); a failed removal or a dead core leaves `restore=true` and the entry reachable. Restore stops
+  our tunnel and clears our state — the removed adapter belongs to the other product and it rebuilds it.
+- **K6 timers**: `data/kill-state.json` keeps executions for the 5-minute cooldown and the 3-per-hour cap, keyed
+  by **friendly name** (a rebuilt device gets a new guid); a declined device+leak pair is remembered in
+  `data/kill-declined.json` and is not offered again this session.
+- **K7 evidence lines**: `kill-classify`, `kill-offer`, `kill-skip`, `kill-decision`, `kill-apply`, `kill-exec`,
+  `kill-result`, `kill-rollback`, `kill-restore`.
+- **Window**: a strong-kill card on the checks page — identity, evidence, trigger evidence, what it can and
+  cannot fix (`ip.ipv6=false` ⇒ "this will not clear P2"), what it costs, how many are left this hour, approve
+  (two clicks) / not this time / undo the last kill.
+- **Version 2.3.2** across the workspace and `scripts/package.ps1`; `docs/雷霆检查-2.3.2-未测试清单.md` lists
+  what this commit did **not** verify (B1–B6 have no real-machine evidence yet).
+
+### Fixed — after the review (`审查-j4.8强杀.md`)
+
+- **A rejection lasts the session, not the install.** `data/kill-declined.json` is gone (memory only): a service
+  restart asks again, and the card carries a **重新申请** entry (`decision=reoffer`) that clears this leak's
+  refusals and lets the same gate decide — cooling and the hourly cap still apply.
+- **`foreign-holder` is attributed, not sprayed.** `core_holders` answers a machine-wide question, so the fact is
+  attached to a device only when exactly one Wintun device exists (`kill_foreign::holder_is_attributable`). Two
+  adapters on one machine can no longer be called another product's on a stranger's process plus one weak
+  class; tests cover the two-device shape that used to misfire and the single-device B1 shape.
+- **Log names recorded.** The K7 section of the doc now maps every name in the package to the implemented one and
+  says which are new (`kill-skip`, `kill-rollback`) and which are not implemented (`decision=expired`).
+
+### Fixed — after the B1 field run (`整改包三-j4.8真机.md`)
+
+The first field run of 2.3.2 (2026-12-29 09:33) produced no card, and the log said why: three Wintun nodes, all
+`unknown`, `Meta evidence=none`, `kill-skip reason=no-foreign-device foreign=0`, repeated every ~3 seconds.
+
+- **The device↔adapter join never matched.** `Get-NetAdapter` spells the id `SWD\Wintun\{…}` while the PnP table
+  spells it `SWD\WINTUN\{…}`; the comparison was `-ceq`, so every device came back with `ifIndex=0` and an empty
+  description — `route-holds-default` and `desc-other-product` could not speak at all. Now `-ieq`, and
+  `-IncludeHidden` keeps a disconnected adapter in the join.
+- **`foreign-holder` is attributed per device by the default route** (`kill_foreign::holder_instance`): a TUN-mode
+  core only captures traffic through the adapter that carries `0.0.0.0/0`, and a node without an adapter cannot be
+  held. The fact lands on that single adapter; two carriers or none ⇒ nobody. The old "exactly one Wintun device"
+  rule meant a three-node machine attributed it to nobody, which is exactly what B1 hit.
+- **A residual node is never a target.** `stale-node` is recorded and explained, never counted as a positive class,
+  and a node without an adapter is always `unknown`.
+- **The offer only names the leak's path** (`audit::kill_offer_target`): `foreign` **and** `carriesDefault`. A
+  device with no default route is listed but never offered, and the gate says so in its own word —
+  `foreign-no-default-route`. Killing an adapter the traffic never crosses would disconnect somebody's VPN and
+  leave the leak in place.
+- **`silenced` / `capped` were unreachable**: the "no device to remove" door closed first, so the refusal state and
+  its 重新申请 entry could never appear. Those two now pass that door.
+- **`kill-classify` / `kill-skip` are written per change** (`ClassifyLog` / `SkipLog`), plus one `class=gone` row
+  when a node disappears. A wall of identical rows is not evidence.
+- **The checks page names every device it looked at**, with each evidence class in words, "residual node (no
+  adapter)" and "carries no default route" spelled out — the card appears even when the gate offered nothing.
+
 ## 2.3.1 — 2026-12-29
 
 **After the first real-machine run of 2.3.0: the probes measure again, standby stops looking broken, and a known

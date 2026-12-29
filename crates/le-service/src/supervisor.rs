@@ -20,7 +20,7 @@ use le_core::controller::{ControllerClient, Expectation};
 use le_core::follow::{FollowCandidate, FollowDecision, FollowGuard};
 use le_core::fsx::{atomic_write, read_text, local_stamp, RotatingLogger};
 use le_core::history::record_upstream_history;
-use le_core::journal::{RecoveryRequest, StateJournal};
+use le_core::journal::{KillRequest, RecoveryRequest, StateJournal};
 use le_core::lease::{Lease, LeaseError, LeaseOptions, LeasePhase, DEFAULT_STALE_AFTER, LEASE_OWNER};
 use le_core::probe::{handshake_kind, probe_kind};
 use le_core::render;
@@ -72,6 +72,7 @@ const RECOVERY_COOLDOWN: Duration = Duration::from_secs(5);
 use crate::core_proc::{self, CoreProcess, CoreSpec};
 use crate::hotspot::{self, Action as HotspotAction, Binding, Machine as HotspotMachine, Phase};
 use crate::tun_heal;
+use crate::kill_foreign::{self, KillBook};
 
 /// Lab override for the core command line; unset in production.
 pub const CORE_CMD_ENV: &str = "LOCALEGRESS_CORE_CMD";
@@ -371,6 +372,16 @@ impl Supervisor {
         // straight back into the same wall.
         let mut last_tun_fail = (status.service == TUN_START_FAILED).then(Instant::now);
 
+        // j4.8 (K3.3/K6.4): the book that carries the two timers and the report the current offer was computed
+        // from. The declined devices live **in memory only** — a rejection is "not this time", never a setting:
+        // a restart (or the manual 重新申请 entry) is a new chance to ask, which is what the review requires.
+        let mut kill_book = KillBook::load(&paths.kill_state_file());
+        let mut kill_declined: Vec<String> = Vec::new();
+        let mut kill_offer_from: Option<String> = None;
+        // 3rd rectification: the two log gates that keep repeated heartbeats out of `watcher.log`.
+        let mut kill_classify_log = kill_foreign::ClassifyLog::default();
+        let mut kill_skip_log = kill_foreign::SkipLog::default();
+
         let mut next_tick = Instant::now();
         loop {
             if stop.load(Ordering::SeqCst) {
@@ -394,6 +405,29 @@ impl Supervisor {
                     &request,
                 );
                 last_tun_fail = (status.service == TUN_START_FAILED).then(Instant::now);
+                self.publish(&paths, &mut status, &logs);
+            }
+
+            // 0b. j4.8's answer, consumed exactly once. Same contract as the patch request: the window writes
+            //     this file only from an explicit button, so "no file" means "no consent" and nothing runs.
+            if let Some(request) = take_kill_request(&paths.kill_request_file()) {
+                self.handle_kill(
+                    &paths,
+                    &settings,
+                    &mut status,
+                    &logs,
+                    &mut audit,
+                    &mut core,
+                    stop,
+                    &mut tun_baseline,
+                    &mut tun_healed,
+                    &mut ledger,
+                    &mut kill_book,
+                    &mut kill_declined,
+                    &request,
+                );
+                last_tun_fail = (status.service == TUN_START_FAILED).then(Instant::now);
+                kill_offer_from = None;
                 self.publish(&paths, &mut status, &logs);
             }
 
@@ -600,6 +634,23 @@ impl Supervisor {
                     };
                     audit.tick(&paths, &settings, &logs.watcher, &fingerprint, &publish_audit);
                     audit.mirror(&mut status);
+                    // j4.8: the offer is recomputed once per finished report (K2.5), and the classification is
+                    // only paid for when there is something to classify — a passing table costs no PowerShell.
+                    let patching = audit.patching;
+                    self.refresh_kill(
+                        &paths,
+                        &settings,
+                        &mut audit,
+                        &logs,
+                        core.is_some(),
+                        patching,
+                        &kill_book,
+                        &kill_declined,
+                        &mut kill_classify_log,
+                        &mut kill_skip_log,
+                        &mut kill_offer_from,
+                    );
+                    audit.mirror(&mut status);
                 }
                 self.publish(&paths, &mut status, &logs);
                 next_tick = Instant::now() + self.cfg.tick;
@@ -681,6 +732,7 @@ impl Supervisor {
                     tun_baseline,
                     tun_healed,
                     ledger,
+                    "patch-j4.1",
                 );
                 let audit_base = status.clone();
                 let audit_publish = |state: &le_core::audit::AuditStatus| {
@@ -768,8 +820,569 @@ impl Supervisor {
         }
     }
 
+    /// j4.8 (K2/K6): decide whether a strong-kill may be offered, and publish the offer for the window.
+    ///
+    /// Called once per finished report. The classification costs two PowerShell calls, so it is only made when
+    /// a trigger leak exists — a passing or upstream-down table never pays for it. Both log lines are written
+    /// **per change** (`ClassifyLog` / `SkipLog`): the 09:33 field log repeated the same block every heartbeat,
+    /// which Muse cannot read as evidence (3rd rectification).
+    #[allow(clippy::too_many_arguments)]
+    fn refresh_kill(
+        &self,
+        paths: &AppPaths,
+        settings: &LocalEgressConfig,
+        audit: &mut AuditRuntime,
+        logs: &Logs,
+        core_running: bool,
+        patching: bool,
+        book: &KillBook,
+        declined: &[String],
+        classify_log: &mut kill_foreign::ClassifyLog,
+        skip_log: &mut kill_foreign::SkipLog,
+        offer_from: &mut Option<String>,
+    ) {
+        if !settings.audit.is_enabled() {
+            audit.status.kill = le_core::audit::KillStatus::default();
+            classify_log.clear();
+            skip_log.clear();
+            return;
+        }
+        // An execution owns the block until it closes it (K4); a report arriving mid-kill must not rewrite it.
+        if audit.status.kill.state == "executing" {
+            return;
+        }
+        let report_id = audit.status.last.as_ref().map(|report| report.id.to_string()).unwrap_or_default();
+        let trigger = audit.status.kill_trigger_leaks();
+        if trigger.is_empty() {
+            // Nothing to kill for. A finished result stays readable until the next report, but the offer is gone.
+            let keep_result = audit.status.kill.result.clone();
+            if keep_result.is_empty() {
+                audit.status.kill = le_core::audit::KillStatus::default();
+            } else {
+                audit.status.kill.state = "done".to_string();
+                audit.status.kill.skip_reason = "no-leak".to_string();
+                audit.status.kill.device.clear();
+                audit.status.kill.device_name.clear();
+            }
+            *offer_from = None;
+            classify_log.clear();
+            skip_log.clear();
+            return;
+        }
+        let trigger_word = le_core::audit::kill_trigger_word(&trigger);
+        if report_id.is_empty() {
+            return;
+        }
+        if offer_from.as_deref() == Some(report_id.as_str()) && audit.status.kill.state == "offered" {
+            return;
+        }
+
+        let now = now_ms();
+        let foreign_holders: usize = tun_heal::core_holders(paths.root())
+            .into_iter()
+            .filter(|holder| holder.foreign)
+            .count();
+        let devices = kill_foreign::list_wintun_devices().unwrap_or_default();
+        let default_indexes = kill_foreign::default_route_indexes();
+        let candidates = kill_foreign::classify(
+            &devices,
+            &settings.tun.adapter_name,
+            core_running,
+            foreign_holders,
+            &default_indexes,
+        );
+        // 3rd rectification (2026-12-29): the field log repeated the same three `kill-classify` rows and the same
+        // `kill-skip` line every ~3 seconds. A row is now written when a device's class/evidence/status changes,
+        // once when a node disappears, and never otherwise.
+        let (changed, gone) = classify_log.diff(&candidates);
+        for candidate in changed {
+            logs.watcher
+                .write_line(&evidence::line(
+                    "kill-classify",
+                    &[
+                        ("device", &candidate.friendly_name),
+                        ("instance", &candidate.instance_id),
+                        ("class", &candidate.class),
+                        ("evidence", if candidate.evidence.is_empty() { "none" } else { &candidate.evidence }),
+                        ("carries-default", if candidate.carries_default { "1" } else { "0" }),
+                    ],
+                ))
+                .ok();
+        }
+        for (instance, name) in gone {
+            logs.watcher
+                .write_line(&evidence::line(
+                    "kill-classify",
+                    &[
+                        ("device", &name),
+                        ("instance", &instance),
+                        ("class", "gone"),
+                        ("evidence", "node-removed"),
+                    ],
+                ))
+                .ok();
+        }
+
+        // The offer can only name a device whose adapter carries the leak's path (3rd rectification):
+        // `0.0.0.0/0` on its ifIndex, and `foreign` from two positive evidence classes.
+        let on_path: Vec<&le_core::audit::KillCandidate> = candidates
+            .iter()
+            .filter(|candidate| candidate.class == "foreign" && candidate.carries_default)
+            .collect();
+        let off_path = candidates
+            .iter()
+            .filter(|candidate| candidate.class == "foreign" && !candidate.carries_default)
+            .count();
+        let key_of = |candidate: &le_core::audit::KillCandidate| {
+            format!("{}|{}", kill_foreign::fingerprint(&candidate.friendly_name), trigger_word)
+        };
+        let eligible: Vec<&le_core::audit::KillCandidate> = on_path
+            .iter()
+            .copied()
+            .filter(|candidate| {
+                !declined.contains(&key_of(candidate)) && !book.capped(&candidate.friendly_name, now)
+            })
+            .collect();
+        let silenced = !on_path.is_empty()
+            && eligible.is_empty()
+            && on_path.iter().all(|candidate| declined.contains(&key_of(candidate)));
+        let capped = !on_path.is_empty() && eligible.is_empty() && !silenced;
+
+        let upstream_down = audit
+            .status
+            .last
+            .as_ref()
+            .and_then(|report| report.tier)
+            .map(|tier| tier == le_core::audit::AuditTier::UpstreamDown)
+            .unwrap_or(false);
+        let gate = le_core::audit::KillGate {
+            trigger_leaks: trigger.clone(),
+            foreign_devices: eligible.len(),
+            foreign_off_path: off_path,
+            upstream_up: !upstream_down,
+            patching,
+            cooling: book.cooling(now),
+            capped,
+            silenced,
+        };
+        let restore = audit.status.kill.restore;
+        let mut next = le_core::audit::KillStatus {
+            trigger: trigger_word.clone(),
+            trigger_evidence: trigger_evidence(&audit.status, &trigger),
+            carry_v6: settings.ip.ipv6,
+            restore,
+            candidates: candidates.clone(),
+            ..Default::default()
+        };
+        match le_core::audit::kill_decision(&gate) {
+            le_core::audit::KillDecision::Offer => {
+                let pool: Vec<le_core::audit::KillCandidate> =
+                    eligible.iter().map(|candidate| (*candidate).clone()).collect();
+                let chosen = le_core::audit::kill_offer_target(&pool)
+                    .cloned()
+                    .unwrap_or_else(|| pool[0].clone());
+                next.state = "offered".to_string();
+                next.since = local_stamp();
+                next.device = chosen.instance_id.clone();
+                next.device_name = chosen.friendly_name.clone();
+                next.device_class = chosen.class.clone();
+                next.evidence = chosen.evidence.clone();
+                next.applied_this_hour = book.applied_this_hour(&chosen.friendly_name, now);
+                next.limit_this_hour = kill_foreign::CAP_PER_HOUR as u32;
+                logs.watcher
+                    .write_line(&evidence::line(
+                        "kill-offer",
+                        &[
+                            ("device", &chosen.friendly_name),
+                            ("instance", &chosen.instance_id),
+                            ("trigger", &trigger_word),
+                            ("gate", "open"),
+                            ("carry-v6", if settings.ip.ipv6 { "1" } else { "0" }),
+                        ],
+                    ))
+                    .ok();
+            }
+            le_core::audit::KillDecision::Skip(reason) => {
+                next.state = "skipped".to_string();
+                next.since = local_stamp();
+                next.skip_reason = reason.to_string();
+                next.applied_this_hour = 0;
+                next.limit_this_hour = kill_foreign::CAP_PER_HOUR as u32;
+                // One line per changed skip state — the field log wrote the same `no-foreign-device` row every
+                // heartbeat, which is not evidence (3rd rectification).
+                let signature = format!(
+                    "{reason}|{trigger_word}|{}|{}|{}",
+                    on_path.len(),
+                    off_path,
+                    eligible.len()
+                );
+                if skip_log.changed(&signature) {
+                    logs.watcher
+                        .write_line(&evidence::line(
+                            "kill-skip",
+                            &[
+                                ("reason", reason),
+                                ("trigger", &trigger_word),
+                                ("foreign", &on_path.len().to_string()),
+                                ("off-path", &off_path.to_string()),
+                            ],
+                        ))
+                        .ok();
+                }
+            }
+        }
+        audit.status.kill = next;
+        *offer_from = Some(report_id);
+    }
+
+    /// j4.8 (K4/K5): execute a consented kill, or record a refusal/restore. Never reached without a request
+    /// file, which the window writes only from an explicit button (K3.1).
+    ///
+    /// The order is the package's: snapshot → re-classify → `kill-apply` → remove (≤2 attempts) → `kill-exec` →
+    /// takeover → per-item re-check → `kill-result`. Every exit that changed the machine leaves `restore=true`.
+    #[allow(clippy::too_many_arguments)]
+    fn handle_kill(
+        &self,
+        paths: &AppPaths,
+        settings: &LocalEgressConfig,
+        status: &mut StatusSnapshot,
+        logs: &Logs,
+        audit: &mut AuditRuntime,
+        core: &mut Option<CoreProcess>,
+        stop: &AtomicBool,
+        tun_baseline: &mut Option<TunnelId>,
+        tun_healed: &mut bool,
+        ledger: &mut Ledger,
+        book: &mut KillBook,
+        declined: &mut Vec<String>,
+        request: &KillRequest,
+    ) {
+        let decision = request.decision_word().to_string();
+        let by = if request.requested_by.trim().is_empty() {
+            "unknown".to_string()
+        } else {
+            request.requested_by.clone()
+        };
+        let requested_device = request.device.trim().to_string();
+        let device_name = request.device_name.trim().to_string();
+        logs.watcher
+            .write_line(&evidence::line(
+                "kill-decision",
+                &[
+                    ("item", "j4.8"),
+                    ("decision", if decision.is_empty() { "empty" } else { &decision }),
+                    ("by", &by),
+                    ("device", if device_name.is_empty() { "-" } else { &device_name }),
+                ],
+            ))
+            .ok();
+
+        let publish_with = |status: &StatusSnapshot, audit: &AuditRuntime, logs: &Logs| {
+            let mut snap = status.clone();
+            audit.mirror(&mut snap);
+            self.publish(paths, &mut snap, logs);
+        };
+
+        match decision.as_str() {
+            "rejected" => {
+                // K3.3: this device + this leak fingerprint is not offered again **in this session** — the record
+                // is memory only, so a service restart asks again, and the card carries a manual 重新申请 entry
+                // (review 1, 2026-12-29). The leak rows stay: the operator said "not this", not "the leak is fine".
+                let trigger = le_core::audit::kill_trigger_word(&audit.status.kill_trigger_leaks());
+                let key = format!("{}|{}", kill_foreign::fingerprint(&device_name), trigger);
+                if !declined.contains(&key) {
+                    declined.push(key);
+                }
+                audit.status.kill.state = "skipped".to_string();
+                audit.status.kill.skip_reason = "silenced".to_string();
+                audit.status.kill.since = local_stamp();
+                audit.status.kill.device.clear();
+                audit.status.kill.device_name.clear();
+                logs.guard("j4.8 declined: this device will not be offered again for this leak until the service restarts or the operator asks again");
+                publish_with(status, audit, logs);
+                return;
+            }
+            "reoffer" => {
+                // The manual entry (K3.3, review 1): forget this trigger's refusals and let the next heartbeat
+                // decide again — through the same gate, so a cooling or capped device still says so.
+                let trigger = le_core::audit::kill_trigger_word(&audit.status.kill_trigger_leaks());
+                let suffix = format!("|{trigger}");
+                declined.retain(|key| !key.ends_with(&suffix));
+                audit.status.kill = le_core::audit::KillStatus {
+                    since: local_stamp(),
+                    ..Default::default()
+                };
+                publish_with(status, audit, logs);
+                logs.guard("j4.8 re-offer asked for: this leak's refusals are cleared for the session");
+                return;
+            }
+            "restore" => {
+                // K5.3: put this machine back where it was before the kill — which for us means "our core is
+                // gone and our state is cleared". The other product's adapter is rebuilt by that product, not
+                // by us: we removed a device, we cannot manufacture one.
+                if let Some(mut old) = core.take() {
+                    let pid = old.pid();
+                    old.terminate();
+                    logs.guard(&format!("kill restore: core {pid} terminated"));
+                }
+                status.controller = false;
+                status.health = false;
+                status.service = "running".to_string();
+                status.mihomo_pid = 0;
+                status.recovery_blocked = false;
+                status.recovery_blocked_reason.clear();
+                logs.watcher
+                    .write_line(&evidence::line(
+                        "kill-restore",
+                        &[("by", &by), ("result", "ok"), ("phase", "exit")],
+                    ))
+                    .ok();
+                audit.status.kill.state = "skipped".to_string();
+                audit.status.kill.skip_reason = "restored".to_string();
+                audit.status.kill.restore = false;
+                audit.status.kill.result.clear();
+                audit.status.kill.result_note.clear();
+                audit.status.kill.since = local_stamp();
+                audit.request_recheck("kill-restored", &logs.watcher);
+                publish_with(status, audit, logs);
+                logs.guard("j4.8 restore finished: our tunnel is stopped; the removed adapter belongs to the other product and it rebuilds it");
+                return;
+            }
+            "approved" => {}
+            _ => {
+                // An unreadable or unknown decision is consumed and refused rather than guessed at (X8).
+                audit.status.kill.state = "done".to_string();
+                audit.status.kill.result = "refused".to_string();
+                audit.status.kill.result_note = "the request carried no usable decision".to_string();
+                logs.watcher
+                    .write_line(&evidence::line(
+                        "kill-result",
+                        &[("item", "j4.8"), ("result", "refused"), ("note", "no-decision")],
+                    ))
+                    .ok();
+                publish_with(status, audit, logs);
+                return;
+            }
+        }
+
+        // Only the device the service itself offered may be removed: a stale window cannot steer this at
+        // something that was never classified (K1.4).
+        if audit.status.kill.state != "offered"
+            || requested_device.is_empty()
+            || requested_device != audit.status.kill.device
+        {
+            audit.status.kill.state = "done".to_string();
+            audit.status.kill.result = "refused".to_string();
+            audit.status.kill.result_note = "no-offer-for-this-device".to_string();
+            logs.watcher
+                .write_line(&evidence::line(
+                    "kill-result",
+                    &[("item", "j4.8"), ("result", "refused"), ("note", "no-offer-for-this-device")],
+                ))
+                .ok();
+            publish_with(status, audit, logs);
+            return;
+        }
+
+        let offer_name = audit.status.kill.device_name.clone();
+        let now = now_ms();
+        audit.status.kill.state = "executing".to_string();
+        audit.status.kill.since = local_stamp();
+        audit.status.kill.result.clear();
+        audit.status.kill.result_note.clear();
+        audit.status.kill.recheck.clear();
+        publish_with(status, audit, logs);
+
+        // K4.1: what the machine looked like right before the removal, and K4.2: the device is still the one the
+        // classification called foreign. Both in one line so the executor's decision is auditable alone.
+        let foreign_holders: usize = tun_heal::core_holders(paths.root())
+            .into_iter()
+            .filter(|holder| holder.foreign)
+            .count();
+        let default_indexes = kill_foreign::default_route_indexes();
+        let devices = kill_foreign::list_wintun_devices().unwrap_or_default();
+        let candidates = kill_foreign::classify(
+            &devices,
+            &settings.tun.adapter_name,
+            core.is_some(),
+            foreign_holders,
+            &default_indexes,
+        );
+        let still_foreign = candidates
+            .iter()
+            .find(|candidate| candidate.instance_id == requested_device && candidate.class == "foreign");
+        logs.watcher
+            .write_line(&evidence::line(
+                "kill-apply",
+                &[
+                    ("item", "j4.8"),
+                    ("device", &offer_name),
+                    ("instance", &requested_device),
+                    ("core", if core.is_some() { "running" } else { "none" }),
+                    ("health", if status.health { "1" } else { "0" }),
+                    ("audit-state", &audit_state_word(status)),
+                    ("evidence", still_foreign.map(|c| c.evidence.as_str()).unwrap_or("gone")),
+                ],
+            ))
+            .ok();
+        let Some(still_foreign) = still_foreign else {
+            audit.status.kill.state = "done".to_string();
+            audit.status.kill.result = "refused".to_string();
+            audit.status.kill.result_note = "device-no-longer-foreign".to_string();
+            logs.watcher
+                .write_line(&evidence::line(
+                    "kill-result",
+                    &[("item", "j4.8"), ("result", "refused"), ("note", "device-no-longer-foreign")],
+                ))
+                .ok();
+            publish_with(status, audit, logs);
+            return;
+        };
+        audit.status.kill.evidence = still_foreign.evidence.clone();
+
+        // K4.3: removal, at most two attempts (V2). Nothing here touches a process — only the device node (X7).
+        let mut removal = kill_foreign::Removal::default();
+        for attempt in 1..=2u32 {
+            removal = kill_foreign::remove_device_by_id(&requested_device);
+            let code_word = removal.code.map(|code| code.to_string()).unwrap_or_else(|| "-".to_string());
+            logs.watcher
+                .write_line(&evidence::line(
+                    "kill-exec",
+                    &[
+                        ("item", "j4.8"),
+                        ("attempt", &attempt.to_string()),
+                        ("device", &offer_name),
+                        ("instance", &requested_device),
+                        ("pnputil", &code_word),
+                        ("gone", if removal.gone { "1" } else { "0" }),
+                        ("waited", &removal.waited_ms.to_string()),
+                    ],
+                ))
+                .ok();
+            if removal.removed {
+                break;
+            }
+        }
+        // K4.4: "removed" is the PnP table's answer, asked again by the caller — the 2.2.15 lesson, where an
+        // exit code said fine and the node was still there on the next spawn.
+        if removal.removed && kill_foreign::device_present(&requested_device) == Some(true) {
+            removal.removed = false;
+            removal.gone = false;
+            removal.output = "the device node is still in the PnP table".to_string();
+        }
+        if !removal.removed {
+            // K5.1: the kill itself failed. Say so, keep the leak rows, and leave the restore entry reachable.
+            book.record(&offer_name, now, "kill-failed");
+            book.save(&paths.kill_state_file());
+            audit.status.kill.state = "done".to_string();
+            audit.status.kill.result = "kill-failed".to_string();
+            audit.status.kill.result_note = tidy_text(&removal.output);
+            audit.status.kill.restore = true;
+            logs.watcher
+                .write_line(&evidence::line(
+                    "kill-result",
+                    &[
+                        ("item", "j4.8"),
+                        ("result", "kill-failed"),
+                        ("note", audit.status.kill.result_note.as_str()),
+                    ],
+                ))
+                .ok();
+            if let Some(mut old) = core.take() {
+                old.terminate();
+            }
+            status.controller = false;
+            status.health = false;
+            status.mihomo_pid = 0;
+            publish_with(status, audit, logs);
+            logs.guard("j4.8: the device node did not go away; nothing was replaced and the restore entry is available");
+            return;
+        }
+
+        // K4.3 (V5, the one line that changes if the answer changes): after the kill, take over with our own
+        // tunnel. Same heal, same spawn, same verifier as a normal start.
+        let started = self.apply_tun_patch(
+            paths,
+            settings,
+            status,
+            logs,
+            core,
+            stop,
+            tun_baseline,
+            tun_healed,
+            ledger,
+            "kill-j4.8",
+        );
+        let audit_base = status.clone();
+        let audit_publish = |state: &le_core::audit::AuditStatus| {
+            let mut snap = audit_base.clone();
+            snap.audit = state.clone();
+            self.publish(paths, &mut snap, logs);
+        };
+        let recheck = if started {
+            audit.recheck_after_kill(settings, &logs.watcher, &audit_publish)
+        } else {
+            String::new()
+        };
+        let trigger = audit.status.kill_trigger_leaks();
+        let cleared = started
+            && !trigger.is_empty()
+            && trigger.iter().all(|probe| recheck_no_leak(&recheck, probe));
+        let (result, note) = if !started {
+            (
+                "rolled-back",
+                "the kill removed the device but our tunnel did not come up, so nothing is carrying traffic",
+            )
+        } else if cleared {
+            ("ok", "every triggering leak is gone after the takeover")
+        } else {
+            // K5.1/V3: a kill that only half worked is rolled back, whatever the numbers say — half-carrying is
+            // the state that produced the worst reports in this project.
+            ("rolled-back", "the takeover did not clear the triggering leaks; it was rolled back")
+        };
+        if started && !cleared {
+            if let Some(mut old) = core.take() {
+                let pid = old.pid();
+                old.terminate();
+                logs.guard(&format!("j4.8 rolled back: core {pid} terminated"));
+            }
+            status.controller = false;
+            status.health = false;
+            status.service = "running".to_string();
+            status.mihomo_pid = 0;
+            logs.watcher
+                .write_line(&evidence::line(
+                    "kill-rollback",
+                    &[("item", "j4.8"), ("core", "terminated"), ("recheck", if recheck.is_empty() { "none" } else { &recheck })],
+                ))
+                .ok();
+        }
+        book.record(&offer_name, now, result);
+        book.save(&paths.kill_state_file());
+        audit.status.kill.state = "done".to_string();
+        audit.status.kill.result = result.to_string();
+        audit.status.kill.result_note = note.to_string();
+        audit.status.kill.recheck = recheck.clone();
+        audit.status.kill.restore = true;
+        audit.status.kill.applied_this_hour = book.applied_this_hour(&offer_name, now);
+        logs.watcher
+            .write_line(&evidence::line(
+                "kill-result",
+                &[
+                    ("item", "j4.8"),
+                    ("result", result),
+                    ("recheck", if recheck.is_empty() { "none" } else { &recheck }),
+                    ("note", note),
+                ],
+            ))
+            .ok();
+        publish_with(status, audit, logs);
+        logs.guard(&format!("j4.8 finished: {result} ({note})"));
+    }
+
     /// j4.1's takeover, with the same cleanup and verifier a normal start uses. Returns true only when the
-    /// controller answered **and** the tunnel was verified up.
+    /// controller answered **and** the tunnel was verified up. `trigger` names the caller in the heal line —
+    /// `patch-j4.1` or `kill-j4.8` — so the log can tell which consent started this spawn.
     #[allow(clippy::too_many_arguments)]
     fn apply_tun_patch(
         &self,
@@ -782,8 +1395,9 @@ impl Supervisor {
         tun_baseline: &mut Option<TunnelId>,
         tun_healed: &mut bool,
         ledger: &mut Ledger,
+        trigger: &str,
     ) -> bool {
-        let heal = self.heal_before_start(paths, settings, logs, "patch-j4.1");
+        let heal = self.heal_before_start(paths, settings, logs, trigger);
         *tun_baseline = heal.baseline;
         *tun_healed = heal.healed;
         if let Some(reason) = heal.blocked {
@@ -2204,6 +2818,68 @@ fn take_recovery_request(path: &Path) -> Option<RecoveryRequest> {
         eprintln!("le-service: could not consume {}: {err}", path.display());
     }
     Some(request)
+}
+
+/// Read and delete `data\kill-request.json` (j4.8). Same contract as the recovery request: an unparseable file
+/// was written by an older component and is consumed rather than left to loop.
+fn take_kill_request(path: &Path) -> Option<KillRequest> {
+    let text = read_text(path)?;
+    let request = KillRequest::from_json(&text).unwrap_or_default();
+    if let Err(err) = fs::remove_file(path) {
+        eprintln!("le-service: could not consume {}: {err}", path.display());
+    }
+    Some(request)
+}
+
+/// Unix milliseconds — the unit K6's two timers are recorded in.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// True when the per-item re-check word says this probe is no longer leaking. `untested` and `missing` are *not*
+/// "cleared": a probe that did not run cannot prove the leak gone (K4.5).
+fn recheck_no_leak(recheck: &str, probe: &str) -> bool {
+    recheck
+        .split(',')
+        .find_map(|entry| {
+            let (name, verdict) = entry.split_once(':')?;
+            (name.trim() == probe).then(|| verdict.trim().to_string())
+        })
+        .map(|verdict| verdict == "pass")
+        .unwrap_or(false)
+}
+
+/// The probes' own evidence for the trigger leaks, `p2:<evidence>; p5:<evidence>` — the card quotes measurements
+/// rather than adjectives (K2.4).
+fn trigger_evidence(status: &le_core::audit::AuditStatus, trigger: &[String]) -> String {
+    let Some(report) = status.last.as_ref() else { return String::new() };
+    trigger
+        .iter()
+        .filter_map(|probe| {
+            let id = match probe.as_str() {
+                "p2" => le_core::audit::ProbeId::P2,
+                "p5" => le_core::audit::ProbeId::P5,
+                _ => return None,
+            };
+            report
+                .probe(id)
+                .map(|result| format!("{}:{}", probe, tidy_text(&result.evidence)))
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Collapse whitespace so one evidence field stays on one log line.
+fn tidy_text(text: &str) -> String {
+    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if joined.chars().count() > 220 {
+        joined.chars().take(220).collect::<String>() + "…"
+    } else {
+        joined
+    }
 }
 
 /// The audit's state word for an evidence line: `none` when the audit is off, what the table says otherwise.

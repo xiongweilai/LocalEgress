@@ -1320,6 +1320,32 @@ impl AuditRuntime {
             .unwrap_or(false)
     }
 
+    /// j4.8's re-check (K4.5): one full report after the kill, read back per item so the card can say
+    /// `p2:pass,p5:leak,p7:untested` instead of one word for the whole machine. A probe that did not run at all
+    /// reads `missing`, which is what the log should show rather than a borrowed verdict.
+    pub fn recheck_after_kill(
+        &mut self,
+        settings: &LocalEgressConfig,
+        watcher: &RotatingLogger,
+        publish: &dyn Fn(&AuditStatus),
+    ) -> String {
+        self.run(settings, watcher, "kill-recheck", publish);
+        let word = |target: ProbeId| -> String {
+            self.status
+                .last
+                .as_ref()
+                .and_then(|report| report.probe(target))
+                .map(|probe| probe.verdict.as_str().to_string())
+                .unwrap_or_else(|| "missing".to_string())
+        };
+        format!(
+            "p2:{},p5:{},p7:{}",
+            word(ProbeId::P2),
+            word(ProbeId::P5),
+            word(ProbeId::P7)
+        )
+    }
+
     /// Close a patch with its outcome (L10). `result` is `ok` / `rolled-back` / `rollback-failed` /
     /// `not-implemented` / `refused` (the request itself cannot be honoured on this machine).
     pub fn patch_finish(&mut self, item: &str, result: &str, note: &str, watcher: &RotatingLogger, recovered: bool) {

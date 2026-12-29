@@ -87,6 +87,53 @@ export interface AuditStatus {
   last: AuditReport | null;
   /** T3.2: leaks seen before with the same fingerprint, persisted across restarts (`data/known-leaks.json`). */
   knownLeaks: KnownLeak[];
+  /** j4.8: the strong-kill offer, its gates and its outcome. Absent in 2.3.1 snapshots. */
+  kill?: KillStatus;
+}
+
+/** j4.8 (K7.3): one TUN device as the service classified it. */
+export interface KillCandidate {
+  instanceId: string;
+  friendlyName: string;
+  /** `own` | `foreign` | `unknown`. */
+  class: string;
+  /** `name-not-ours`, `foreign-holder`, `route-holds-default`, `desc-other-product`, `own-core-running`,
+   *  `stale-node`. */
+  evidence: string;
+  /** The PnP status word (`OK`, `Unknown`, …) the device table carried. */
+  status: string;
+  /** The adapter's ifIndex; 0 when the node has no adapter in the IP stack. */
+  ifIndex: number;
+  /** True when this device carries `0.0.0.0/0` — the only device a kill may be offered for. */
+  carriesDefault: boolean;
+  /** True for a residual PnP node left behind by a closed product: told, never offered. */
+  stale: boolean;
+}
+
+export interface KillStatus {
+  /** `""` | `offered` | `skipped` | `executing` | `done`. */
+  state: string;
+  since: string;
+  device: string;
+  deviceName: string;
+  deviceClass: string;
+  evidence: string;
+  /** `p2` | `p5` | `p2+p5`. */
+  trigger: string;
+  triggerEvidence: string;
+  /** The core's `ip.ipv6` when the offer was made: on `false` the card must say p2 survives the kill. */
+  carryV6: boolean;
+  /** `no-leak` | `no-foreign-device` | `upstream-down` | `patching` | `cooling` | `capped` | `silenced` | `restored`. */
+  skipReason: string;
+  appliedThisHour: number;
+  limitThisHour: number;
+  /** `ok` | `rolled-back` | `rollback-failed` | `kill-failed` | `refused`. */
+  result: string;
+  resultNote: string;
+  /** `p2:pass,p5:leak,p7:untested`. */
+  recheck: string;
+  restore: boolean;
+  candidates: KillCandidate[];
 }
 
 /** T3.2: one leak already recorded, so a daily repeat is not dressed up as a new finding. */
@@ -439,6 +486,17 @@ export const requestRecovery = () => invoke<RecoveryDto>("request_recovery");
 export const requestAudit = () => invoke<RecoveryDto>("request_audit");
 /** A consented patch (`j4.1` … `j4.4`). For `j4.3` the window clears the residue before asking. */
 export const requestPatch = (item: string) => invoke<RecoveryDto>("request_patch", { item });
+/**
+ * j4.8: the operator's answer to a strong-kill offer — `approved` (remove the offered device), `rejected` (not
+ * this device for this leak again in this session) or `restore` (undo the last kill). `reoffer` forgets the
+ * session's refusals for the current leak so the offer may come back; the service decides through the same gate.
+ * The window never removes a device itself.
+ */
+export const requestKill = (
+  decision: "approved" | "rejected" | "restore" | "reoffer",
+  device: string,
+  deviceName: string,
+) => invoke<RecoveryDto>("request_kill", { decision, device, deviceName });
 export const openRoot = () => invoke<void>("open_root");
 export const copyText = (text: string) => invoke<void>("copy_text", { text });
 export const hideWindow = () => invoke<void>("hide_window");
