@@ -513,15 +513,185 @@ pub fn exit_verdict(sources: &[ExitSource]) -> Verdict {
     }
 }
 
-/// True for an address inside mihomo's fake-ip pool `198.18.0.0/15`.
-pub fn is_fake_ip(text: &str) -> bool {
-    match text.trim().parse::<Ipv4Addr>() {
-        Ok(addr) => {
-            let octets = addr.octets();
-            octets[0] == FAKE_IP_FIRST && FAKE_IP_SECOND.contains(&octets[1])
+/// The default mihomo fake-ip pool in the conservative `/15` form P7 has always used.
+/// `FAKE_IP_FIRST`/`FAKE_IP_SECOND` name exactly `198.18.0.0/15`.
+pub const MIHOMO_FAKE_IP_CIDR: &str = "198.18.0.0/15";
+/// `dns.fake-ip-range` as rendered by the mihomo config; used only to detect a config override.
+pub const MIHOMO_DEFAULT_FAKE_IP_RANGE: &str = "198.18.0.1/16";
+
+/// One core's fake-IP pool, derived from that core's own config.
+///
+/// P7 core-aware extension: mihomo and the fork judge their own pools. `100.99.0.0/16` lies inside
+/// `100.64.0.0/10` (CGNAT), so it must never enter a generic detector — a real carrier-grade NAT
+/// address on the mihomo core would then be reported as a fake-IP leak. Callers name the core via
+/// [`fake_ip_pool`] or read the generated config via [`fake_ip_pool_from_core_yaml`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FakeIpPool {
+    /// Normalised `addr/len` strings, for the evidence line.
+    pub cidrs: Vec<String>,
+    v4: Vec<(u32, u8)>,
+    v6: Vec<(u128, u8)>,
+}
+
+impl FakeIpPool {
+    pub fn from_cidrs<I, S>(cidrs: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut pool = Self::default();
+        for cidr in cidrs {
+            if let Some((label, v4, v6)) = parse_cidr(cidr.as_ref()) {
+                pool.cidrs.push(label);
+                if let Some(network) = v4 {
+                    pool.v4.push(network);
+                }
+                if let Some(network) = v6 {
+                    pool.v6.push(network);
+                }
+            }
         }
-        Err(_) => false,
+        pool
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.v4.is_empty() && self.v6.is_empty()
+    }
+
+    /// The pool as one evidence token (`addr/len,addr/len`).
+    pub fn label(&self) -> String {
+        self.cidrs.join(",")
+    }
+
+    /// True when `text` is an IPv4/IPv6 literal (optionally `addr/len`) inside this pool.
+    pub fn contains(&self, text: &str) -> bool {
+        let head = text.trim().split_once('/').map_or(text.trim(), |(head, _)| head.trim());
+        if let Ok(addr) = head.parse::<Ipv4Addr>() {
+            let bits = u32::from(addr);
+            return self.v4.iter().any(|&(net, len)| (bits & v4_mask(len)) == net);
+        }
+        if let Ok(addr) = head.parse::<Ipv6Addr>() {
+            let bits = u128::from(addr);
+            return self.v6.iter().any(|&(net, len)| (bits & v6_mask(len)) == net);
+        }
+        false
+    }
+}
+
+fn v4_mask(len: u8) -> u32 {
+    if len == 0 { 0 } else { u32::MAX << (32 - len.min(32)) }
+}
+
+fn v6_mask(len: u8) -> u128 {
+    if len == 0 { 0 } else { u128::MAX << (128 - len.min(128)) }
+}
+
+/// Parse `addr/len` into a normalised `(label, v4, v6)`. Invalid input is ignored rather than
+/// silently widening the pool.
+fn parse_cidr(text: &str) -> Option<(String, Option<(u32, u8)>, Option<(u128, u8)>)> {
+    let text = text.trim().trim_matches('"').trim();
+    let (head, len) = text.split_once('/')?;
+    let len: u8 = len.trim().parse().ok()?;
+    let head = head.trim();
+    if let Ok(addr) = head.parse::<Ipv4Addr>() {
+        if len > 32 {
+            return None;
+        }
+        let net = u32::from(addr) & v4_mask(len);
+        return Some((format!("{}/{}", Ipv4Addr::from(net), len), Some((net, len)), None));
+    }
+    if let Ok(addr) = head.parse::<Ipv6Addr>() {
+        if len > 128 {
+            return None;
+        }
+        let net = u128::from(addr) & v6_mask(len);
+        return Some((format!("{}/{}", Ipv6Addr::from(net), len), None, Some((net, len))));
+    }
+    None
+}
+
+/// The fake-IP pool of `core`, from that core's own config.
+///
+/// * `Mihomo`: the conservative `198.18.0.0/15`, unless `dns.fake-ip-range` was changed — then
+///   the configured CIDR is the pool. The fork's `100.99.0.0/16` is never added here.
+/// * `ClashRs`: only the fork's own pools, taken from the translation layer's single source of
+///   truth so the detector and the generated config cannot drift apart.
+pub fn fake_ip_pool(core: crate::config::CoreKind, dns_fake_ip_range: &str) -> FakeIpPool {
+    use crate::config::CoreKind;
+    match core {
+        CoreKind::Mihomo => {
+            let configured = dns_fake_ip_range.trim();
+            let pool = if configured.is_empty() || configured == MIHOMO_DEFAULT_FAKE_IP_RANGE {
+                FakeIpPool::from_cidrs([MIHOMO_FAKE_IP_CIDR])
+            } else {
+                FakeIpPool::from_cidrs([configured])
+            };
+            if pool.is_empty() {
+                FakeIpPool::from_cidrs([MIHOMO_FAKE_IP_CIDR])
+            } else {
+                pool
+            }
+        }
+        CoreKind::ClashRs => FakeIpPool::from_cidrs([
+            crate::clashrs::FORK_FAKE_IP_RANGE,
+            crate::clashrs::FORK_FAKE_IP_RANGE6,
+        ]),
+    }
+}
+
+/// Read the fake-IP pool from the `dns:` block of the config a core actually starts with.
+/// `None` means the file has no usable `fake-ip-range`, so the caller can fall back to
+/// [`fake_ip_pool`] instead of inventing a pool.
+pub fn fake_ip_pool_from_core_yaml(core: crate::config::CoreKind, yaml: &str) -> Option<FakeIpPool> {
+    let mut in_dns = false;
+    let mut ranges: Vec<String> = Vec::new();
+    for raw in yaml.lines() {
+        let line = raw.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if !line.starts_with([' ', '\t', '#']) {
+            in_dns = trimmed == "dns:";
+            continue;
+        }
+        if !in_dns {
+            continue;
+        }
+        for key in ["fake-ip-range:", "fake-ip-range6:"] {
+            if let Some(value) = trimmed.strip_prefix(key) {
+                ranges.push(value.trim().trim_matches('"').to_string());
+            }
+        }
+    }
+    // mihomo renders the /16 form but P7 has always watched the conservative /15. Keep that
+    // reading stable when the config is at its default; an explicit override stays as written.
+    if core == crate::config::CoreKind::Mihomo {
+        ranges = ranges
+            .into_iter()
+            .map(|range| {
+                if range == MIHOMO_DEFAULT_FAKE_IP_RANGE {
+                    MIHOMO_FAKE_IP_CIDR.to_string()
+                } else {
+                    range
+                }
+            })
+            .collect();
+    }
+    let pool = FakeIpPool::from_cidrs(ranges);
+    (!pool.is_empty()).then_some(pool)
+}
+
+/// Default mihomo pool for the legacy entry points below. Adding a second core's pool can never
+/// silently widen this one.
+fn mihomo_default_pool() -> FakeIpPool {
+    FakeIpPool::from_cidrs([MIHOMO_FAKE_IP_CIDR])
+}
+
+/// True for an address inside the **mihomo** core's default fake-ip pool `198.18.0.0/15`.
+///
+/// Legacy convenience entry point for callers that do not know the core. A core-aware probe must
+/// use [`FakeIpPool::contains`] with [`fake_ip_pool`] instead; notably `100.99.x.x` (CGNAT) is
+/// never fake here.
+pub fn is_fake_ip(text: &str) -> bool {
+    mihomo_default_pool().contains(text)
 }
 
 /// One IPv6 literal, with or without a `/len` suffix (`2409:8a50:4a4:4880::/64`) and with surrounding
@@ -612,14 +782,19 @@ pub fn webrtc_verdict(public: &[String], exit_ip: &str) -> Verdict {
     }
 }
 
-/// P7: a fake `198.18.x.x` answer to an AI domain is a leak. The caller names the reason (`compat-off` when
+/// P7: a fake-IP answer to an AI domain is a leak. The caller names the reason (`compat-off` when
 /// the switch is off, `fake-ip-answered` when it is on but did not take effect), because those two need
-/// different words in the window — see J4.4.
+/// different words in the window — see J4.4. Legacy form for the default mihomo core.
 pub fn fake_ip_verdict(resolved: Option<&str>) -> Verdict {
+    fake_ip_verdict_in(resolved, &mihomo_default_pool())
+}
+
+/// Core-aware form: judge `resolved` against `pool`, not against a hardcoded range.
+pub fn fake_ip_verdict_in(resolved: Option<&str>, pool: &FakeIpPool) -> Verdict {
     match resolved {
         None => Verdict::Untested,
         Some(address) => {
-            if is_fake_ip(address) {
+            if pool.contains(address) {
                 Verdict::Leak
             } else {
                 Verdict::Pass
@@ -631,17 +806,23 @@ pub fn fake_ip_verdict(resolved: Option<&str>) -> Verdict {
 /// P7's rule, stated over the two facts the probe actually has (T1.3, 2.3.1).
 ///
 /// * no answer from any sampled domain → `untested` (`resolve-failed`): nothing was measured
-/// * any IPv4 answer inside `198.18.0.0/15` → `leak`: the agent will be handed a fake address
+/// * any answer inside the current core's fake-IP pool → `leak`: the agent will be handed a fake address
 /// * any answer at all, none of them fake → `pass`: a real public address (IPv4 **or** IPv6) is the reading
 ///
 /// 2.3.0 collapsed "answered with IPv6" into "did not resolve", which is the self-contradiction T1.3 names:
 /// evidence showing two real addresses next to `reason=resolve-failed`.
 pub fn p7_verdict(answered: bool, fake: Option<&str>) -> Verdict {
+    p7_verdict_for(answered, fake, &mihomo_default_pool())
+}
+
+/// Core-aware form of [`p7_verdict`]. `fake` is the first suspect answer the probe collected; the
+/// pool decides whether it really is a fake IP for the running core.
+pub fn p7_verdict_for(answered: bool, fake: Option<&str>, pool: &FakeIpPool) -> Verdict {
     if !answered {
         return Verdict::Untested;
     }
     match fake {
-        Some(address) if is_fake_ip(address) => Verdict::Leak,
+        Some(address) if pool.contains(address) => Verdict::Leak,
         _ => Verdict::Pass,
     }
 }
@@ -994,6 +1175,59 @@ mod tests {
         assert_eq!(p7_verdict(true, Some("198.18.0.7")), Verdict::Leak);
         // No answer at all is the only "could not measure".
         assert_eq!(p7_verdict(false, None), Verdict::Untested);
+    }
+
+    #[test]
+    fn p7_judges_each_core_by_its_own_pool_and_never_flags_cgnat_on_mihomo() {
+        use crate::config::CoreKind;
+
+        let mihomo = fake_ip_pool(CoreKind::Mihomo, "198.18.0.1/16");
+        let fork = fake_ip_pool(CoreKind::ClashRs, "198.18.0.1/16");
+
+        assert_eq!(mihomo.label(), "198.18.0.0/15");
+        assert_eq!(fork.label(), "100.99.0.0/16,fd99:1234::/64");
+        assert!(mihomo.contains("198.18.0.7"));
+        assert!(mihomo.contains("198.19.255.1"));
+        // 100.64.0.0/10 is CGNAT. A real CGNAT answer on the mihomo core is NOT a fake-IP leak.
+        assert!(!mihomo.contains("100.99.0.7"));
+        assert!(!is_fake_ip("100.99.0.7"));
+
+        assert!(fork.contains("100.99.0.7"));
+        assert!(fork.contains("fd99:1234::abcd"));
+        assert!(!fork.contains("198.18.0.7"));
+
+        // Same reading, two cores, two verdicts.
+        assert_eq!(p7_verdict_for(true, Some("100.99.0.7"), &mihomo), Verdict::Pass);
+        assert_eq!(p7_verdict_for(true, Some("100.99.0.7"), &fork), Verdict::Leak);
+        assert_eq!(p7_verdict_for(true, Some("198.18.0.7"), &fork), Verdict::Pass);
+        assert_eq!(p7_verdict_for(true, Some("fd99:1234::1"), &fork), Verdict::Leak);
+        assert_eq!(fake_ip_verdict_in(Some("100.99.0.7"), &fork), Verdict::Leak);
+        assert_eq!(fake_ip_verdict_in(Some("100.99.0.7"), &mihomo), Verdict::Pass);
+    }
+
+    #[test]
+    fn p7_pool_follows_the_generated_core_config() {
+        use crate::config::CoreKind;
+
+        // An explicit mihomo override replaces the default /15.
+        let custom = fake_ip_pool(CoreKind::Mihomo, "10.10.0.1/16");
+        assert!(custom.contains("10.10.5.6"));
+        assert!(!custom.contains("198.18.0.7"));
+
+        let fork_yaml = "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-range: 100.99.0.1/16\n  fake-ip-range6: \"fd99:1234::1/64\"\n";
+        assert_eq!(
+            fake_ip_pool_from_core_yaml(CoreKind::ClashRs, fork_yaml),
+            Some(fake_ip_pool(CoreKind::ClashRs, "198.18.0.1/16"))
+        );
+        // The mihomo rendered /16 stays the conservative /15 reading.
+        let mihomo_yaml = "dns:\n  fake-ip-range: 198.18.0.1/16\n";
+        assert_eq!(
+            fake_ip_pool_from_core_yaml(CoreKind::Mihomo, mihomo_yaml),
+            Some(fake_ip_pool(CoreKind::Mihomo, "198.18.0.1/16"))
+        );
+        assert_eq!(fake_ip_pool_from_core_yaml(CoreKind::ClashRs, "dns:\n  enable: true\n"), None);
+        assert!(FakeIpPool::from_cidrs(["not-a-cidr"]).is_empty());
+        assert!(!fork_yaml.contains("198.18"));
     }
 
     #[test]

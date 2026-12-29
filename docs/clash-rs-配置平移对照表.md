@@ -74,7 +74,7 @@
 
 | 项 | A 案原样（v0.14.1 / 04a85af） | B 案 fork 态（localegress-fork） | 差异来源与判读 |
 | --- | --- | --- | --- |
-| `dns.fake-ip-range` | `198.18.0.1/16` | `100.99.0.1/16`（翻译层改写 + 核心默认同步改） | F3：离开 `198.18.0.0/15` 指纹段；**差异登记**：Local `audit.rs` P7 仍以 `198.18.0.0/15` 判假地址，按铁律 5 未改探针判定，待未来拍板 |
+| `dns.fake-ip-range` | `198.18.0.1/16` | `100.99.0.1/16`（翻译层改写 + 核心默认同步改） | F3：离开 `198.18.0.0/15` 指纹段；**P7 扩展批**：`le_core::audit::FakeIpPool` 按当前核心配置假段判定，mihomo 判 `198.18.0.0/15`、fork 判 `100.99.0.0/16` + `fd99:1234::/64`，各判各段；`100.99.0.0/16` 属 `100.64.0.0/10` CGNAT，绝不写入通用 `is_fake_ip` |
 | `dns.fake-ip-range6` | 默认空 | `fd99:1234::1/64`（翻译层补写 + 核心默认同步改） | F3：v6 假地址段一并换；与 `tun.gateway-v6` 同段 |
 | `tun.gateway-v6`（`ipv6: true`） | 翻译层写 `fd00:1234::1/64` | `fd99:1234::1/64`，与 v6 假地址池对齐 | F3/F4 |
 | `tun.device-id` | 翻译层 `device-id: "Meta"`；核心缺省 `utun1989` | `LocalEgress-TUN`（翻译层与核心默认一致） | F3：不带 clash/mihomo/Meta 字样，与 Local 命名一致；真机网卡列表待核 |
@@ -89,3 +89,24 @@
 | `find-process-mode` | 翻译层移除并告警 | 不变（补不了，告警保留） | F4：上游无进程查找后端，接受即假报 |
 | `dns.fake-ip-filter-mode` | 翻译层移除并告警 | 不变（补不了，告警保留） | F4：上游内建黑名单语义 |
 | `proxies[].type: http` | 翻译层移除代理与组引用并告警 | 不变（补不了，告警保留） | F4：上游无 HTTP 出站，新增属追功能（铁律 7） |
+
+## 6. P7 核心感知扩展批（整改小包-B案P7）
+
+拍板：P7 核心感知扩展批，`PATCH tun` 维持 400；`is_fake_ip` 按当前核心配置假段判定，双核各判各段，禁止把 `100.99.0.0/16` 写死通用判定（CGNAT 误判）。
+
+| 层 | 改动 |
+| --- | --- |
+| `le-core/src/audit.rs` | 新增 `FakeIpPool`（按 `addr/len` 归一化，支持 IPv4/IPv6）、`fake_ip_pool(core, dns.fake_ip_range)`、`fake_ip_pool_from_core_yaml(core, yaml)`、`p7_verdict_for` / `fake_ip_verdict_in`。`is_fake_ip` 保留为 mihomo 默认 `198.18.0.0/15` 的便捷入口，不含 fork 段 |
+| `le-core/src/clashrs.rs` | `FORK_FAKE_IP_RANGE` / `FORK_FAKE_IP_RANGE6` / `FORK_TUN_GATEWAY_V6` 收敛为单一常量来源，翻译层与判定层共用 |
+| `le-service/src/audit_runner.rs` | `core_fake_ip_pool` 从 `AppPaths::discover().generated_config_for(settings.core)` 读 `dns.fake-ip-range(6)`，无可用段才回退核心默认；P7 证据行新增 `core=`、`pool=`，v6 回答也纳入判定 |
+
+判定表（同地址、双核各判各段）：
+
+| 地址 | mihomo 池 `198.18.0.0/15` | fork 池 `100.99.0.0/16, fd99:1234::/64` |
+| --- | --- | --- |
+| `198.18.0.7` | leak | pass |
+| `100.99.0.2` | pass（CGNAT，不误判） | leak |
+| `fd99:1234::4` | pass | leak |
+| `160.79.104.10` | pass | pass |
+
+真机样测原文见 `evidence/fork/p7-dns-sample.txt`（`dns.listen 127.0.0.1:1053`，UDP DNS 原始报文十六进制 + 解码 A/AAAA），复核演算见 `p7-verdict-crosscheck.txt`；PATCH 400 原文见 `p7-patch-tun-400.txt`。样测与 F5 同批验：**本批只采集样测原文，F5 真机六步与七探针整批未跑**，详见 `交付报告-P7整改.md`。

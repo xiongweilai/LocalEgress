@@ -150,6 +150,25 @@ struct Probes<'a> {
     timeout: Duration,
     retry: u32,
     sites: &'a [String],
+    /// P7 core-aware extension: the fake-IP pool of the core running right now.
+    fake_pool: le_core::audit::FakeIpPool,
+}
+
+/// Read P7's fake-IP pool from the config the current core actually starts with, so a switch to the
+/// fork core changes the judged range with it. A lab root with no generated config falls back to
+/// the core-kind default; neither path invents a pool.
+fn core_fake_ip_pool(settings: &LocalEgressConfig) -> le_core::audit::FakeIpPool {
+    fake_pool_for_paths(&AppPaths::discover(), settings)
+}
+
+fn fake_pool_for_paths(paths: &AppPaths, settings: &LocalEgressConfig) -> le_core::audit::FakeIpPool {
+    let file = paths.generated_config_for(settings.core);
+    if let Ok(text) = fs::read_to_string(&file) {
+        if let Some(pool) = le_core::audit::fake_ip_pool_from_core_yaml(settings.core, &text) {
+            return pool;
+        }
+    }
+    le_core::audit::fake_ip_pool(settings.core, &settings.dns.fake_ip_range)
 }
 
 impl<'a> Probes<'a> {
@@ -499,9 +518,11 @@ impl<'a> Probes<'a> {
 
     // -- P7 ---------------------------------------------------------------
 
-    /// What P7 asks (T1.3, 2.3.1): does an AI domain resolve into the fake-IP pool `198.18.0.0/15`, right now,
-    /// under the current compat switch. It never asks the resolver *who* answered — that is P3 — and it never
-    /// pretends a real public answer is unmeasurable.
+    /// What P7 asks (T1.3, 2.3.1): does an AI domain resolve into the running core's fake-IP pool,
+    /// right now, under the current compat switch. The pool comes from the config that core started
+    /// with (`fake_pool`), so mihomo and the fork each judge their own range — `100.99.0.0/16` is
+    /// CGNAT territory and is never a generic fake-IP rule. It never asks the resolver *who* answered
+    /// — that is P3 — and it never pretends a real public answer is unmeasurable.
     ///
     /// 2.3.0 kept only the **first IPv4** address of each sample. In the field both sampled domains answered
     /// with IPv6 (`2607:6bc0::10`), so `resolved` stayed `None` and a clean reading was reported as
@@ -539,20 +560,25 @@ impl<'a> Probes<'a> {
                     let shown: Vec<String> = addresses.iter().map(ToString::to_string).collect();
                     readings.push(format!("{domain}={}", shown.join(",")));
                     for address in &addresses {
-                        if let IpAddr::V4(ip) = address {
-                            let text = ip.to_string();
-                            if fake.is_none() && le_core::audit::is_fake_ip(&text) {
-                                fake = Some(text);
-                            }
+                        // Both families: the fork core also answers from its IPv6 fake-IP pool.
+                        let text = address.to_string();
+                        if fake.is_none() && self.fake_pool.contains(&text) {
+                            fake = Some(text);
                         }
                     }
                 }
                 Err(err) => readings.push(format!("{domain}=resolve:{}", token_of(&err.to_string()))),
             }
         }
-        let verdict = le_core::audit::p7_verdict(answered, fake.as_deref());
+        let verdict = le_core::audit::p7_verdict_for(answered, fake.as_deref(), &self.fake_pool);
         let millis = elapsed(started);
-        let mut evidence = format!("compat={};sample={}", if compat_on { "on" } else { "off" }, join(&readings, ";"));
+        let mut evidence = format!(
+            "core={};pool={};compat={};sample={}",
+            self.settings.core.as_str(),
+            self.fake_pool.label(),
+            if compat_on { "on" } else { "off" },
+            join(&readings, ";")
+        );
         if let Some(fake) = &fake {
             evidence.push_str(&format!(";fake={fake}"));
         }
@@ -1272,6 +1298,7 @@ impl AuditRuntime {
             timeout: Duration::from_millis(settings.audit.probe_timeout_ms),
             retry: settings.audit.probe_retry,
             sites: &settings.audit.sites,
+            fake_pool: core_fake_ip_pool(settings),
         };
         let report = probes.run_all(id, trigger, &mut self.status, publish);
 
@@ -1429,6 +1456,40 @@ impl AuditRuntime {
 mod tests {
     use super::*;
     use le_core::status::StatusSnapshot;
+
+    #[test]
+    fn p7_pool_comes_from_the_config_the_current_core_starts_with() {
+        let root = std::env::temp_dir().join(format!("le-p7-pool-{}", std::process::id()));
+        let dir = root.join("bin").join("clash-rs");
+        fs::create_dir_all(&dir).unwrap();
+        let paths = AppPaths::from_root(&root);
+        let mut cfg = LocalEgressConfig::default();
+        cfg.core = le_core::config::CoreKind::ClashRs;
+        let fallback = le_core::audit::fake_ip_pool(cfg.core, &cfg.dns.fake_ip_range);
+
+        // No generated config: a lab root falls back to the core-kind default, never invents a pool.
+        assert_eq!(fake_pool_for_paths(&paths, &cfg), fallback);
+
+        fs::write(
+            paths.generated_config_for(cfg.core),
+            "dns:\n  enable: true\n  fake-ip-range: 100.99.0.1/16\n  fake-ip-range6: \"fd99:1234::1/64\"\n",
+        )
+        .unwrap();
+        let pool = fake_pool_for_paths(&paths, &cfg);
+        assert_eq!(pool.label(), "100.99.0.0/16,fd99:1234::/64");
+        assert!(pool.contains("100.99.0.2"));
+        assert!(pool.contains("fd99:1234::4"));
+        assert!(!pool.contains("198.18.0.7"));
+
+        // A config with no declared pool goes back to the default instead of widening the judgment.
+        fs::write(paths.generated_config_for(cfg.core), "dns:\n  enable: true\n").unwrap();
+        assert_eq!(fake_pool_for_paths(&paths, &cfg), fallback);
+
+        // The mihomo core keeps its own pool even next to a fork config on disk.
+        cfg.core = le_core::config::CoreKind::Mihomo;
+        assert_eq!(fake_pool_for_paths(&paths, &cfg).label(), "198.18.0.0/15");
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn the_fingerprint_moves_with_the_upstream_not_the_clock() {

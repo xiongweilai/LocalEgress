@@ -21,6 +21,16 @@
 //!   `dns.fake-ip-filter-mode`, `proxies[].type: http`.
 //! * fixed in the fork core (F1/F2): `/configs -> tun.enable`, `/traffic`, `/logs`.
 
+/// The fork core's fake-IP pools (F3), in the same `addr/len` form the core config uses.
+///
+/// These describe **only** the `clash-rs`/`LocalEgress-Engine` core. They are deliberately not
+/// referenced by `audit::is_fake_ip`: `100.99.0.0/16` lives inside `100.64.0.0/10` (CGNAT), so
+/// treating it as a generic fake-IP range would misjudge a real carrier-grade NAT address on the
+/// mihomo core. P7 obtains them through `audit::fake_ip_pool(CoreKind::ClashRs, ..)` only.
+pub const FORK_FAKE_IP_RANGE: &str = "100.99.0.1/16";
+pub const FORK_FAKE_IP_RANGE6: &str = "fd99:1234::1/64";
+pub const FORK_TUN_GATEWAY_V6: &str = "fd99:1234::1/64";
+
 /// Translation outcome. `warnings` is the complete list of things that changed or could not be
 /// expressed; the caller logs each line and puts it in the delivery report.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,7 +113,7 @@ pub fn translate(mihomo_yaml: &str) -> Translated {
         }
 
         if section == "dns" && trimmed.starts_with("fake-ip-range:") {
-            out.push("  fake-ip-range: 100.99.0.1/16".to_string());
+            out.push(format!("  fake-ip-range: {}", FORK_FAKE_IP_RANGE));
             warnings.push(
                 "F3: translated dns.fake-ip-range 198.18.0.1/16 → 100.99.0.1/16 \
                  (no upstream 198.18 fingerprint; add dns.fake-ip-range6 fd99:1234::1/64)"
@@ -113,7 +123,7 @@ pub fn translate(mihomo_yaml: &str) -> Translated {
         }
 
         if section == "dns" && trimmed.starts_with("fake-ip-range6:") {
-            out.push("  fake-ip-range6: \"fd99:1234::1/64\"".to_string());
+            out.push(format!("  fake-ip-range6: \"{}\"", FORK_FAKE_IP_RANGE6));
             warnings.push(
                 "F3: translated dns.fake-ip-range6 → fd99:1234::1/64 (ULA, aligned with tun.gateway-v6)"
                     .to_string(),
@@ -159,7 +169,7 @@ pub fn translate(mihomo_yaml: &str) -> Translated {
     // private /64 in the TUN, never a real external prefix.
     if ipv6_enabled && !out.iter().any(|line| line.trim().starts_with("gateway-v6:")) {
         let at = out.iter().rposition(|line| line.trim() == "tun:").unwrap_or(0);
-        out.insert(at + 1, "  gateway-v6: \"fd99:1234::1/64\"".to_string());
+        out.insert(at + 1, format!("  gateway-v6: \"{}\"", FORK_TUN_GATEWAY_V6));
         warnings.push(
             "translated ipv6: true → added tun.gateway-v6: fd99:1234::1/64 \
              (fork requires an explicit TUN IPv6 gateway, aligned with the F3 IPv6 fake-ip pool)"
@@ -169,7 +179,7 @@ pub fn translate(mihomo_yaml: &str) -> Translated {
 
     if !out.iter().any(|line| line.trim().starts_with("fake-ip-range6:")) {
         if let Some(at) = out.iter().rposition(|line| line.trim() == "dns:") {
-            out.insert(at + 1, "  fake-ip-range6: \"fd99:1234::1/64\"".to_string());
+            out.insert(at + 1, format!("  fake-ip-range6: \"{}\"", FORK_FAKE_IP_RANGE6));
             warnings.push(
                 "F3: added dns.fake-ip-range6 fd99:1234::1/64 (ULA fake-ip v6 pool, no 198.18 fingerprint)"
                     .to_string(),
