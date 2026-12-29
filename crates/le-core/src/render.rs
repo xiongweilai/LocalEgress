@@ -1613,11 +1613,17 @@ mod tests {
 
     #[test]
     fn compat_off_keeps_the_default_dns_block_without_a_policy() {
-        let cfg = sample_cfg();
+        let mut cfg = sample_cfg();
+        // H4: compat now defaults on, so the off-case must state the operator's explicit choice.
+        cfg.dns.agent_compat.enabled = false;
         let rendered = render_with(&cfg, None);
         assert!(!rendered.yaml.contains("nameserver-policy:"));
         assert!(!rendered.yaml.contains("+.claude.ai"));
         assert!(check(&rendered.yaml).is_empty(), "{:?}", check(&rendered.yaml));
+        // The default (absent choice) is on and renders all 17 built-ins.
+        let on = render_with(&sample_cfg(), None);
+        assert!(on.yaml.contains("nameserver-policy:"));
+        assert!(on.yaml.contains("+.claude.ai"));
     }
 
     #[test]

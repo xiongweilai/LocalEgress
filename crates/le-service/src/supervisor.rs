@@ -153,12 +153,18 @@ impl Supervisor {
     /// Run until `stop` is set. The caller owns the flag (console handler, SCM handler or a test).
     pub fn run(&self, stop: &AtomicBool) -> RunOutcome {
         let paths = AppPaths::from_root(self.cfg.root.clone());
-        let settings = read_settings(&paths);
+        let loaded = read_settings_loaded(&paths);
+        let settings = loaded.settings;
         let mut active_core = settings.core;
         let logs = Logs {
             guard: RotatingLogger::from_supervisor(paths.logs_dir().join("guard.log"), &settings.supervisor),
             watcher: RotatingLogger::from_supervisor(paths.logs_dir().join("watcher.log"), &settings.supervisor),
         };
+        // H1/H4: every absent field migrated to the 3.0 default is written to the log, never applied in silence.
+        for line in &loaded.migrations {
+            logs.watcher.write_line(line).ok();
+            logs.guard(line);
+        }
         // The evidence layer's own memory of this run (R2/L1, L6): every tunnel transition and spawn is written
         // here as it happens, so a later reader can count restarts instead of inferring them from gaps.
         let mut ledger = Ledger::new();
@@ -331,9 +337,51 @@ impl Supervisor {
                     "core {} answered on the controller port and the TUN adapter is up",
                     core.as_ref().map_or(0, CoreProcess::pid)
                 ));
-            } else if core.is_some() {
-                // Alive but not carrying: the verifier already wrote the reason, the ledger records the state.
-                ledger.tun(TunPhase::NotServing, "verify-failed", &logs.watcher);
+            } else {
+                if core.is_some() {
+                    // Alive but not carrying: the verifier already wrote the reason, the ledger records the state.
+                    ledger.tun(TunPhase::NotServing, "verify-failed", &logs.watcher);
+                }
+                // H1: a fresh install or an old config migrated onto the fork default must not be left broken.
+                // Roll back to mihomo through the existing switch-rollback chain and say so in the UI.
+                if let Some(target) = default_core_rollback_needed(loaded.core_origin, active_core) {
+                    let detail = if status.service == TUN_START_FAILED {
+                        format!("tun-start-failed: {}", status.last_error)
+                    } else if !status.recovery_blocked_reason.is_empty() {
+                        status.recovery_blocked_reason.clone()
+                    } else {
+                        "boot-verify-failed".to_string()
+                    };
+                    let reason = if detail.is_empty() { "boot-verify-failed".to_string() } else { detail };
+                    logs.watcher
+                        .write_line(&default_core_rollback_evidence_line(active_core, target, &reason))
+                        .ok();
+                    ledger.tun(TunPhase::NotServing, "default-core-boot-rollback", &logs.watcher);
+                    self.rollback_core_switch(
+                        &paths,
+                        &settings,
+                        target,
+                        None,
+                        &mut status,
+                        &logs,
+                        &mut core,
+                        stop,
+                        &mut tun_baseline,
+                        &mut tun_healed,
+                        &mut ledger,
+                        &reason,
+                    );
+                    active_core = target;
+                    audit.set_core(target);
+                    status.core_kind = target.as_str().to_string();
+                    if status.health {
+                        // Only the successful rollback gets the "已回退 mihomo" notice; a failed rollback
+                        // keeps rollback_core_switch's own error so it cannot look like a clean degrade.
+                        status.last_error = default_core_rollback_notice(target, &reason);
+                        status.service = "running".to_string();
+                        ledger.tun(TunPhase::Healthy, "default-core-rollback-ok", &logs.watcher);
+                    }
+                }
             }
         } else {
             // Standby is a real state, not a failure: the service holds the lease, publishes, and carries
@@ -2467,15 +2515,71 @@ struct ReadyCheck<'a> {
     tun_healed: bool,
 }
 
-fn read_settings(paths: &AppPaths) -> LocalEgressConfig {
+/// Where the running core choice came from. Only a default (fresh install or migrated absent field)
+/// triggers H1's automatic rollback to mihomo when the fork fails its first boot; an explicit choice
+/// is the operator's decision and is reported honestly instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoreOrigin {
+    FreshInstall,
+    MigratedDefault,
+    Explicit,
+}
+
+struct LoadedSettings {
+    settings: LocalEgressConfig,
+    migrations: Vec<String>,
+    core_origin: CoreOrigin,
+}
+
+fn read_settings_loaded(paths: &AppPaths) -> LoadedSettings {
     // A missing or unreadable config is normal for a lab root: the defaults are the contract's defaults.
     // The clamp runs on every load, not only when the window writes: a hand edit of `wait_seconds: 0` or
     // `debounce_seconds: 0` must not turn the gate into a spin or a refusal.
-    let mut settings = read_text(&paths.config_file())
-        .and_then(|text| LocalEgressConfig::from_json(&text).ok())
-        .unwrap_or_default();
+    let text = read_text(&paths.config_file());
+    let (mut settings, migrations) = match text.as_deref() {
+        Some(text) => LocalEgressConfig::from_json_with_migrations(text).unwrap_or_default(),
+        None => (LocalEgressConfig::default(), Vec::new()),
+    };
     settings.normalize();
-    settings
+    let core_origin = match text.as_deref() {
+        None => CoreOrigin::FreshInstall,
+        Some(text) => match serde_json::from_str::<serde_json::Value>(text)
+            .ok()
+            .and_then(|value| value.get("core").map(|_| CoreOrigin::Explicit))
+        {
+            Some(origin) => origin,
+            None => CoreOrigin::MigratedDefault,
+        },
+    };
+    LoadedSettings { settings, migrations, core_origin }
+}
+
+fn read_settings(paths: &AppPaths) -> LocalEgressConfig {
+    read_settings_loaded(paths).settings
+}
+
+/// H1: only a fork that was chosen by default rolls back automatically on first-boot failure.
+fn default_core_rollback_needed(origin: CoreOrigin, active_core: CoreKind) -> Option<CoreKind> {
+    matches!(origin, CoreOrigin::FreshInstall | CoreOrigin::MigratedDefault)
+        .then_some(CoreKind::Mihomo)
+        .filter(|_| active_core == CoreKind::ClashRs)
+}
+
+fn default_core_rollback_evidence_line(from: CoreKind, to: CoreKind, reason: &str) -> String {
+    evidence::line(
+        "core-switch",
+        &[
+            ("phase", "default-boot-rollback"),
+            ("from", from.as_str()),
+            ("to", to.as_str()),
+            ("result", "rolled-back"),
+            ("reason", reason),
+        ],
+    )
+}
+
+fn default_core_rollback_notice(target: CoreKind, reason: &str) -> String {
+    format!("已回退 {}（默认 fork 核首启失败）：{}", target.as_str(), reason)
 }
 
 /// `data\core-switch-request.json`: `{"target":"mihomo"|"clash-rs","requestedAt":...,"requestedBy":...}`.
@@ -2797,6 +2901,7 @@ mod tests {
     fn verify_expects_the_adapter_name_of_the_core_it_is_checking() {
         // mihomo: the configured tun.adapter_name, which ships as Meta.
         let mut cfg = LocalEgressConfig::default();
+        cfg.core = CoreKind::Mihomo; // explicit test setup; H1's default is now fork
         assert_eq!(cfg.core, CoreKind::Mihomo);
         assert_eq!(expected_tun_adapter_name(&cfg), "Meta");
         // mihomo still follows a user-chosen adapter name rendered into its YAML.
@@ -2811,6 +2916,7 @@ mod tests {
     #[test]
     fn verify_evidence_names_the_core_and_the_expected_adapter() {
         let mut cfg = LocalEgressConfig::default();
+        cfg.core = CoreKind::Mihomo; // explicit test setup; H1's default is now fork
         let line = verify_evidence_line(
             cfg.core.as_str(),
             &expected_tun_adapter_name(&cfg),
@@ -3083,6 +3189,51 @@ mod tests {
         assert!(!request.exists(), "the drop file is deleted");
         assert!(take_recovery_request(&request).is_none(), "and only consumed once");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn h1_absent_core_migrates_to_fork_while_explicit_mihomo_is_untouched() {
+        let root = lab("h1-migrate");
+        let paths = AppPaths::from_root(&root);
+        fs::create_dir_all(paths.config_file().parent().unwrap()).unwrap();
+        // Missing `core` and missing `dns.agent_compat.enabled`: both migrate to the 3.0 default and log.
+        fs::write(&paths.config_file(), r#"{"version":1,"tun":{"mtu":1400}}"#).unwrap();
+        let loaded = read_settings_loaded(&paths);
+        assert_eq!(loaded.settings.core, CoreKind::ClashRs);
+        assert!(loaded.settings.dns.agent_compat.enabled);
+        assert_eq!(loaded.core_origin, CoreOrigin::MigratedDefault);
+        assert!(loaded.migrations.iter().any(|line| line == "config-migrate field=core from=absent to=clash-rs"));
+        assert!(loaded.migrations.iter().any(|line| line.contains("dns.agent_compat.enabled")));
+
+        // Explicit mihomo (and explicit compat off) is an operator choice: no migration line, no overwrite.
+        fs::write(
+            &paths.config_file(),
+            r#"{"version":1,"core":"mihomo","dns":{"agent_compat":{"enabled":false}}}"#,
+        )
+        .unwrap();
+        let explicit = read_settings_loaded(&paths);
+        assert_eq!(explicit.settings.core, CoreKind::Mihomo);
+        assert!(!explicit.settings.dns.agent_compat.enabled);
+        assert_eq!(explicit.core_origin, CoreOrigin::Explicit);
+        assert!(explicit.migrations.is_empty(), "{:?}", explicit.migrations);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn h1_default_fork_boot_failure_rolls_back_to_mihomo_but_explicit_does_not() {
+        assert_eq!(default_core_rollback_needed(CoreOrigin::FreshInstall, CoreKind::ClashRs), Some(CoreKind::Mihomo));
+        assert_eq!(default_core_rollback_needed(CoreOrigin::MigratedDefault, CoreKind::ClashRs), Some(CoreKind::Mihomo));
+        assert_eq!(default_core_rollback_needed(CoreOrigin::Explicit, CoreKind::ClashRs), None);
+        assert_eq!(default_core_rollback_needed(CoreOrigin::MigratedDefault, CoreKind::Mihomo), None);
+        let line = default_core_rollback_evidence_line(CoreKind::ClashRs, CoreKind::Mihomo, "verify-failed: LocalEgress-TUN absent");
+        assert_eq!(
+            line,
+            "core-switch phase=default-boot-rollback from=clash-rs to=mihomo result=rolled-back reason=verify-failed:_LocalEgress-TUN_absent"
+        );
+        let notice = default_core_rollback_notice(CoreKind::Mihomo, "verify-failed");
+        assert_eq!(notice, "已回退 mihomo（默认 fork 核首启失败）：verify-failed");
+        println!("SAMPLE {line}");
+        println!("SAMPLE {notice}");
     }
 
     #[test]

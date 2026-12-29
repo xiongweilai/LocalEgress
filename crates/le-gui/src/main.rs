@@ -187,6 +187,7 @@ fn main() {
             commands::list_listeners,
             commands::list_adapters,
             commands::read_config,
+            commands::read_core_info,
             commands::read_checks,
             commands::read_log_tail,
             commands::read_connections,

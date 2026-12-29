@@ -1544,7 +1544,9 @@ mod tests {
             "dns://n  enable: true\n  fake-ip-range: 100.99.0.1/16\n  fake-ip-range6: \"fd99:1234::1/64\"\n",
         )
         .unwrap();
-        let cfg = LocalEgressConfig::default();
+        let mut cfg = LocalEgressConfig::default();
+        // G1/H1: the boot-time cache is pinned to mihomo to reproduce the 16:44 fault (H1 makes fork the default).
+        cfg.core = CoreKind::Mihomo;
         assert_eq!(cfg.core, CoreKind::Mihomo, "the boot-time cache stays mihomo");
 
         let mihomo = CoreKind::Mihomo;

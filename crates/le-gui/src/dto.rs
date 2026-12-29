@@ -25,6 +25,24 @@ pub struct SnapshotDto {
     pub status_error: String,
 }
 
+/// H2 核心管理: the service-collected fingerprint facts. The window only displays these; it never reads
+/// the core controller directly and never computes a verdict of its own.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoreInfoDto {
+    pub core_kind: String,
+    pub version: String,
+    pub controller_ok: bool,
+    pub tun_enable: bool,
+    pub tun_adapter: String,
+    pub adapter_present: bool,
+    pub expected_process: String,
+    pub process_name: String,
+    pub process_running: bool,
+    pub fake_ip_pool: String,
+    pub config_generated: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VersionDto {
@@ -188,8 +206,13 @@ pub struct ConfigDto {
     pub log_keep: u32,
     pub controller_enabled: bool,
     pub controller_port: u16,
-    /// Selected core (`mihomo` | `clash-rs`). Absent means `mihomo`.
+    /// Selected core (`mihomo` | `clash-rs`). H1: absent means `clash-rs`.
     pub core_kind: String,
+    /// H2 设置: patch without asking (j4.8 strong-kill is never automatic).
+    pub auto_patch: bool,
+    pub audit_enabled: bool,
+    pub audit_max_age_s: u64,
+    pub audit_debounce_s: u64,
 
 }
 
@@ -237,6 +260,10 @@ impl ConfigDto {
             controller_enabled: cfg.controller.enabled,
             controller_port: cfg.controller.port,
             core_kind: cfg.core.as_str().to_string(),
+            auto_patch: cfg.audit.auto_patch,
+            audit_enabled: cfg.audit.is_enabled(),
+            audit_max_age_s: cfg.audit.result_max_age_seconds,
+            audit_debounce_s: cfg.audit.debounce_seconds,
         }
     }
 

@@ -102,6 +102,12 @@ pub struct SettingsEdit {
     pub agent_compat: bool,
     /// One raw domain per line, as the textarea holds them; normalization happens on render.
     pub agent_compat_domains: Vec<String>,
+    /// H2 设置: patch policy (ask first / auto) and audit trigger & expiry. `None` leaves that key untouched.
+    /// There is deliberately no strong-kill auto flag: j4.8 always asks the operator first.
+    pub auto_patch: Option<bool>,
+    pub audit_enabled: Option<bool>,
+    pub audit_max_age_s: Option<i64>,
+    pub audit_debounce_s: Option<i64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -892,7 +898,7 @@ pub fn save_settings(paths: &AppPaths, edit: &SettingsEdit) -> Result<WriteRepor
     let before_compat = value
         .pointer("/dns/agent_compat/enabled")
         .and_then(Value::as_bool)
-        .unwrap_or(false);
+        .unwrap_or(true); // H4: absent compat flag means on
     let before_compat_domains: Vec<String> = value
         .pointer("/dns/agent_compat/domains")
         .and_then(Value::as_array)
@@ -946,6 +952,48 @@ pub fn save_settings(paths: &AppPaths, edit: &SettingsEdit) -> Result<WriteRepor
         .map(|item| item.trim().to_string())
         .filter(|item| !item.is_empty())
         .collect();
+    // H2 设置: patch policy, audit enablement and expiry/debounce. Strong-kill never has an auto switch.
+    let before_auto_patch = value.pointer("/audit/auto_patch").and_then(Value::as_bool).unwrap_or(false);
+    let before_audit_enabled = value.pointer("/audit/enabled").and_then(Value::as_bool).unwrap_or(true);
+    let before_max_age = value
+        .pointer("/audit/result_max_age_seconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(le_core::audit::DEFAULT_RESULT_MAX_AGE_SECONDS) as i64;
+    let before_debounce = value
+        .pointer("/audit/debounce_seconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(le_core::audit::DEFAULT_DEBOUNCE_SECONDS) as i64;
+    if let Some(auto_patch) = edit.auto_patch {
+        if before_auto_patch != auto_patch {
+            changed.push("audit.auto_patch".to_string());
+            set_bool(&mut value, "audit.auto_patch", auto_patch);
+        }
+    }
+    if let Some(enabled) = edit.audit_enabled {
+        if before_audit_enabled != enabled {
+            changed.push("audit.enabled".to_string());
+            set_bool(&mut value, "audit.enabled", enabled);
+        }
+    }
+    if let Some(max_age) = edit.audit_max_age_s {
+        if !(1..=86400).contains(&max_age) {
+            return Err("audit result_max_age_seconds must be 1-86400".to_string());
+        }
+        if before_max_age != max_age {
+            changed.push("audit.result_max_age_seconds".to_string());
+            set_number(&mut value, "audit.result_max_age_seconds", max_age);
+        }
+    }
+    if let Some(debounce) = edit.audit_debounce_s {
+        if !(0..=3600).contains(&debounce) {
+            return Err("audit debounce_seconds must be 0-3600".to_string());
+        }
+        if before_debounce != debounce {
+            changed.push("audit.debounce_seconds".to_string());
+            set_number(&mut value, "audit.debounce_seconds", debounce);
+        }
+    }
+
     let compat_changed = before_compat != edit.agent_compat || before_compat_domains != compat_domains;
     if before_compat != edit.agent_compat {
         changed.push("dns.agent_compat.enabled".to_string());

@@ -17,6 +17,7 @@ use std::time::SystemTime;
 
 use le_core::fsx::{self, atomic_write};
 use le_core::win::{adapter, listeners, process, route, service};
+use le_core::config::CoreKind;
 use le_core::{version, AppPaths, ControllerClient, LocalEgressConfig, StatusSnapshot};
 use tauri::{AppHandle, Manager, State};
 
@@ -150,6 +151,84 @@ pub fn list_adapters(state: State<'_, AppState>) -> Result<AdaptersDto, String> 
         .unwrap_or_default();
 
     Ok(AdaptersDto { adapters, default_route, hotspot })
+}
+
+/// H2 核心管理: read the running core's own generated config and status from the service layer.
+/// No controller socket is touched by the GUI — `tun.enable`, the adapter name and the fake-IP pool are
+/// read from the generated YAML the service wrote, so the fingerprint checklist is never guessed.
+#[tauri::command]
+pub fn read_core_info(state: State<'_, AppState>) -> crate::dto::CoreInfoDto {
+    let cfg = std::fs::read_to_string(state.paths.config_file())
+        .ok()
+        .and_then(|text| LocalEgressConfig::from_json(&text).ok())
+        .unwrap_or_default();
+    let status: StatusSnapshot = std::fs::read_to_string(state.paths.status_file())
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    let core = if status.core_kind.trim().is_empty() {
+        cfg.core
+    } else {
+        CoreKind::from_str_lossy(&status.core_kind)
+    };
+    let generated = state.paths.generated_config_for(core);
+    let text = std::fs::read_to_string(&generated).ok();
+    let tun_enable = text.as_deref().map(yaml_tun_enable).unwrap_or(false);
+    let fake_ip_pool = text
+        .as_deref()
+        .and_then(|yaml| le_core::audit::fake_ip_pool_from_core_yaml(core, yaml))
+        .unwrap_or_else(|| le_core::audit::fake_ip_pool(core, &cfg.dns.fake_ip_range))
+        .label();
+    let tun_adapter = match core {
+        CoreKind::Mihomo => cfg.tun.adapter_name.trim().to_string(),
+        CoreKind::ClashRs => le_core::clashrs::FORK_TUN_DEVICE_ID.to_string(),
+    };
+    let expected_process = match core {
+        CoreKind::Mihomo => "mihomo.exe".to_string(),
+        CoreKind::ClashRs => le_core::FORK_CORE_EXE.to_string(),
+    };
+    let process_name = if status.mihomo_pid != 0 {
+        process::process_name(status.mihomo_pid).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let adapter_present = adapter::list()
+        .ok()
+        .map(|table| table.iter().any(|info| info.name == tun_adapter))
+        .unwrap_or(false);
+    crate::dto::CoreInfoDto {
+        core_kind: core.as_str().to_string(),
+        version: version::read(state.paths.root()).unwrap_or_default(),
+        controller_ok: status.controller,
+        tun_enable,
+        tun_adapter,
+        adapter_present,
+        expected_process: expected_process.clone(),
+        process_name,
+        process_running: status.mihomo_pid != 0,
+        fake_ip_pool,
+        config_generated: text.is_some(),
+    }
+}
+
+/// The `tun.enable` value in the generated YAML the service actually started with, not a config flag.
+fn yaml_tun_enable(text: &str) -> bool {
+    let mut in_tun = false;
+    for line in text.lines() {
+        if line.starts_with("tun:") {
+            in_tun = true;
+            continue;
+        }
+        if in_tun && !line.is_empty() && !line.starts_with(char::is_whitespace) {
+            in_tun = false;
+        }
+        if in_tun {
+            if let Some(value) = line.trim().strip_prefix("enable:") {
+                return value.trim().trim_matches('"').eq_ignore_ascii_case("true");
+            }
+        }
+    }
+    false
 }
 
 #[tauri::command]
