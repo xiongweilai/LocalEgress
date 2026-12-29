@@ -9,12 +9,12 @@ import { ForceKillCard } from "../components/ForceKillCard";
 import type { Feedback } from "../App";
 
 /**
- * H2 补位中心 — "点什么能治、治没治好".
+ * H2/I1 补位中心 — "点什么能治、治没治好".
  *
  * Every relay action is listed in one place with one of three states: ready (可执行), gated off with its
  * reason (门控关闭及原因), or registered as unimplemented (未实现登记). Evidence-before, re-check-after
  * and rollback text are read only from `status.json` audit; this view computes no verdict and never
- * auto-executes j4.8.
+ * auto-executes j4.8. j4.8's own card below is live since I1: the service offers, the card answers.
  */
 export function RelayCenter({
   snapshot,
@@ -80,13 +80,6 @@ export function RelayCenter({
     {
       id: "j4.7",
       label: "zone.relay.item.j4.7",
-      probe: null,
-      state: "unimplemented",
-      reason: "",
-    },
-    {
-      id: "j4.8",
-      label: "ck.killTitle",
       probe: null,
       state: "unimplemented",
       reason: "",
@@ -214,8 +207,8 @@ export function RelayCenter({
         );
       })}
 
-      {/* 2.3.2 强杀申请卡逐字搬家，仅展示，不执行判定。 */}
-      <ForceKillCard kill={audit?.kill} />
+      {/* I1：2.3.2 j4.8 强杀申请卡真接线 —— 服务层 offer/门控/执行链原样，窗口只呈现五要素与作答。 */}
+      <ForceKillCard kill={audit?.kill} onRetry={onRetry} />
     </div>
   );
 }

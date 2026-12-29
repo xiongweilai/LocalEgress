@@ -815,6 +815,37 @@ pub fn request_core_switch(state: State<'_, AppState>, target: String) -> Result
     )
 }
 
+/// j4.8 (K3, I1): the operator's answer to a strong-kill offer. The window never touches a device itself — it
+/// writes the decision the service offered, and the service does the removal. Four words, one file:
+/// `approved` / `rejected` / `restore` / `reoffer`.
+#[tauri::command]
+pub fn request_kill(
+    state: State<'_, AppState>,
+    decision: String,
+    device: String,
+    device_name: String,
+) -> Result<RecoveryDto, String> {
+    let decision = decision.trim().to_ascii_lowercase();
+    if !["approved", "rejected", "restore", "reoffer"].contains(&decision.as_str()) {
+        return Err(format!("unknown kill decision: {decision}"));
+    }
+    let device = device.trim().to_string();
+    if decision == "approved" && device.is_empty() {
+        // An approval that names no device cannot be matched against the offer the service made (K1.4).
+        return Err("a kill decision must name the device it answers".to_string());
+    }
+    write_request(
+        &state.paths,
+        "kill-request.json",
+        serde_json::json!({
+            "decision": decision,
+            "device": device,
+            "deviceName": device_name.trim(),
+            "note": String::new(),
+        }),
+    )
+}
+
 fn write_request(paths: &AppPaths, name: &str, body: serde_json::Value) -> Result<RecoveryDto, String> {
     let path = paths.data_dir().join(name);
     let requested_at = fsx::local_stamp();

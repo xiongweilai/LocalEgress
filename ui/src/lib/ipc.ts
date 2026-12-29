@@ -75,27 +75,35 @@ export interface AuditReport {
   message: string;
 }
 
-/** H2 补位中心: the 2.3.2 strong-kill offer shape, displayed verbatim (never executed here). */
+/** I1 补位中心：2.3.2 j4.8 强杀状态，由服务层 status.json → audit.kill 发布，窗口只读与作答。 */
 export interface KillCandidateDto {
   friendlyName: string;
   instanceId: string;
+  /** `own` | `foreign` | `unknown`. */
   class: string;
+  /** `name-not-ours`, `foreign-holder`, `route-holds-default`, `desc-other-product`, `own-core-running`, `stale-node`. */
   evidence: string;
+  /** PnP status word (`OK`, `Unknown`, …). */
+  status: string;
+  /** Adapter ifIndex; 0 when the PnP node has no adapter. */
+  ifIndex: number;
   stale: boolean;
   carriesDefault: boolean;
 }
 
 export interface KillOfferDto {
+  /** `""` | `offered` | `skipped` | `executing` | `done`. */
   state: string;
+  since: string;
   device: string;
   deviceName: string;
+  deviceClass: string;
   evidence: string;
   trigger: string;
   triggerEvidence: string;
   carryV6: boolean;
   appliedThisHour: number;
   limitThisHour: number;
-  since: string;
   result: string;
   resultNote: string;
   recheck: string;
@@ -118,7 +126,7 @@ export interface AuditStatus {
   last: AuditReport | null;
   /** T3.2: leaks seen before with the same fingerprint, persisted across restarts (`data/known-leaks.json`). */
   knownLeaks: KnownLeak[];
-  /** Absent in the 3.0 service baseline: j4.8 decision logic is not carried into this build. */
+  /** j4.8: the strong-kill offer, its gates and its outcome; published by the service in status.json. */
   kill?: KillOfferDto | null;
 }
 
@@ -498,6 +506,16 @@ export const requestRecovery = () => invoke<RecoveryDto>("request_recovery");
 export const requestAudit = () => invoke<RecoveryDto>("request_audit");
 /** A consented patch (`j4.1` … `j4.4`). For `j4.3` the window clears the residue before asking. */
 export const requestPatch = (item: string) => invoke<RecoveryDto>("request_patch", { item });
+/**
+ * I1: the operator's answer to a strong-kill offer — `approved` (remove the offered device), `rejected` (not
+ * this device for this leak again in this session), `restore` (undo the last kill) or `reoffer` (clear this
+ * leak's refusals for the session and let the same gate decide again). The window never removes a device itself.
+ */
+export const requestKill = (
+  decision: "approved" | "rejected" | "restore" | "reoffer",
+  device: string,
+  deviceName: string,
+) => invoke<RecoveryDto>("request_kill", { decision, device, deviceName });
 /** Service-side core switch; the service verifies and rolls back on failure. */
 export const requestCoreSwitch = (target: string) =>
   invoke<RecoveryDto>("request_core_switch", { target });

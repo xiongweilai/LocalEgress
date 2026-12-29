@@ -2,10 +2,8 @@ import { useCallback, useEffect, useState } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { ConfirmDialog } from "./components/Confirm";
 import type { ConfirmRequest } from "./components/Confirm";
-import { TopNav, NAV_ITEMS } from "./components/TopNav";
 import { ZoneNav } from "./components/ZoneNav";
 import type { ZoneId } from "./components/ZoneNav";
-import type { ViewId } from "./components/TopNav";
 import { TitleBar } from "./components/TitleBar";
 import { AmbientCanvas } from "./components/AmbientCanvas";
 import { formatStamp, presetLabel, recoveryOutcome } from "./lib/derive";
@@ -15,13 +13,10 @@ import { usePolled } from "./lib/usePolled";
 import * as ipc from "./lib/ipc";
 import type {
   DiagDto,
-  ProbeDto,
   SettingsEditDto,
   UpstreamEditDto,
   WriteReportDto,
 } from "./lib/ipc";
-import { Adapters } from "./views/Adapters";
-import { Checks } from "./views/Checks";
 import { Checklist } from "./views/Checklist";
 import { StatusOverview } from "./views/StatusOverview";
 import { RelayCenter } from "./views/RelayCenter";
@@ -29,12 +24,6 @@ import { CoreManagement } from "./views/CoreManagement";
 import { SettingsZone } from "./views/SettingsZone";
 import { Diagnostics } from "./views/Diagnostics";
 import type { DiagnosticsTab } from "./views/Diagnostics";
-import { Connections } from "./views/Connections";
-import { Overview } from "./views/Overview";
-import { Quality } from "./views/Quality";
-import { Rules } from "./views/Rules";
-import { Settings } from "./views/Settings";
-import { Upstream } from "./views/Upstream";
 
 export interface Feedback {
   tone: "ok" | "warn" | "bad" | "idle";
@@ -77,9 +66,7 @@ export function feedbackOf(report: WriteReportDto, t: Translate): Feedback {
  */
 export default function App() {
   const { t } = useI18n();
-  const [view, setView] = useState<ViewId>("overview");
-  // G5 step one: five-zone layout with a one-step rollback to the previous (legacy) layout.
-  const [layout, setLayout] = useState<"zones" | "legacy">("zones");
+  // I2: five zones are the only layout; the legacy TopNav, legacy views and the rollback switch are gone.
   const [zone, setZone] = useState<ZoneId>("status");
   /** The old check area, now a diagnostics subpage of the zone layout. */
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
@@ -94,10 +81,6 @@ export default function App() {
   const [recovering, setRecovering] = useState(false);
   const [feedback, setFeedback] = useState<Feedback | null>(null);
   const [busyAction, setBusyAction] = useState("");
-  const [probe, setProbe] = useState<ProbeDto | null>(null);
-  const [probing, setProbing] = useState(false);
-  /** Why the probe itself could not run (the command threw); a per-side reason lives on the probe payload. */
-  const [probeError, setProbeError] = useState("");
   // Bumped after every successful write so the pollers re-read immediately instead of up to 30 s later.
   const [epoch, setEpoch] = useState(0);
   // The one modal: an action that interrupts traffic is announced before it runs, never after.
@@ -152,19 +135,6 @@ export default function App() {
   const qualityReader = useCallback(() => ipc.readQuality(), [epoch]);
   const { value: quality, error: qualityError } = usePolled(qualityReader, 15000);
 
-  useEffect(() => {
-    let alive = true;
-    void ipc
-      .cachedExitIps()
-      .then((cached) => {
-        if (alive && cached) setProbe(cached);
-      })
-      .catch(() => undefined);
-    return () => {
-      alive = false;
-    };
-  }, []);
-
   // The watchdog closes a leftover loopback system proxy on the GUI side; announce it on the shared bar.
   useEffect(() => {
     let unlisten: UnlistenFn | undefined;
@@ -177,21 +147,6 @@ export default function App() {
       unlisten?.();
     };
   }, [t]);
-
-  const refreshProbe = useCallback(async (force: boolean) => {
-    setProbing(true);
-    try {
-      setProbe(await ipc.probeExitIps(force));
-      setProbeError("");
-    } catch (err) {
-      // The call itself failed: there is no partial answer to show, so both cards say unreachable with this reason.
-      setProbe(null);
-      setProbeError(ipc.errorText(err));
-      setFeedback({ tone: "bad", text: ipc.errorText(err) });
-    } finally {
-      setProbing(false);
-    }
-  }, []);
 
   /** H2 核心管理: drop a core-switch request; the service owns heal/spawn/verify and automatic rollback. */
   const onSwitchCore = useCallback(async (target: "mihomo" | "clash-rs") => {
@@ -227,12 +182,6 @@ export default function App() {
       setCheckBusy(false);
     }
   }, []);
-
-  // One probe on open, without force: a cached answer is reused and failures are not retried for 30 min.
-  useEffect(() => {
-    const timer = window.setTimeout(() => void refreshProbe(false), 700);
-    return () => window.clearTimeout(timer);
-  }, [refreshProbe]);
 
   const runWrite = async (
     tag: string,
@@ -288,7 +237,6 @@ export default function App() {
             );
             setFeedback(feedbackOf(report, t));
             setEpoch((value) => value + 1);
-            await refreshProbe(true);
           } catch (err) {
             setFeedback({ tone: "bad", text: ipc.errorText(err) });
             setEpoch((value) => value + 1);
@@ -306,31 +254,12 @@ export default function App() {
 
   // Switching a preset now re-renders the rules and hot-reloads the core, so it drops live connections for
   // a moment: the dialog says so before anything is written.
-  //
-  // Both address cards are emptied the instant the switch starts, and both are re-probed once the read-back
-  // has confirmed the new rules. Leaving the previous preset's exit IP on screen next to a button that says
-  // global is the "empty button" illusion the user reported: the number was real, it just belonged to the old mode.
   const onSetPreset = (preset: string) =>
     setConfirm({
       title: t("app.switchTitle", { preset: presetLabel(preset, t) }),
       detail: t("app.switchDetail"),
       confirmLabel: t("app.switch"),
-      run: () => {
-        setProbe(null);
-        setProbeError("");
-        setProbing(true);
-        void runWrite(
-          "preset",
-          () => ipc.setPreset(preset),
-          () => void refreshProbe(true),
-          // The switch failed, so there is nothing to probe: stop the spinner and keep the write error on the
-          // feedback bar only. Do not feed it into the IP tiles as a probe failure.
-          () => {
-            setProbing(false);
-            setProbeError("");
-          },
-        );
-      },
+      run: () => void runWrite("preset", () => ipc.setPreset(preset)),
     });
 
   const onSaveRules = async (rules: ipc.RuleDto[]) => {
@@ -420,7 +349,6 @@ export default function App() {
     try {
       const answer = await ipc.startService();
       setEpoch((value) => value + 1);
-      await refreshProbe(true);
       setFeedback(
         answer === "running"
           ? { tone: "ok", text: t("ov.serviceRunning") }
@@ -447,10 +375,6 @@ export default function App() {
   }, [feedback]);
 
   const version = snapshot?.version ?? null;
-  const navLabels = Object.fromEntries(NAV_ITEMS.map((item) => [item.id, t(item.label)])) as Record<
-    ViewId,
-    string
-  >;
   const subtitle = snapshot?.status.time
     ? formatStamp(snapshot.status.time)
     : snapshotError
@@ -485,181 +409,107 @@ export default function App() {
       </div>
       <div className="relative z-[1] shrink-0">
         <TitleBar subtitle={subtitle} version={version} />
-        {layout === "zones" ? null : <TopNav active={view} onSelect={setView} labels={navLabels} />}
       </div>
-      {layout === "zones" ? (
-        <ZoneNav
-          active={zone}
-          onSelect={(id) => {
-            setZone(id);
-            setDiagnosticsOpen(false);
-          }}
-          onRollback={() => {
-            setLayout("legacy");
-            setDiagnosticsOpen(false);
-          }}
-        />
-      ) : (
-        <button
-          type="button"
-          onClick={() => setLayout("zones")}
-          className="relative z-[1] shrink-0 self-start px-4 py-1 text-[11px] text-faint hover:text-ink"
-        >
-          {t("zone.forward")}
-        </button>
-      )}
+      <ZoneNav
+        active={zone}
+        onSelect={(id) => {
+          setZone(id);
+          setDiagnosticsOpen(false);
+        }}
+      />
       {confirm ? (
         <ConfirmDialog request={confirm} busy={switchBusy} onCancel={() => setConfirm(null)} />
       ) : null}
       <main className="relative z-[1] min-h-0 flex-1 overflow-y-auto">
         <div className="px-9 py-7">
-            {layout === "zones" && !diagnosticsOpen && zone === "status" ? (
-              <StatusOverview
-                snapshot={snapshot}
-                adapters={adapters}
-                config={config}
-                onCheckNow={() => void onCheckNow()}
-                checking={checkBusy}
-                onOpenChecklist={() => setZone("checklist")}
-                onOpenDiagnostics={() => setDiagnosticsOpen(true)}
-              />
-            ) : null}
-            {layout === "zones" && !diagnosticsOpen && zone === "checklist" ? (
-              <Checklist snapshot={snapshot} onOpenDiagnostics={() => setDiagnosticsOpen(true)} />
-            ) : null}
-            {layout === "zones" && !diagnosticsOpen && zone === "relay" ? (
-              <RelayCenter
-                snapshot={snapshot}
-                config={config}
-                onRetry={() => setEpoch((value) => value + 1)}
-                onFeedback={setFeedback}
-              />
-            ) : null}
-            {layout === "zones" && !diagnosticsOpen && zone === "core" ? (
-              <CoreManagement
-                snapshot={snapshot}
-                coreInfo={coreInfo}
-                onSwitchCore={(target) => void onSwitchCore(target)}
-                switching={coreBusy}
-                onOpenDiagnostics={() => {
-                  setDiagnosticsTab("checks");
+          {!diagnosticsOpen && zone === "status" ? (
+            <StatusOverview
+              snapshot={snapshot}
+              adapters={adapters}
+              config={config}
+              onCheckNow={() => void onCheckNow()}
+              checking={checkBusy}
+              onOpenChecklist={() => setZone("checklist")}
+              onOpenDiagnostics={() => setDiagnosticsOpen(true)}
+            />
+          ) : null}
+          {!diagnosticsOpen && zone === "checklist" ? (
+            <Checklist snapshot={snapshot} onOpenDiagnostics={() => setDiagnosticsOpen(true)} />
+          ) : null}
+          {!diagnosticsOpen && zone === "relay" ? (
+            <RelayCenter
+              snapshot={snapshot}
+              config={config}
+              onRetry={() => setEpoch((value) => value + 1)}
+              onFeedback={setFeedback}
+            />
+          ) : null}
+          {!diagnosticsOpen && zone === "core" ? (
+            <CoreManagement
+              snapshot={snapshot}
+              coreInfo={coreInfo}
+              onSwitchCore={(target) => void onSwitchCore(target)}
+              switching={coreBusy}
+              onOpenDiagnostics={() => {
+                setDiagnosticsTab("checks");
+                setDiagnosticsOpen(true);
+              }}
+            />
+          ) : null}
+          {!diagnosticsOpen && zone === "settings" ? (
+            <SettingsZone
+              config={config}
+              actions={{
+                ...actions,
+                onOpenDiagnostics: () => {
+                  setDiagnosticsTab("upstream");
                   setDiagnosticsOpen(true);
-                }}
-              />
-            ) : null}
-            {layout === "zones" && !diagnosticsOpen && zone === "settings" ? (
-              <SettingsZone
-                config={config}
-                actions={{
-                  ...actions,
-                  onOpenDiagnostics: () => {
-                    setDiagnosticsTab("upstream");
-                    setDiagnosticsOpen(true);
-                  },
-                }}
-              />
-            ) : null}
-            {layout === "zones" && diagnosticsOpen ? (
-              <Diagnostics
-                initialTab={diagnosticsTab}
-                onBack={() => {
-                  setDiagnosticsOpen(false);
-                  setZone("status");
-                }}
-                checks={checks ?? []}
-                checksError={checksError}
-                snapshot={snapshot}
-                config={config}
-                listeners={listeners ?? []}
-                listenersError={listenersError}
-                reloadSignal={epoch}
-                connections={connections}
-                connectionsError={connectionsError}
-                quality={quality}
-                qualityError={qualityError}
-                adapters={adapters}
-                adaptersError={adaptersError}
-                feedback={feedback}
-                busy={busyAction}
-                onSaveUpstream={onSaveUpstream}
-                onSwitchUpstream={onSwitchUpstream}
-                switching={switchBusy}
-                onDismissFeedback={() => setFeedback(null)}
-                onSaveRules={onSaveRules}
-                onExport={() => void onExport()}
-                exporting={exporting}
-                diag={diag}
-                diagError={diagError}
-                onOpenRoot={onOpenRoot}
-                onOpenSettings={() => setDiagnosticsTab("upstream")}
-                onRetryRecovery={() => void onRecovery()}
-                recovering={recovering}
-                recoveryNote={recoveryNote}
-                onFeedback={setFeedback}
-                onRefresh={() => setEpoch((value) => value + 1)}
-              />
-            ) : null}
-            {layout === "legacy" && view === "overview" ? (
-              <Overview
-                snapshot={snapshot}
-                adapters={adapters}
-                config={config}
-                connections={connections}
-                connectionsError={connectionsError}
-                probe={probe}
-                probing={probing}
-                probeError={probeError}
-                onRefreshProbe={() => void refreshProbe(true)}
-                onRecovery={onRecovery}
-                recoveryNote={recoveryNote}
-                actions={actions}
-              />
-            ) : null}
-            {layout === "legacy" && view === "upstream" ? (
-              <Upstream
-                config={config}
-                listeners={listeners ?? []}
-                snapshot={snapshot}
-                listenerError={listenersError}
-                reloadSignal={epoch}
-                actions={actions}
-              />
-            ) : null}
-            {layout === "legacy" && view === "connections" ? (
-              <Connections
-                data={connections}
-                error={connectionsError}
-                snapshot={snapshot}
-                onFeedback={setFeedback}
-                onRefresh={() => setEpoch((value) => value + 1)}
-                onOpenChecks={() => setView("checks")}
-              />
-            ) : null}
-            {layout === "legacy" && view === "rules" ? (
-              <Rules report={feedback} onSave={onSaveRules} busy={busyAction === "rules"} />
-            ) : null}
-            {layout === "legacy" && view === "quality" ? <Quality data={quality} error={qualityError} /> : null}
-            {layout === "legacy" && view === "adapters" ? <Adapters data={adapters} error={adaptersError} /> : null}
-            {layout === "legacy" && view === "checks" ? (
-              <Checks
-                checks={checks ?? []}
-                checksError={checksError}
-                snapshot={snapshot}
-                config={config}
-                onExport={() => void onExport()}
-                exporting={exporting}
-                diag={diag}
-                diagError={diagError}
-                onOpenRoot={onOpenRoot}
-                onOpenSettings={() => setView("settings")}
-                onRetryRecovery={() => void onRecovery()}
-                recovering={recovering}
-                recoveryNote={recoveryNote}
-              />
-            ) : null}
-            {layout === "legacy" && view === "settings" ? <Settings config={config} actions={actions} /> : null}
-          </div>
-        </main>
+                },
+              }}
+            />
+          ) : null}
+          {diagnosticsOpen ? (
+            <Diagnostics
+              initialTab={diagnosticsTab}
+              onBack={() => {
+                setDiagnosticsOpen(false);
+                setZone("status");
+              }}
+              checks={checks ?? []}
+              checksError={checksError}
+              snapshot={snapshot}
+              config={config}
+              listeners={listeners ?? []}
+              listenersError={listenersError}
+              reloadSignal={epoch}
+              connections={connections}
+              connectionsError={connectionsError}
+              quality={quality}
+              qualityError={qualityError}
+              adapters={adapters}
+              adaptersError={adaptersError}
+              feedback={feedback}
+              busy={busyAction}
+              onSaveUpstream={onSaveUpstream}
+              onSwitchUpstream={onSwitchUpstream}
+              switching={switchBusy}
+              onDismissFeedback={() => setFeedback(null)}
+              onSaveRules={onSaveRules}
+              onExport={() => void onExport()}
+              exporting={exporting}
+              diag={diag}
+              diagError={diagError}
+              onOpenRoot={onOpenRoot}
+              onOpenSettings={() => setDiagnosticsTab("upstream")}
+              onRetryRecovery={() => void onRecovery()}
+              recovering={recovering}
+              recoveryNote={recoveryNote}
+              onFeedback={setFeedback}
+              onRefresh={() => setEpoch((value) => value + 1)}
+            />
+          ) : null}
+        </div>
+      </main>
     </div>
   );
 }

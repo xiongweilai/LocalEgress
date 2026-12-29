@@ -10,7 +10,7 @@ import type {
   StatusSnapshot,
   Verdict,
 } from "./ipc";
-import type { Translate } from "./i18n";
+import type { MessageKey, Translate } from "./i18n";
 
 export type Tone = "ok" | "warn" | "bad" | "idle";
 
@@ -726,5 +726,34 @@ export function probeTone(state: string): Tone {
   if (state === "partial") return "warn";
   if (state === "failed") return "bad";
   return "idle";
+}
+
+/**
+ * I1: j4.8's result words, spelled out rather than interpolated — the i18n table is typed, so a literal key
+ * that does not exist is a compile error instead of a raw key on screen.
+ */
+export function killResultKey(result: string): MessageKey {
+  if (result === "ok") return "ck.killResult.ok";
+  if (result === "rolled-back") return "ck.killResult.rolled-back";
+  if (result === "rollback-failed") return "ck.killResult.rollback-failed";
+  if (result === "kill-failed") return "ck.killResult.kill-failed";
+  return "ck.killResult.refused";
+}
+
+/**
+ * I1: the gate's skip word → the sentence the operator reads. Every word the service can publish has its own
+ * entry (cooling / capped / silenced / foreign-no-default-route are the ones the card must never collapse into
+ * a generic "not offered"); an unknown word falls back to the "no foreign device" sentence.
+ */
+export function killSkipKey(reason: string): MessageKey {
+  if (reason === "no-leak") return "ck.killSkip.no-leak";
+  if (reason === "upstream-down") return "ck.killSkip.upstream-down";
+  if (reason === "patching") return "ck.killSkip.patching";
+  if (reason === "cooling") return "ck.killSkip.cooling";
+  if (reason === "capped") return "ck.killSkip.capped";
+  if (reason === "silenced") return "ck.killSkip.silenced";
+  if (reason === "restored") return "ck.killSkip.restored";
+  if (reason === "foreign-no-default-route") return "ck.killSkip.foreign-no-default-route";
+  return "ck.killSkip.no-foreign-device";
 }
 

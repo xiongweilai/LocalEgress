@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import {
   auditGold,
   auditRows,
@@ -31,6 +31,8 @@ import {
   standbyPatchCannotCarryV6,
   knownLeakOf,
   webrtcLeakSentence,
+  killResultKey,
+  killSkipKey,
 } from "./derive.ts";
 import type { AuditReport, ConfigDto, ProbeResult, StatusSnapshot } from "./ipc";
 import type { Translate } from "./i18n";
@@ -647,19 +649,67 @@ test("G5 passed-with-untested wording is fixed and the check table keeps all sev
   assert.ok(i18n.includes('"audit.tier.passed-with-untested": "检查完成 · {n} 项未测"'));
 });
 
-test("H2 strong-kill offer card is carried over verbatim as display only", () => {
+test("I1 strong-kill card is wired live with the 2.3.2 wording and gate words intact", () => {
   const i18n = readFileSync(new URL("./i18n.tsx", import.meta.url), "utf8");
   const card = readFileSync(new URL("../components/ForceKillCard.tsx", import.meta.url), "utf8");
+  const relay = readFileSync(new URL("../views/RelayCenter.tsx", import.meta.url), "utf8");
+  const commands = readFileSync(new URL("../../../crates/le-gui/src/commands.rs", import.meta.url), "utf8");
   const keys = [...i18n.matchAll(/"(ck\.kill[^"]+|ck\.standbyPatchConfirm)":/g)].map((m) => m[1]);
-  // 42 ck.kill* keys + ck.standbyPatchConfirm, each in both dictionaries.
+  // 42 ck.kill* keys + ck.standbyPatchConfirm, each in both dictionaries — the 2.3.2 wording is not rewritten.
   assert.equal(keys.length, 86, "43 keys in English and 43 in Chinese");
   assert.ok(i18n.includes('"ck.killTitle": "强杀对面 TUN"'));
   assert.ok(i18n.includes('"ck.killReoffer": "重新申请"'));
   assert.ok(i18n.includes('"ck.killSkip.silenced": "你说过这次不用；本会话不再提这个设备与这个泄露的组合。"'));
-  assert.ok(card.includes('t("zone.relay.unimplemented")'), "card registers j4.8 as unimplemented");
-  assert.ok(card.includes('t("zone.relay.killOnlyDisplay")'), "display-only note is visible");
-  assert.ok(!card.includes("requestKill"), "the window never sends a kill decision");
-  assert.ok(!card.includes("<GhostButton onClick={() => (armedKill"), "no execution arming");
+  assert.ok(i18n.includes('"ck.killSkip.cooling": "5 分钟内刚执行过一次，下一次申请要等。"'));
+  assert.ok(i18n.includes('"ck.killSkip.capped": "该设备这一小时已经用掉 3 次。"'));
+  assert.ok(i18n.includes('"ck.killSkip.foreign-no-default-route": "机器上确实有对面的 TUN 设备，但它没握默认路由——删它止不住这条泄露，所以不提这一刀。"'));
+  // Wiring, not display: the card sends the service's four words through the existing request_kill channel.
+  for (const word of ['"approved"', '"rejected"', '"restore"', '"reoffer"']) {
+    assert.ok(card.includes(`answerKill(${word})`), `card sends ${word}`);
+  }
+  assert.ok(card.includes("ipc.requestKill"), "card answers through the service-layer command");
+  assert.ok(card.includes("armedKill ? void answerKill(\"approved\") : setArmedKill(true)"), "approve is armed on the first click");
+  assert.ok(card.includes('skipReason === "silenced"') && card.includes('answerKill("reoffer")'), "refusal keeps the card and offers Ask again");
+  assert.ok(card.includes('kill.state === "offered"'), "five elements are shown on offer");
+  assert.ok(card.includes("ck.killIdentity") && card.includes("ck.killTrigger") && card.includes("ck.killCanFix") && card.includes("ck.killConsequence") && card.includes("ck.killQuota"), "all five elements present");
+  assert.ok(!card.includes("disabled title={t(\"ck.killApproveTitle\")}"), "no display-only disabled buttons remain");
+  assert.ok(!card.includes("zone.relay.unimplemented"), "card is no longer marked unimplemented");
+  assert.ok(!card.includes("killOnlyDisplay") && !i18n.includes("killOnlyDisplay"), "display-only note removed");
+  assert.ok(!relay.includes('id: "j4.8"'), "j4.8 is not listed as an unimplemented relay item any more");
+  // GUI command accepts exactly the four decisions; approved must name the offered device.
+  for (const word of ['"approved"', '"rejected"', '"restore"', '"reoffer"']) {
+    assert.ok(commands.includes(word), `request_kill accepts ${word}`);
+  }
+  assert.ok(commands.includes('decision == "approved" && device.is_empty()'), "approved must name a device");
+});
+
+test("I1 gate words map to their own sentences; cooling, cap and refusal never collapse", () => {
+  assert.equal(killSkipKey("cooling"), "ck.killSkip.cooling");
+  assert.equal(killSkipKey("capped"), "ck.killSkip.capped");
+  assert.equal(killSkipKey("silenced"), "ck.killSkip.silenced");
+  assert.equal(killSkipKey("foreign-no-default-route"), "ck.killSkip.foreign-no-default-route");
+  assert.equal(killSkipKey("restored"), "ck.killSkip.restored");
+  assert.equal(killSkipKey("upstream-down"), "ck.killSkip.upstream-down");
+  assert.equal(killSkipKey("patching"), "ck.killSkip.patching");
+  assert.equal(killSkipKey("no-leak"), "ck.killSkip.no-leak");
+  assert.equal(killSkipKey("no-foreign-device"), "ck.killSkip.no-foreign-device");
+  assert.equal(killSkipKey("something-new"), "ck.killSkip.no-foreign-device");
+  assert.equal(killResultKey("ok"), "ck.killResult.ok");
+  assert.equal(killResultKey("rolled-back"), "ck.killResult.rolled-back");
+  assert.equal(killResultKey("kill-failed"), "ck.killResult.kill-failed");
+  assert.equal(killResultKey("refused"), "ck.killResult.refused");
+});
+
+test("I1 strong-kill is never automatable: the policy switch covers j4.1/j4.3 only", () => {
+  const settings = readFileSync(new URL("../views/SettingsZone.tsx", import.meta.url), "utf8");
+  const i18n = readFileSync(new URL("./i18n.tsx", import.meta.url), "utf8");
+  assert.ok(settings.includes("zone.settings.killAlwaysAsk"), "the no-auto sentence stays visible in settings");
+  assert.ok(i18n.includes('"zone.settings.killAlwaysAsk": "Strong-kill (j4.8) always asks first and has no auto switch."'));
+  assert.ok(i18n.includes('"zone.settings.killAlwaysAsk": "强杀（j4.8）永远先问，不提供自动开关。"'));
+  const policy = settings.slice(settings.indexOf("zone.settings.patchPolicy"), settings.indexOf("zone.settings.checkTrigger"));
+  assert.ok(policy.includes("j4.1(p2) / j4.3(p6)"), "auto switch lists only j4.1 and j4.3");
+  assert.ok(!/j4\.8|kill/i.test(policy.replace(/zone\.settings\.killAlwaysAsk/g, "")), "no auto switch for j4.8");
+  assert.ok(settings.includes("const [autoPatch, setAutoPatch] = useState(false)"), "auto-patch switch exists for j4.1/j4.3 only");
 });
 
 test("H3 legacy nav is hidden, placeholder wording gone, no mihomo wording in the UI", () => {
@@ -672,8 +722,17 @@ test("H3 legacy nav is hidden, placeholder wording gone, no mihomo wording in th
   // Exception: 核心管理区如实显示当前核心/回滚目标名（zone.core.rollbackMihomo）。
   const outsideCoreZone = i18n.replace(/"zone\.core\.rollbackMihomo":[^\n]*\n/g, "");
   assert.ok(!outsideCoreZone.includes("mihomo"), "no mihomo wording left outside core management");
-  assert.ok(app.includes('useState<"zones" | "legacy">("zones")'), "five-zone layout is the default");
-  assert.ok(nav.includes('t("zone.rollback")'), "one-step rollback switch is kept");
+  // I2 step two: the legacy layout and its rollback switch are deleted, not hidden.
+  assert.ok(!app.includes('useState<"zones" | "legacy">'), "legacy layout state is gone");
+  assert.ok(!app.includes("<TopNav"), "top navigation is no longer mounted");
+  assert.ok(!app.includes("components/TopNav"), "top navigation is no longer imported");
+  assert.ok(!nav.includes('t("zone.rollback")'), "one-step rollback switch is deleted");
+  assert.ok(!nav.includes("onRollback"), "rollback callback is deleted");
+  assert.ok(!i18n.includes('"zone.rollback"'), "rollback wording removed");
+  assert.ok(!i18n.includes('"nav.overview"'), "legacy nav wording removed");
+  for (const rel of ["../components/TopNav.tsx", "../views/Overview.tsx", "../views/Settings.tsx"]) {
+    assert.ok(!existsSync(new URL(rel, import.meta.url)), `${rel} is deleted`);
+  }
   // Not a single legacy capability was lost: every retired view is mounted in the diagnostics subpage.
   for (const name of ["Adapters", "Checks", "Connections", "Quality", "Rules", "Upstream"]) {
     assert.ok(diag.includes(name), `${name} still reachable in diagnostics`);

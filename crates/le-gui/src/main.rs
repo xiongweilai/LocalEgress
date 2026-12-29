@@ -218,6 +218,7 @@ fn main() {
             commands::request_audit,
             commands::request_patch,
             commands::request_core_switch,
+            commands::request_kill,
             commands::open_root,
             commands::copy_text,
             commands::hide_window,

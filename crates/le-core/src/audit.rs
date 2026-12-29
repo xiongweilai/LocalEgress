@@ -421,6 +421,8 @@ pub struct AuditStatus {
     /// T3.2: leaks already seen with the same fingerprint, oldest first. Persisted in `data/known-leaks.json`,
     /// so "first seen" survives restarts; a leak absent from this list is a new finding.
     pub known_leaks: Vec<KnownLeak>,
+    /// j4.8 (2.3.2 / I1): the strong-kill offer, its gates, and its outcome. Empty when the audit is off.
+    pub kill: KillStatus,
 }
 
 impl AuditStatus {
@@ -475,6 +477,20 @@ impl AuditStatus {
     /// The one reason a consented j4.1 must be refused: the leak is IPv6 and the tunnel does not carry it.
     pub fn j4_1_blocked_by_v6(&self, carry_v6: bool) -> bool {
         !carry_v6 && self.patchable_when(true).contains(&"j4.1")
+    }
+
+    /// j4.8's trigger set (K2.1): only `p2`/`p5` leaks may start a strong-kill, and only from this round's
+    /// report. `untested`, the sentinel and p1/p4/p6/p7-alone are excluded by construction.
+    pub fn kill_trigger_leaks(&self) -> Vec<String> {
+        let Some(report) = self.last.as_ref() else { return Vec::new() };
+        let mut leaks = Vec::new();
+        if report.leaks_at(ProbeId::P2) {
+            leaks.push("p2".to_string());
+        }
+        if report.leaks_at(ProbeId::P5) {
+            leaks.push("p5".to_string());
+        }
+        leaks
     }
 }
 
@@ -860,6 +876,170 @@ impl KnownLeak {
             first_seen: first_seen.to_string(),
         }
     }
+}
+
+/// j4.8 (2.3.2 final, third-round rectification 2026-12-29): one TUN device the service looked at while
+/// deciding whether to offer a strong-kill.
+///
+/// The classification is deliberately three-valued: `own` goes through the existing heal, `foreign` may be
+/// offered for removal **after the operator nods**, and `unknown` is told but never offered. A shared friendly
+/// name (`Meta`) is not evidence on its own — field, 2.3.1: our own TUN and another product's carry the same
+/// name, so name alone would point the removal at our own tunnel.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct KillCandidate {
+    /// The PnP instance id (`SWD\WINTUN\{…}`) — the thing that is actually removed.
+    pub instance_id: String,
+    pub friendly_name: String,
+    /// `own` | `foreign` | `unknown`.
+    pub class: String,
+    /// Which independent evidence spoke, comma-joined (`name-not-ours`, `foreign-holder`, `route-holds-default`,
+    /// `desc-other-product`, `own-core-running`, `stale-node`). Kept verbatim in the log line and shown to the
+    /// operator.
+    pub evidence: String,
+    /// The PnP status word the device table carried (`OK`, `Unknown`, …). Shown with the device so a residual node
+    /// is not mistaken for a live tunnel.
+    pub status: String,
+    /// The adapter's `ifIndex`; 0 when the PnP node has no adapter in the IP stack at all.
+    pub if_index: u32,
+    /// True when this device's adapter carries `0.0.0.0/0`. Only such a device can be the leak's path, and only
+    /// such a device is ever offered.
+    pub carries_default: bool,
+    /// True when the node has no adapter (a residual left behind by a closed product). Such a node can never be
+    /// `foreign` on its own, is never offered, and the card spells it out.
+    pub stale: bool,
+}
+
+/// j4.8's state for `status.json`. The window renders this and nothing else (spec K7.3: one source of truth).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct KillStatus {
+    /// How the offer stands to the operator: `""` (nothing to say), `offered`, `skipped`, `executing`,
+    /// `done`. The skip reason is in [`KillStatus::skip_reason`].
+    pub state: String,
+    pub since: String,
+    /// The device an approval would remove; empty unless `state=offered`.
+    pub device: String,
+    pub device_name: String,
+    pub device_class: String,
+    /// The evidence sentence for the offered device (K1.2: at least two independent classes had to agree).
+    pub evidence: String,
+    /// `p2` | `p5` | `p2+p5` — the leaks that actually triggered the offer (K2.1).
+    pub trigger: String,
+    /// The probes' own evidence for the trigger, so the card quotes measurements rather than adjectives.
+    pub trigger_evidence: String,
+    /// The core's `ip.ipv6` at the time of the offer: on a v4-only tunnel the card must say p2 will survive
+    /// the kill (K2.3), and the operator decides with that sentence in front of them.
+    pub carry_v6: bool,
+    /// `no-leak` | `no-foreign-device` | `foreign-no-default-route` | `upstream-down` | `patching` | `cooling` |
+    /// `capped` | `silenced` | `restored`.
+    pub skip_reason: String,
+    pub applied_this_hour: u32,
+    pub limit_this_hour: u32,
+    /// `ok` | `rolled-back` | `rollback-failed` | `kill-failed` | `refused`.
+    pub result: String,
+    pub result_note: String,
+    /// `p2:pass,p5:leak,p7:untested` — the re-check read back per item (K4.5), never one word for all.
+    pub recheck: String,
+    /// True while the restore entry must be reachable (K5.2): the restore button is shown from execution on,
+    /// whether the kill succeeded or failed.
+    pub restore: bool,
+    pub candidates: Vec<KillCandidate>,
+}
+
+/// How the offer stands after the gates (K2.1/K2.2/K6). Pure so every branch is testable without a machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KillDecision {
+    Offer,
+    /// The gate that stopped it — the exact word the log line and the card carry.
+    Skip(&'static str),
+}
+
+/// The inputs of the j4.8 gate, as the service observes them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KillGate {
+    /// The probes that leaked this round, narrowed to the two that may trigger a kill (`p2`, `p5`).
+    pub trigger_leaks: Vec<String>,
+    /// How many TUN devices the classification called `foreign` **and** that carry the default route — the only
+    /// ones whose removal can cut the leak path.
+    pub foreign_devices: usize,
+    /// Foreign devices exist but none of them carries the default route: a kill would remove something without
+    /// stopping the leak, so it is not offered.
+    pub foreign_off_path: usize,
+    pub upstream_up: bool,
+    pub patching: bool,
+    /// A strong-kill ran inside the cooldown window (K6.3).
+    pub cooling: bool,
+    /// The per-device hourly cap is spent (K6.2).
+    pub capped: bool,
+    /// The operator said no to this device + leak fingerprint in this session (K3.3).
+    pub silenced: bool,
+}
+
+/// Decide whether j4.8 may be offered. Order matters for the sentence the operator reads:
+///
+/// * no trigger leak → nothing to kill for (K2.2: `untested`, the sentinel, and p1/p4/p6/p7-alone never trigger);
+/// * no foreign device → nothing to remove (K1.5: tell the leak, offer the existing patch items);
+/// * upstream down → recover the upstream first, a kill cannot fix a vanished upstream (K2.1.4);
+/// * already patching → one thing at a time (M5);
+/// * the operator's own "no" beats every timer (K3.3), then the cooldown, then the hourly cap.
+pub fn kill_decision(gate: &KillGate) -> KillDecision {
+    if gate.trigger_leaks.is_empty() {
+        return KillDecision::Skip("no-leak");
+    }
+    // A refusal or a spent cap is about a device that *does* exist: the operator must still be told why that
+    // device is not being offered (the 重新申请 entry lives on that state), so those two pass this door.
+    if gate.foreign_devices == 0 && !gate.silenced && !gate.capped {
+        if gate.foreign_off_path > 0 {
+            return KillDecision::Skip("foreign-no-default-route");
+        }
+        return KillDecision::Skip("no-foreign-device");
+    }
+    if !gate.upstream_up {
+        return KillDecision::Skip("upstream-down");
+    }
+    if gate.patching {
+        return KillDecision::Skip("patching");
+    }
+    if gate.silenced {
+        return KillDecision::Skip("silenced");
+    }
+    if gate.cooling {
+        return KillDecision::Skip("cooling");
+    }
+    if gate.capped {
+        return KillDecision::Skip("capped");
+    }
+    KillDecision::Offer
+}
+
+/// The trigger phrase for a set of leaking probes, in the order the card reads them.
+pub fn kill_trigger_word(leaks: &[String]) -> String {
+    let mut parts = Vec::new();
+    for probe in ["p2", "p5"] {
+        if leaks.iter().any(|leak| leak == probe) {
+            parts.push(probe);
+        }
+    }
+    parts.join("+")
+}
+
+/// Which device the offer may name, out of everything the classification saw.
+///
+/// Only a `foreign` device that carries `0.0.0.0/0` can be the leak's path: removing a device the traffic never
+/// crosses would disconnect somebody else's VPN and leave the leak exactly where it was.
+pub fn kill_offer_target(candidates: &[KillCandidate]) -> Option<&KillCandidate> {
+    candidates
+        .iter()
+        .filter(|candidate| candidate.class == "foreign" && candidate.carries_default)
+        .max_by_key(|candidate| evidence_strength(&candidate.evidence))
+}
+
+/// How much a comma-joined evidence list says: a named holder first, then the number of independent classes.
+fn evidence_strength(evidence: &str) -> usize {
+    let classes = evidence.split(',').filter(|token| !token.trim().is_empty()).count();
+    let holder = evidence.split(',').any(|token| token.trim() == "foreign-holder");
+    usize::from(holder) * 100 + classes
 }
 
 /// P6: a loopback proxy pointing at a dead port is the only leak this probe can prove. A corporate upstream
@@ -1359,5 +1539,134 @@ mod tests {
         assert_eq!(first_ip("current IP: 9.9.9.9 from SG"), Some("9.9.9.9".parse().unwrap()));
         assert_eq!(first_ip("2409:8a00::1"), Some("2409:8a00::1".parse().unwrap()));
         assert_eq!(first_ip("nothing here"), None);
+    }
+
+    #[test]
+    fn j4_8_triggers_only_on_a_p2_or_p5_leak_from_this_round() {
+        let report = |probes: Vec<ProbeResult>| AuditReport {
+            tier: Some(AuditTier::LeakFound),
+            probes,
+            ..Default::default()
+        };
+        // The field shape of 2.3.1: p2 leak + p5 leak → both trigger.
+        let both = AuditStatus {
+            state: "leak-found".to_string(),
+            last: Some(report(vec![leak(ProbeId::P2), leak(ProbeId::P5), pass(ProbeId::P1)])),
+            ..Default::default()
+        };
+        assert_eq!(both.kill_trigger_leaks(), vec!["p2", "p5"]);
+        assert_eq!(kill_trigger_word(&both.kill_trigger_leaks()), "p2+p5");
+
+        // p7 alone, a sentinel p3 leak, and an `untested` p5 trigger nothing (K2.2).
+        let p7_only = AuditStatus {
+            state: "leak-found".to_string(),
+            last: Some(report(vec![leak(ProbeId::P7), pass(ProbeId::P1)])),
+            ..Default::default()
+        };
+        assert!(p7_only.kill_trigger_leaks().is_empty());
+        let sentinel = AuditStatus {
+            state: "leak-found".to_string(),
+            last: Some(report(vec![leak(ProbeId::P3)])),
+            ..Default::default()
+        };
+        assert!(sentinel.kill_trigger_leaks().is_empty());
+        let p5_untested = AuditStatus {
+            state: "passed-with-untested".to_string(),
+            last: Some(report(vec![untested(ProbeId::P5)])),
+            ..Default::default()
+        };
+        assert!(p5_untested.kill_trigger_leaks().is_empty());
+    }
+
+    #[test]
+    fn the_j4_8_gate_says_which_door_closed() {
+        let open = KillGate {
+            trigger_leaks: vec!["p5".to_string()],
+            foreign_devices: 1,
+            upstream_up: true,
+            ..Default::default()
+        };
+        assert_eq!(kill_decision(&open), KillDecision::Offer);
+
+        // Every skip is its own word, in the order the operator reads them.
+        let cases: [(KillGate, &'static str); 8] = [
+            (KillGate { trigger_leaks: vec![], ..open.clone() }, "no-leak"),
+            (KillGate { foreign_devices: 0, ..open.clone() }, "no-foreign-device"),
+            (KillGate { foreign_devices: 0, foreign_off_path: 2, ..open.clone() }, "foreign-no-default-route"),
+            (KillGate { upstream_up: false, ..open.clone() }, "upstream-down"),
+            (KillGate { patching: true, ..open.clone() }, "patching"),
+            (KillGate { silenced: true, ..open.clone() }, "silenced"),
+            (KillGate { cooling: true, ..open.clone() }, "cooling"),
+            (KillGate { capped: true, ..open.clone() }, "capped"),
+        ];
+        for (gate, word) in cases {
+            assert_eq!(kill_decision(&gate), KillDecision::Skip(word), "{word}");
+        }
+
+        // The operator's own "no" outranks the timers: a cooling device that was also refused reads as refused,
+        // so the card can say "you said no" instead of a vague "not now".
+        let both = KillGate { cooling: true, silenced: true, ..open.clone() };
+        assert_eq!(kill_decision(&both), KillDecision::Skip("silenced"));
+    }
+
+    #[test]
+    fn the_offer_names_the_path_device_and_never_a_residual_node() {
+        // The 3rd-rectification field machine: two residual Wintun nodes and one live `Meta` on the default route.
+        let candidates = vec![
+            KillCandidate {
+                instance_id: "SWD\\WINTUN\\x".to_string(),
+                friendly_name: "Xray Tunnel".to_string(),
+                class: "unknown".to_string(),
+                evidence: "name-not-ours,stale-node".to_string(),
+                status: "Unknown".to_string(),
+                if_index: 0,
+                carries_default: false,
+                stale: true,
+            },
+            KillCandidate {
+                instance_id: "SWD\\WINTUN\\t".to_string(),
+                friendly_name: "Tailscale Tunnel".to_string(),
+                class: "foreign".to_string(),
+                evidence: "name-not-ours,desc-other-product".to_string(),
+                status: "OK".to_string(),
+                if_index: 5,
+                carries_default: false,
+                stale: false,
+            },
+            KillCandidate {
+                instance_id: "SWD\\WINTUN\\m".to_string(),
+                friendly_name: "Meta Tunnel".to_string(),
+                class: "foreign".to_string(),
+                evidence: "foreign-holder,route-holds-default".to_string(),
+                status: "OK".to_string(),
+                if_index: 20,
+                carries_default: true,
+                stale: false,
+            },
+        ];
+        let chosen = kill_offer_target(&candidates).expect("the path device is offerable");
+        assert_eq!(chosen.friendly_name, "Meta Tunnel");
+
+        // Two path devices: the one a running core is named on wins, not whichever came first in the table.
+        let mut both_path = candidates.clone();
+        both_path[1].carries_default = true;
+        both_path[1].evidence = "name-not-ours,desc-other-product,route-holds-default".to_string();
+        assert_eq!(kill_offer_target(&both_path).expect("offerable").friendly_name, "Meta Tunnel");
+
+        // Nothing on the path: no offer, whatever else the table says.
+        let mut off_path = candidates.clone();
+        for candidate in &mut off_path {
+            candidate.carries_default = false;
+        }
+        assert!(kill_offer_target(&off_path).is_none());
+    }
+
+    #[test]
+    fn an_old_snapshot_without_a_kill_block_still_reads() {
+        // Migration: 2.3.1/3.0 status files have no `kill` key; the block defaults to "nothing to say".
+        let status: AuditStatus = serde_json::from_str(r#"{"state":"leak-found","patchItem":""}"#).expect("parse");
+        assert_eq!(status.kill, KillStatus::default());
+        assert!(!status.kill.restore);
+        assert!(status.kill.candidates.is_empty());
     }
 }

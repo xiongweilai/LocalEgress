@@ -105,6 +105,36 @@ impl RecoveryRequest {
     }
 }
 
+/// j4.8's answer to a strong-kill offer: the window's one and only way to consent.
+///
+/// `decision` is `approved` (remove the named device), `rejected` (this device + leak fingerprint is not to be
+/// offered again this session) or `restore` (undo the last kill). `device` is the PnP instance id the offer
+/// named — an approved request that names any other device is refused, so a stale window cannot steer the
+/// removal at something the service never classified.
+///
+/// I1 adds one window-only word on the same channel: `reoffer` clears the session-only refusal for the
+/// current device + leak so the service's ordinary gate decides again (cooling and the hourly cap still apply).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct KillRequest {
+    pub decision: String,
+    pub device: String,
+    pub device_name: String,
+    pub requested_at: String,
+    pub requested_by: String,
+    pub note: String,
+}
+
+impl KillRequest {
+    pub fn from_json(text: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(text)
+    }
+
+    pub fn decision_word(&self) -> &str {
+        self.decision.trim()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
