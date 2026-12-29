@@ -44,7 +44,7 @@ powershell -ExecutionPolicy Bypass -File scripts\package.ps1
 
 `npm run build` runs `tsc --noEmit` and then `vite build`. The GUI embeds `ui\dist` at compile time, so changing the front end means rebuilding the GUI crate as well.
 
-`scripts\package.ps1` takes `-Version` (default `2.2.3`, the workspace version), renames the three binaries to `LocalEgress.exe`, `LocalEgress.Service.exe` and `LocalEgress.Gui.exe` — Cargo does not allow dots in binary names — and writes them, together with `VERSION` and `SHA256SUMS.txt`, into `dist\release-<version>`.
+`scripts\package.ps1` takes `-Version` (default `2.2.3`, the workspace version), renames the three binaries to `LocalEgress.exe`, `LocalEgress.Service.exe` and `LocalEgress.Gui.exe` — Cargo does not allow dots in binary names — and writes them, together with `VERSION` and `SHA256SUMS.txt`, into `dist\release-<version>`. Since the B plan the release also carries `clash-rs\` — the fork core `LocalEgress-Engine.exe`, the untouched A-plan binary `clash-rs-orig.exe` (level-2 rollback), `wintun.dll` and `LICENSE` — copied from `bin\clash-rs\`; their hashes appear in `SHA256SUMS.txt` as `clash-rs/<name>`.
 
 ### Switch to the New Build
 
@@ -56,7 +56,7 @@ powershell -File scripts\cutover.ps1 -Apply       # cut over (backs up first)
 powershell -File scripts\cutover.ps1 -Rollback    # roll back to the backup
 ```
 
-The install root defaults to `%ProgramData%\LocalEgress`; `-InstallRoot` points it elsewhere, `-Release` selects the version directory to install, `-Backup` names an existing backup and `-KeepVersion` leaves the previous version in place. After a cutover you can verify the installed files against `SHA256SUMS.txt` instead of rebuilding.
+The install root defaults to `%ProgramData%\LocalEgress`; `-InstallRoot` points it elsewhere, `-Release` selects the version directory to install, `-Backup` names an existing backup and `-KeepVersion` leaves the previous version in place. For a B-plan release the script also installs `clash-rs\` to `<InstallRoot>\bin\clash-rs\`, saves whatever was in that folder to `backup\clash-rs\` and restores it on `-Rollback`; an A-plan release without the subfolder leaves `bin\clash-rs` untouched. After a cutover you can verify the installed files against `SHA256SUMS.txt` instead of rebuilding.
 
 The full lifecycle (start, takeover, stop, recover) can also be exercised without touching the installed copy: point `LOCALEGRESS_ROOT` at a scratch directory and run the service in the foreground with `--console`. That registers no service and writes nothing outside that directory; `--run-for <seconds>` bounds the run.
 
