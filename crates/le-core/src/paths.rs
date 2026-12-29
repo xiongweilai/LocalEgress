@@ -71,6 +71,22 @@ impl AppPaths {
         self.data_dir().join("recovery-request.json")
     }
 
+    /// The window's "check now" request (spec M4). Consumed exactly once by the service.
+    pub fn audit_request_file(&self) -> PathBuf {
+        self.data_dir().join("audit-request.json")
+    }
+
+    /// A user-consented patch request (`j4.1` … `j4.4`). Consumed exactly once by the service.
+    pub fn patch_request_file(&self) -> PathBuf {
+        self.data_dir().join("patch-request.json")
+    }
+
+    /// T3.2: the leaks already seen, with the stamp of their first sighting. Written by the service after every
+    /// report that carries a leak, read back at startup so "known since" is not reset by a restart.
+    pub fn known_leaks_file(&self) -> PathBuf {
+        self.data_dir().join("known-leaks.json")
+    }
+
     pub fn proxy_backup_file(&self) -> PathBuf {
         self.data_dir().join("proxy-backup.json")
     }

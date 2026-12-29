@@ -1,5 +1,15 @@
 /** Display derivations. Pure functions only, so a wrong sentence is a visible bug, not a hidden state. */
-import type { AdapterDto, AdaptersDto, ConfigDto, StatusSnapshot } from "./ipc";
+import type {
+  AdapterDto,
+  AdaptersDto,
+  AuditReport,
+  AuditStatus,
+  ConfigDto,
+  ProbeId,
+  ProbeResult,
+  StatusSnapshot,
+  Verdict,
+} from "./ipc";
 import type { Translate } from "./i18n";
 
 export type Tone = "ok" | "warn" | "bad" | "idle";
@@ -28,6 +38,216 @@ export const toneDot: Record<Tone, string> = {
   idle: "bg-[#D1D5DB]",
 };
 
+// ---------------------------------------------------------------------------
+// the thunder check (2.3.0) — every sentence below reads `status.audit` only
+// ---------------------------------------------------------------------------
+
+/** The seven probes in table order; the service's report already comes in this order, this is the fallback. */
+export const PROBE_ORDER: ProbeId[] = ["p1", "p2", "p3", "p4", "p5", "p6", "p7"];
+
+/**
+ * The sentinel probes (R1 / U9, decided 2026-12-29): P3 only ever *proves a leak*. On a clean machine its
+ * expected reading is `untested(owner-unverified)`, so that reading must never be counted as a probe that
+ * "could not be measured" against the pass — and it must never be shown as one either: the row stays, the
+ * verdict stays honest. A sentinel `leak` keeps full weight.
+ */
+export const SENTINEL_PROBES: ProbeId[] = ["p3"];
+
+export function isSentinelProbe(id: ProbeId): boolean {
+  return SENTINEL_PROBES.includes(id);
+}
+
+/** Probes that came back `untested` and are not sentinels: the ones that really dent the gold claim. */
+function untestedBeyondSentinels(report: AuditReport | null | undefined): number {
+  return (report?.probes ?? []).filter((probe) => probe.verdict === "untested" && !isSentinelProbe(probe.probe))
+    .length;
+}
+
+/** True when the sentinel itself came back `untested` — the state the table explains instead of hiding. */
+export function sentinelUntested(report: AuditReport | null | undefined): boolean {
+  return (report?.probes ?? []).some((probe) => probe.probe === "p3" && probe.verdict === "untested");
+}
+
+export function auditState(status: StatusSnapshot | null | undefined): AuditStatus | null {
+  const audit = status?.audit;
+  return audit && audit.state.length > 0 ? audit : null;
+}
+
+/**
+ * T2.1/T2.2 (2.3.1): the audit owns the machine and no tunnel exists **by design**.
+ *
+ * In standby there is no core and no TUN because the audit has not been told to take over — the old check
+ * table used to print that as red "controller not answering / no core / TUN missing" faults, and the recovery
+ * button next to them meant "take over" here and "re-heal the tunnel" in an audit-off install. One predicate
+ * decides every one of those readings, so the two areas cannot disagree.
+ *
+ * A `tun-start-failed` snapshot is **not** standby: something was spawned and did fail, and that stays red.
+ */
+export function auditStandby(status: StatusSnapshot | null | undefined): boolean {
+  if (!status) return false;
+  if (!auditState(status)) return false;
+  if (tunStartFailed(status)) return false;
+  if (status.adapter) return false;
+  return serviceIsRunning(status.service) || status.service.trim().toLowerCase() === "starting";
+}
+
+/** The check rows that describe a tunnel, which standby makes expected blanks rather than faults. */
+export const STANDBY_CHECK_IDS: string[] = ["controller", "core", "tun", "recovery"];
+
+/** T2.2: a standby row keeps its place and loses only the red, never the fact that it is empty. */
+export function standbyTone<T extends Tone | "unknown">(id: string, tone: T, standby: boolean): T | Tone {
+  if (!standby) return tone;
+  return STANDBY_CHECK_IDS.includes(id) ? "idle" : tone;
+}
+
+/**
+ * T2.1 (option b): in standby the old recovery entry **is** the patch chain. This returns the item that chain
+ * would offer — j4.1 for the IPv6 leak, j4.3 for the dead proxy residue — and `""` when there is nothing this
+ * build can patch, which the window must say instead of offering a button that does nothing.
+ *
+ * `v6Tunnel` is the core's own reading (`config.ipv6`): 2.3.1 field, 07:43, showed why it has to gate j4.1.
+ * The takeover started a v4-only tunnel, the re-check still read `p2 leak`, and the service honestly rolled the
+ * patch back — after deleting and recreating the shared `Meta` adapter. Offering that button for a leak the
+ * tunnel cannot carry is a loop that costs the user's other VPN adapter every time it is clicked.
+ */
+export function standbyPatch(audit: AuditStatus | null | undefined, v6Tunnel = false): string {
+  const leaks = new Set(
+    (audit?.last?.probes ?? []).filter((probe) => probe.verdict === "leak").map((probe) => probe.probe),
+  );
+  if (leaks.has("p2") && v6Tunnel) return "j4.1";
+  if (leaks.has("p6")) return "j4.3";
+  return "";
+}
+
+/** True when the only thing the patch chain would have offered was j4.1 and the tunnel cannot carry v6. */
+export function standbyPatchCannotCarryV6(
+  audit: AuditStatus | null | undefined,
+  v6Tunnel: boolean,
+): boolean {
+  if (v6Tunnel) return false;
+  const leaks = (audit?.last?.probes ?? []).filter((probe) => probe.verdict === "leak");
+  return leaks.some((probe) => probe.probe === "p2") && !leaks.some((probe) => probe.probe === "p6");
+}
+
+/** T3.2: the recorded first sighting of a leak row, matched on the evidence it displays. */
+export function knownLeakOf(
+  audit: AuditStatus | null | undefined,
+  probe: ProbeResult,
+): { firstSeen: string } | null {
+  const found = (audit?.knownLeaks ?? []).find(
+    (known) => known.probe === probe.probe && known.evidence === probe.evidence,
+  );
+  return found ? { firstSeen: found.firstSeen } : null;
+}
+
+/**
+ * T3.4: the WebRTC reading in a sentence a person can act on. The evidence carries `public=` and `exit=`;
+ * the sentence says what those two addresses mean, because `exit-mismatch` alone is a term, not a consequence.
+ */
+export function webrtcLeakSentence(evidence: string, t: Translate): string {
+  const publicIp = /public=([^;]+)/.exec(evidence)?.[1] ?? "—";
+  const exit = /exit=([^;]+)/.exec(evidence)?.[1] ?? "—";
+  return t("audit.p5Note", { public: publicIp, exit });
+}
+
+/** The gold claim: a report that finished, had no untested probe and has not expired. */
+export function auditGold(status: StatusSnapshot | null | undefined): boolean {
+  const audit = auditState(status);
+  if (!audit || audit.state !== "passed" || audit.expired) return false;
+  return audit.last?.tier === "passed";
+}
+
+/** `probe 3 of 7` arrives as the service's `message`; the number is the only part the view needs. */
+export function probeProgress(message: string): number {
+  const found = /probe\s+(\d+)\s*\/\s*7/i.exec(message);
+  return found ? Number(found[1]) : 0;
+}
+
+export function verdictTone(verdict: Verdict): Tone {
+  if (verdict === "pass") return "ok";
+  if (verdict === "leak") return "bad";
+  return "warn";
+}
+
+/** The overview headline for whichever audit state the service is in; `null` when the audit is off. */
+export function auditSentence(
+  status: StatusSnapshot | null | undefined,
+  t: Translate,
+): { tone: Tone; text: string } | null {
+  const audit = auditState(status);
+  if (!audit) return null;
+  switch (audit.state) {
+    case "checking":
+      if (audit.phase === "waiting-upstream") {
+        return { tone: "idle", text: t("head.auditWaiting", { n: audit.waitingSeconds }) };
+      }
+      if (audit.phase === "probing") {
+        return { tone: "idle", text: t("head.auditProbing", { n: probeProgress(audit.message) || 1 }) };
+      }
+      return { tone: "idle", text: t("audit.checking") };
+    case "passed": {
+      const tier = audit.last?.tier ?? null;
+      if (audit.expired) return { tone: "warn", text: t("head.auditStale") };
+      if (tier === "passed") return { tone: "ok", text: t("head.auditPassed") };
+      return { tone: "warn", text: t("head.auditPartial", { n: untestedBeyondSentinels(audit.last) }) };
+    }
+    case "leak-found":
+      return {
+        tone: "bad",
+        text: t("head.auditLeaks", { n: audit.last?.probes.filter((p) => p.verdict === "leak").length ?? 0 }),
+      };
+    case "patching":
+      return { tone: "warn", text: t("head.auditPatching", { item: audit.patchItem || "—" }) };
+    case "upstream-down":
+      return { tone: "bad", text: t("head.auditUpstreamDown") };
+    default:
+      return null;
+  }
+}
+
+/** One row of the check table: the probe, its verdict, the readings and how long it took. */
+export function auditRows(report: AuditReport | null | undefined): {
+  id: ProbeId;
+  verdict: Verdict | null;
+  evidence: string;
+  millis: number;
+  path: string;
+  /** A sentinel keeps its row and its honest verdict; the view labels what the reading can and cannot prove. */
+  sentinel: boolean;
+}[] {
+  const byId = new Map<ProbeId, ProbeResult>();
+  for (const probe of report?.probes ?? []) byId.set(probe.probe, probe);
+  return PROBE_ORDER.map((id) => {
+    const probe = byId.get(id);
+    const evidence = probe ? [probe.evidence, probe.reason ? `reason=${probe.reason}` : ""].filter(Boolean).join(";") : "";
+    return {
+      id,
+      verdict: probe?.verdict ?? null,
+      evidence,
+      millis: probe?.millis ?? 0,
+      path: probe?.path ?? "none",
+      sentinel: isSentinelProbe(id),
+    };
+  });
+}
+
+/** The one-line conclusion under the table. */
+export function auditTierText(report: AuditReport | null | undefined, t: Translate): string {
+  if (!report || !report.tier) return t("audit.noResult");
+  const leaks = report.probes.filter((probe) => probe.verdict === "leak").length;
+  const untested = untestedBeyondSentinels(report);
+  switch (report.tier) {
+    case "passed":
+      return t("audit.tier.passed");
+    case "passed-with-untested":
+      return t("audit.tier.passed-with-untested", { n: untested });
+    case "leak-found":
+      return t("audit.tier.leak-found", { n: leaks });
+    default:
+      return t("audit.tier.upstream-down");
+  }
+}
+
 /** The single headline sentence of the overview. */
 export function headline(
   input: {
@@ -43,6 +263,10 @@ export function headline(
   // Order matters: a core that answers the controller but never created its tunnel is neither healthy nor a
   // generic recovery problem, and the lease can still be ACTIVE, so this must sit ahead of the carrying branch.
   if (tunStartFailed(status)) return { tone: "bad", text: t("head.tunStartFailed") };
+  // The audit owns the sentence whenever it is active: in standby there is no tunnel to describe, and the
+  // service's own verdict is what the user came for.
+  const audit = auditSentence(status, t);
+  if (audit) return audit;
   // Same reason, one step earlier: a `running` service whose adapter is down is a core carrying nothing. The
   // lease stays ACTIVE across a failed restart, so without this the green "carrying traffic" pill outlives
   // the tunnel itself — the field screenshot showed "0 connections · exit IP unreachable" under it.

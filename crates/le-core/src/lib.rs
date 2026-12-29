@@ -17,6 +17,7 @@
 //! assert!(!status.recovery_is_blocked());
 //! ```
 
+pub mod audit;
 pub mod config;
 pub mod connections;
 pub mod controller;
@@ -37,8 +38,12 @@ pub mod status;
 pub mod version;
 pub mod win;
 
+pub use audit::{
+    transition, AuditEvent, AuditReport, AuditState, AuditStatus, AuditTier, ExitSource, ProbeId,
+    ProbeResult, Verdict, PROBE_COUNT,
+};
 pub use config::{
-    ConfigError, ControllerSection, DnsConfig, DnsMode, GeoConfig, GovernorConfig, IpConfig,
+    AuditConfig, ConfigError, ControllerSection, DnsConfig, DnsMode, GeoConfig, GovernorConfig, IpConfig,
     LocalEgressConfig, PathsConfig, ProxyAction, ProxyPolicyConfig, ProxyPolicyMode, RulesConfig,
     RulesPreset, SupervisorConfig, TunConfig, TunStack, UpstreamConfig, UpstreamKind, CONFIG_VERSION,
 };
@@ -57,7 +62,7 @@ pub use lease::{
     PHASE_ACTIVE, PHASE_RELEASING,
 };
 pub use paths::AppPaths;
-pub use probe::{HandshakeAnswer, handshake_kind, http_connect_greeting, probe_kind};
+pub use probe::{handshake_kind, http_connect_greeting, probe_kind, HandshakeAnswer};
 pub use render::{
     check as check_rendered, render as render_config, render_checked, write as write_rendered,
     ControllerBinding, RenderError, RenderInput, Rendered,

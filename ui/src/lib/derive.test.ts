@@ -1,6 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  auditGold,
+  auditRows,
+  auditSentence,
+  auditTierText,
   compatTestDomain,
   compatDomainList,
   parseCompatDomains,
@@ -9,15 +13,24 @@ import {
   BUILTIN_AGENT_COMPAT_DOMAINS,
   egressPath,
   isFakeIpv4,
+  probeProgress,
   serviceIsRunning,
+  sentinelUntested,
   shouldSeedDraft,
   tunStartFailed,
   tunnelNotServing,
   TUN_START_FAILED,
   headline,
   recoveryOutcome,
+  verdictTone,
+  auditStandby,
+  standbyTone,
+  standbyPatch,
+  standbyPatchCannotCarryV6,
+  knownLeakOf,
+  webrtcLeakSentence,
 } from "./derive.ts";
-import type { ConfigDto, StatusSnapshot } from "./ipc";
+import type { AuditReport, ConfigDto, ProbeResult, StatusSnapshot } from "./ipc";
 import type { Translate } from "./i18n";
 
 function snapshot(over: Partial<StatusSnapshot>): StatusSnapshot {
@@ -48,6 +61,18 @@ function snapshot(over: Partial<StatusSnapshot>): StatusSnapshot {
     followState: "",
     followTarget: "",
     followMessage: "",
+    audit: {
+      state: "",
+      phase: "",
+      since: "",
+      waitingSeconds: 0,
+      expired: false,
+      patchItem: "",
+      patchNote: "",
+      message: "",
+      last: null,
+      knownLeaks: [],
+    },
     ...over,
   };
 }
@@ -324,4 +349,255 @@ test("shouldSeedDraft keeps the local draft while unsaved edits are dirty", () =
   // No snapshot yet: never seed.
   assert.ok(!shouldSeedDraft(noConfig, false));
   assert.ok(!shouldSeedDraft(noConfig, true));
+});
+
+// ---------------------------------------------------------------------------
+// the thunder check — sentences and the gold claim
+// ---------------------------------------------------------------------------
+
+/** Keeps the `{n}` number in the returned text so a count can be asserted. */
+const counting = ((key: string, vars?: Record<string, string | number>) =>
+  vars && typeof vars.n === "number" ? `${key}#${vars.n}` : key) as unknown as Translate;
+
+function probe(id: ProbeResult["probe"], verdict: ProbeResult["verdict"], over: Partial<ProbeResult> = {}): ProbeResult {
+  return { probe: id, verdict, evidence: "", reason: "", millis: 12, path: "upstream-socks5", ...over };
+}
+
+function report(over: Partial<AuditReport> = {}): AuditReport {
+  return {
+    id: 1,
+    trigger: "service-start",
+    startedAt: "2026-12-29T10:00:00Z",
+    finishedAt: "2026-12-29T10:00:05Z",
+    tier: "passed",
+    probes: [
+      probe("p1", "pass", { evidence: "a=1.2.3.4;b=1.2.3.4" }),
+      probe("p2", "pass"),
+      probe("p3", "pass"),
+      probe("p4", "pass"),
+      probe("p5", "pass"),
+      probe("p6", "pass"),
+      probe("p7", "pass"),
+    ],
+    exitIp: "1.2.3.4",
+    exitCountry: "US",
+    exitSources: "ip-api:1.2.3.4/US;ipify:1.2.3.4",
+    upstream: "socks5",
+    message: "",
+    ...over,
+  };
+}
+
+function withAudit(over: Partial<StatusSnapshot["audit"]>): StatusSnapshot {
+  return snapshot({
+    audit: {
+      state: "passed",
+      phase: "",
+      since: "",
+      waitingSeconds: 0,
+      expired: false,
+      patchItem: "",
+      patchNote: "",
+      message: "",
+      last: report(),
+      knownLeaks: [],
+      ...over,
+    },
+  });
+}
+
+test("a seven-probe pass is the only gold claim", () => {
+  const status = withAudit({});
+  assert.ok(auditGold(status));
+  assert.deepEqual(auditSentence(status, counting), { tone: "ok", text: "head.auditPassed" });
+  // One non-sentinel untested probe is a pass, but not a gold one: the view must not borrow the stronger claim.
+  const partial = withAudit({
+    last: report({ tier: "passed-with-untested", probes: [probe("p1", "pass"), probe("p4", "untested")] }),
+  });
+  assert.ok(!auditGold(partial));
+  assert.deepEqual(auditSentence(partial, counting), { tone: "warn", text: "head.auditPartial#1" });
+  // The sentinel's untested reading is expected on a clean machine (R1) and is not counted against the pass.
+  const sentinelOnly = withAudit({
+    last: report({ tier: "passed-with-untested", probes: [probe("p1", "pass"), probe("p3", "untested")] }),
+  });
+  assert.deepEqual(auditSentence(sentinelOnly, counting), { tone: "warn", text: "head.auditPartial#0" });
+  // An expired pass stops being gold and says why.
+  const stale = withAudit({ expired: true });
+  assert.ok(!auditGold(stale));
+  assert.deepEqual(auditSentence(stale, counting), { tone: "warn", text: "head.auditStale" });
+});
+
+test("the leak sentence counts leaks, not untested rows", () => {
+  const status = withAudit({
+    state: "leak-found",
+    last: report({
+      tier: "leak-found",
+      probes: [probe("p1", "leak"), probe("p2", "leak"), probe("p3", "untested"), probe("p6", "pass")],
+    }),
+  });
+  assert.ok(!auditGold(status));
+  assert.deepEqual(auditSentence(status, counting), { tone: "bad", text: "head.auditLeaks#2" });
+});
+
+test("checking distinguishes the wait from the probes", () => {
+  const waiting = withAudit({ state: "checking", phase: "waiting-upstream", waitingSeconds: 30, last: null });
+  assert.deepEqual(auditSentence(waiting, counting), { tone: "idle", text: "head.auditWaiting#30" });
+  const probing = withAudit({ state: "checking", phase: "probing", message: "probe 4/7 p5" });
+  assert.equal(probeProgress("probe 4/7 p5"), 4);
+  assert.equal(probeProgress(""), 0);
+  assert.deepEqual(auditSentence(probing, counting), { tone: "idle", text: "head.auditProbing#4" });
+});
+
+test("an audit that is off leaves the old headline alone", () => {
+  const status = withAudit({ state: "", last: null });
+  assert.ok(!auditGold(status));
+  assert.equal(auditSentence(status, counting), null);
+  // An older service writes no audit block at all.
+  assert.equal(auditSentence(snapshot({ audit: undefined as unknown as StatusSnapshot["audit"] }), counting), null);
+});
+
+test("the table always has seven rows in probe order, missing ones blank", () => {
+  const rows = auditRows(report({ probes: [probe("p7", "pass"), probe("p1", "leak", { reason: "inconsistent" })] }));
+  assert.equal(rows.length, 7);
+  assert.deepEqual(rows.map((row) => row.id), ["p1", "p2", "p3", "p4", "p5", "p6", "p7"]);
+  assert.equal(rows[0].verdict, "leak");
+  assert.equal(rows[0].evidence, "reason=inconsistent");
+  assert.equal(rows[1].verdict, null);
+  assert.equal(rows[1].evidence, "");
+  assert.equal(rows[6].verdict, "pass");
+  assert.equal(auditRows(null).length, 7);
+  // The sentinel is labelled per row so the table can explain its reading without hiding it (R1).
+  assert.deepEqual(
+    rows.filter((row) => row.sentinel).map((row) => row.id),
+    ["p3"],
+  );
+  assert.equal(sentinelUntested(report({ probes: [probe("p3", "untested")] })), true);
+  assert.equal(sentinelUntested(report({ probes: [probe("p3", "pass")] })), false);
+  assert.equal(sentinelUntested(null), false);
+});
+
+test("the tier line counts only the untested probes that really dent the pass", () => {
+  assert.equal(auditTierText(report(), counting), "audit.tier.passed");
+  assert.equal(
+    auditTierText(report({ tier: "passed-with-untested", probes: [probe("p3", "untested"), probe("p4", "untested")] }), counting),
+    "audit.tier.passed-with-untested#1",
+  );
+  assert.equal(
+    auditTierText(report({ tier: "passed-with-untested", probes: [probe("p3", "untested")] }), counting),
+    "audit.tier.passed-with-untested#0",
+  );
+  assert.equal(auditTierText(report({ tier: "leak-found", probes: [probe("p2", "leak")] }), counting), "audit.tier.leak-found#1");
+  assert.equal(auditTierText(report({ tier: "upstream-down", probes: [] }), counting), "audit.tier.upstream-down");
+  assert.equal(auditTierText(null, counting), "audit.noResult");
+  assert.equal(verdictTone("pass"), "ok");
+  assert.equal(verdictTone("leak"), "bad");
+  assert.equal(verdictTone("untested"), "warn");
+});
+
+test("headline defers to the audit while it is active", () => {
+  // In standby the service is running but has no tunnel: without the audit branch this would read "not
+  // serving", which is exactly what a passed audit says is fine.
+  const t = ((key: string) => key) as unknown as Translate;
+  const out = headline({ present: true, status: withAudit({}) }, t, "upstream");
+  assert.equal(out.tone, "ok");
+  assert.equal(out.text, "head.auditPassed");
+  // A failed TUN still wins: it is a fact the audit cannot explain away.
+  const broken = headline(
+    { present: true, status: { ...withAudit({}), service: TUN_START_FAILED } },
+    t,
+    "upstream",
+  );
+  assert.equal(broken.text, "head.tunStartFailed");
+});
+
+// ---------------------------------------------------------------------------
+// T2/T3 (2.3.1) — standby projection, one-meaning recovery entry, known leaks
+// ---------------------------------------------------------------------------
+
+test("standby is the audit holding the machine, not a broken tunnel", () => {
+  // Running, audit active, no adapter: standby. The field snapshot looked exactly like this and the old
+  // table painted it red.
+  assert.ok(auditStandby(withAudit({ state: "leak-found" })));
+  assert.ok(auditStandby(withAudit({ state: "checking", phase: "waiting-upstream" })));
+  // A tunnel exists: the audit is not standing by any more.
+  assert.ok(!auditStandby({ ...withAudit({ state: "passed" }), adapter: true }));
+  // A real failed takeover stays a failure, never "expected".
+  assert.ok(!auditStandby({ ...withAudit({ state: "leak-found" }), service: TUN_START_FAILED }));
+  // No audit block at all (audit off): nothing to project.
+  assert.ok(!auditStandby(snapshot({})));
+});
+
+test("a standby row loses its red and keeps its place", () => {
+  // T2.2: controller/core/tun/recovery are expected blanks while standing by…
+  for (const id of ["controller", "core", "tun", "recovery"]) {
+    assert.equal(standbyTone(id, "bad", true), "idle", id);
+  }
+  // …and every other row keeps its honest tone.
+  assert.equal(standbyTone("upstream", "bad", true), "bad");
+  assert.equal(standbyTone("agent-compat", "warn", true), "warn");
+  // Outside standby nothing is rewritten.
+  assert.equal(standbyTone("tun", "bad", false), "bad");
+});
+
+test("the standby entry is the patch chain or nothing, never a spawn", () => {
+  // A report with no leak offers nothing to patch.
+  assert.equal(standbyPatch(withAudit({ state: "leak-found" }).audit), "");
+  // A p2 leak has a real fix in this build — j4.1 — but only when the tunnel itself carries v6. 2.3.1 field,
+  // 07:43: with `ipv6=false` the takeover started, re-checked, read the same leak and rolled back.
+  assert.equal(
+    standbyPatch({ ...withAudit({ state: "leak-found" }).audit, last: report({ probes: [probe("p2", "leak")] }) }),
+    "",
+  );
+  assert.equal(
+    standbyPatch(
+      { ...withAudit({ state: "leak-found" }).audit, last: report({ probes: [probe("p2", "leak")] }) },
+      true,
+    ),
+    "j4.1",
+  );
+  // A p6 leak is j4.3; a p3-only leak has no fixer here, so the button must say so instead of doing nothing.
+  assert.equal(
+    standbyPatch({ ...withAudit({ state: "leak-found" }).audit, last: report({ probes: [probe("p6", "leak")] }) }),
+    "j4.3",
+  );
+  assert.equal(
+    standbyPatch({ ...withAudit({ state: "leak-found" }).audit, last: report({ probes: [probe("p3", "leak")] }) }),
+    "",
+  );
+});
+
+test("a v6 leak the tunnel cannot carry says why instead of offering a loop", () => {
+  const v6Leak = { ...withAudit({ state: "leak-found" }).audit, last: report({ probes: [probe("p2", "leak")] }) };
+  assert.equal(standbyPatchCannotCarryV6(v6Leak, false), true);
+  // Once the tunnel carries v6 there is nothing to explain — the entry is offered again.
+  assert.equal(standbyPatchCannotCarryV6(v6Leak, true), false);
+  // A p6 leak has its own fixer, so the v6 sentence must not pre-empt j4.3.
+  const residue = { ...withAudit({ state: "leak-found" }).audit, last: report({ probes: [probe("p6", "leak")] }) };
+  assert.equal(standbyPatchCannotCarryV6(residue, false), false);
+  // No p2 leak at all, no v6 sentence.
+  const clean = { ...withAudit({ state: "leak-found" }).audit, last: report({ probes: [probe("p3", "leak")] }) };
+  assert.equal(standbyPatchCannotCarryV6(clean, false), false);
+});
+
+test("a known leak is matched on the evidence it displays, and a new one is not", () => {
+  const p5 = probe("p5", "leak", { evidence: "public=1.2.3.4;exit=5.6.7.8", reason: "exit-mismatch" });
+  const audit = {
+    ...withAudit({ state: "leak-found" }).audit,
+    knownLeaks: [
+      { probe: "p5", fingerprint: "p5|exit-mismatch|public=1.2.3.4;exit=5.6.7.8", evidence: "public=1.2.3.4;exit=5.6.7.8", firstSeen: "2026-12-29 06:17:00" },
+    ],
+  };
+  assert.deepEqual(knownLeakOf(audit, p5), { firstSeen: "2026-12-29 06:17:00" });
+  // A different reading of the same probe is not the known one.
+  const other = probe("p5", "leak", { evidence: "public=1.2.3.9;exit=5.6.7.8", reason: "exit-mismatch" });
+  assert.equal(knownLeakOf(audit, other), null);
+});
+
+test("the WebRTC leak is said as a consequence, with both addresses", () => {
+  const t = ((key: string, vars?: Record<string, string | number>) =>
+    vars ? `${key}#${vars.public}/${vars.exit}` : key) as unknown as Translate;
+  assert.equal(
+    webrtcLeakSentence("public=1.2.3.4;exit=5.6.7.8;reason=exit-mismatch path=direct-udp", t),
+    "audit.p5Note#1.2.3.4/5.6.7.8",
+  );
 });

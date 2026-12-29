@@ -123,6 +123,9 @@ fn contextual(operation: &str, path: &Path, err: io::Error) -> io::Error {
 // Rotating logger
 // ---------------------------------------------------------------------------
 
+/// UTF-8 byte-order mark, written once when a log file is created (T1.4).
+const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+
 /// One log area (`watcher.log`, `guard.log`, `upstream-switch.log`).
 ///
 /// Rotation is size-triggered at the next write, exactly like the shipped build: a quiet period never
@@ -172,17 +175,27 @@ impl RotatingLogger {
     }
 
     /// Append one timestamped line, rotating first when the current file is over the ceiling.
+    ///
+    /// T1.4 (2.3.1): a **new** log file starts with a UTF-8 BOM. The content was already UTF-8, but Windows
+    /// PowerShell 5.1 and Notepad read a BOM-less file as ANSI, so a Chinese adapter name in P3's evidence
+    /// (`以太网`) displayed as `浠ュお缃?` — the bytes were right, the reading was wrong. The BOM makes the two
+    /// sides agree, and appends never add a second one.
     pub fn write_line(&self, message: &str) -> io::Result<()> {
         self.rotate_if_needed()?;
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|err| contextual("create log directory", parent, err))?;
         }
+        let fresh = fs::metadata(&self.path).map(|meta| meta.len() == 0).unwrap_or(true);
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.path)
             .map_err(|err| contextual("open log", &self.path, err))?;
+        if fresh {
+            file.write_all(UTF8_BOM)
+                .map_err(|err| contextual("write log BOM", &self.path, err))?;
+        }
         let line = format!("{}  {}\r\n", local_stamp(), message.trim_end());
         file.write_all(line.as_bytes())
             .map_err(|err| contextual("append log", &self.path, err))
@@ -334,6 +347,29 @@ mod tests {
     }
 
     #[test]
+    fn a_new_log_file_carries_one_utf8_bom_and_keeps_chinese_intact() {
+        // T1.4: `192.168.1.1@以太网` was stored as UTF-8 and displayed as `192.168.1.1@浠ュお缃?` because
+        // PowerShell read the BOM-less file as GBK. The BOM fixes the reader; the bytes were never the problem.
+        let dir = lab("bom");
+        let path = dir.join("watcher.log");
+        let logger = RotatingLogger::with_limits(&path, 1_000, 2);
+        logger.write_line("audit-probe probe=p3 evidence=resolvers=192.168.1.1@以太网").expect("append");
+        logger.write_line("second line").expect("append");
+
+        let bytes = fs::read(&path).expect("read bytes");
+        assert_eq!(&bytes[..3], UTF8_BOM, "a created log file starts with the BOM");
+        assert_eq!(
+            bytes.iter().filter(|byte| **byte == 0xEF).count(),
+            1,
+            "an append must not add a second BOM"
+        );
+        let text = String::from_utf8(bytes).expect("utf-8");
+        assert!(text.contains("以太网"), "the adapter name survives verbatim: {text}");
+        assert!(text.contains("second line"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn logger_rotation_drops_the_oldest_copy() {
         let dir = lab("rotate");
         let logger = RotatingLogger::with_limits(dir.join("watcher.log"), 200, 2);
@@ -433,7 +469,9 @@ mod tests {
         let dir = lab("stamp");
         let logger = RotatingLogger::with_limits(dir.join("guard.log"), 1024, 2);
         logger.write_line("started").expect("append");
-        let text = read_text(&dir.join("guard.log")).expect("log");
+        let stamp = read_text(&dir.join("guard.log")).expect("log");
+        // T1.4: a fresh file starts with the BOM; the first line is the first line **after** it.
+        let text = stamp.strip_prefix('\u{feff}').unwrap_or(&stamp);
         assert!(text.ends_with("  started\r\n"), "{text:?}");
         assert!(!text.contains('T'), "no ISO 'T' separator: {text:?}");
         assert!(!text.contains('Z'), "no UTC 'Z' suffix: {text:?}");

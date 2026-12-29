@@ -6,6 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::audit::AuditStatus;
+
 /// `leaseOwner` is always this string while the service holds the machine-wide lease.
 pub const LEASE_OWNER: &str = "LocalEgress service";
 
@@ -54,6 +56,9 @@ pub struct StatusSnapshot {
     pub follow_target: String,
     /// Human/error detail for the last follow attempt, empty when idle.
     pub follow_message: String,
+    /// The upstream audit — the one object the check table, the capsule and the log all read (spec P0.5).
+    /// An older build's `status.json` has no such key and reads as "audit off", which is exactly true.
+    pub audit: AuditStatus,
 }
 
 impl StatusSnapshot {

@@ -26,7 +26,9 @@ use windows_sys::Win32::System::Services::{
     SERVICE_WIN32_OWN_PROCESS,
 };
 
+mod audit_runner;
 mod core_proc;
+mod evidence;
 mod hotspot;
 mod supervisor;
 mod tun_heal;
@@ -61,11 +63,13 @@ fn main() -> ExitCode {
     }
 
     let root = AppPaths::discover().root().to_path_buf();
-    let cfg = SupervisorConfig::for_root(root);
+    let mut cfg = SupervisorConfig::for_root(root);
 
     let outcome = if console {
+        cfg.stop_source = "console";
         run_console(cfg, run_for)
     } else if args.is_empty() {
+        cfg.stop_source = "scm";
         run_as_service(cfg)
     } else {
         eprintln!("le-service: unknown argument {args:?}; try --console or --help");
