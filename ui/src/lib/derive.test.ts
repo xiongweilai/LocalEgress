@@ -747,7 +747,9 @@ test("H3 legacy nav is hidden, placeholder wording gone, no mihomo wording in th
   const i18n = readFileSync(new URL("./i18n.tsx", import.meta.url), "utf8");
   const nav = readFileSync(new URL("../components/ZoneNav.tsx", import.meta.url), "utf8");
   const app = readFileSync(new URL("../App.tsx", import.meta.url), "utf8");
-  const diag = readFileSync(new URL("../views/Diagnostics.tsx", import.meta.url), "utf8");
+  const linkZone = readFileSync(new URL("../views/LinkZone.tsx", import.meta.url), "utf8");
+  const repairZone = readFileSync(new URL("../views/RepairZone.tsx", import.meta.url), "utf8");
+  const systemZone = readFileSync(new URL("../views/SystemZone.tsx", import.meta.url), "utf8");
   assert.ok(!i18n.includes("zone.reserved"), "reserved placeholder key removed");
   assert.ok(!i18n.includes("zone.corePlaceholder"), "core placeholder key removed");
   // Exception: 核心管理区如实显示当前核心/回滚目标名（zone.core.rollbackMihomo）。
@@ -764,9 +766,22 @@ test("H3 legacy nav is hidden, placeholder wording gone, no mihomo wording in th
   for (const rel of ["../components/TopNav.tsx", "../views/Overview.tsx", "../views/Settings.tsx"]) {
     assert.ok(!existsSync(new URL(rel, import.meta.url)), `${rel} is deleted`);
   }
-  // Not a single legacy capability was lost: every retired view is mounted in the diagnostics subpage.
-  for (const name of ["Adapters", "Checks", "Connections", "Quality", "Rules", "Upstream"]) {
-    assert.ok(diag.includes(name), `${name} still reachable in diagnostics`);
+  // v6.0: at most two navigation levels. The third layer (the old `Diagnostics` corridor with its own
+  // "← 返回" rail) is deleted, and every capability is mounted directly in one of the four zones.
+  assert.ok(
+    !existsSync(new URL("../views/Diagnostics.tsx", import.meta.url)),
+    "the third navigation layer is deleted",
+  );
+  for (const name of ["Connections", "Rules"]) {
+    assert.ok(linkZone.includes(`<${name}`), `${name} is mounted in 连接与规则`);
+  }
+  assert.ok(repairZone.includes("<Checks"), "Checks is mounted in 检查与修复");
+  for (const name of ["Adapters", "Quality", "Upstream", "CoreManagement"]) {
+    assert.ok(systemZone.includes(`<${name}`), `${name} is mounted in 设置与系统`);
+  }
+  for (const zone of [nav, app, linkZone, repairZone, systemZone]) {
+    assert.ok(!zone.includes("zone.openDiagnostics"), "no `打开诊断子页` entry is left anywhere");
+    assert.ok(!zone.includes("zone.checklist.projection"), "the repeated `唯一真相` tagline is gone");
   }
 });
 
@@ -865,6 +880,24 @@ test("L1-L5: per-probe repair cards, three tiers, aligned j numbers, no fix-all 
   const checklist = readFileSync(new URL("../views/Checklist.tsx", import.meta.url), "utf8");
   assert.ok(checklist.includes("<RepairCard") && checklist.includes('probe={row.id}'), "one card per leaked row");
   assert.ok(checklist.includes('probe="foreign"') && checklist.includes('probe="upstream"'));
+});
+
+test("L6 a lookup answered by another tunnel is not blamed on compatibility (foreign-fake-ip)", () => {
+  const config = { ipv6: true, agentCompat: false } as never;
+  // p7 with the compat switch off would normally offer "turn compatibility on" …
+  const plain = repairCardFor("p7", null, config);
+  assert.equal(plain.action, "compat");
+  assert.equal(plain.tier, 1);
+  // … but when the evidence says the answer came from a competing TUN's fake-ip pool, compatibility
+  // cannot be the cause: the card must point at that tunnel (j4.8 offer) instead.
+  const foreign = repairCardFor("p7", null, config, "foreign-fake-ip");
+  assert.equal(foreign.id, "p7foreign");
+  assert.equal(foreign.action, "open-relay");
+  assert.equal(foreign.tier, 2);
+  assert.ok(foreign.j === "j4.8", "points at the strong-kill offer, not the compat switch");
+  // Thank-you path: the overview advice card reads the same reason from the probe row.
+  const overview = readFileSync(new URL("../views/StatusOverview.tsx", import.meta.url), "utf8");
+  assert.ok(overview.includes("reason=foreign-fake-ip"), "overview passes the machine reason through");
 });
 
 test("v5.0 routing-rules card shows the preset, the rule count and the reload read-back", () => {

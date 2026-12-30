@@ -52,7 +52,7 @@ export function LinkZone({
             aria-selected={tab === "connections"}
             onClick={() => onTab("connections")}
           >
-            {t("zone.diag.connections")}
+            {t("zone.sub.connections")}
           </button>
           <button
             type="button"
@@ -64,7 +64,7 @@ export function LinkZone({
             {t("zone.core.rules")}
           </button>
         </div>
-        <span className="text-[11px] text-faint">{t("zone.checklist.projection")}</span>
+
       </div>
 
       <div key={tab} className="atlas-view-enter">

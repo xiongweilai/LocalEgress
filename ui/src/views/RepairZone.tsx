@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { CheckDto, ConfigDto, DiagDto, SnapshotDto } from "../lib/ipc";
+import type { CheckDto, ConfigDto, SnapshotDto } from "../lib/ipc";
 import { useI18n } from "../lib/i18n";
 import type { Feedback } from "../App";
 import type { RepairAction } from "../lib/repair";
@@ -30,15 +30,9 @@ export function RepairZone({
   onRecheck,
   onRetry,
   busy,
-  onOpenDiagnostics,
   onFeedback,
   onTakeover,
   takeoverBusy,
-  onExport,
-  exporting,
-  diag,
-  diagError,
-  onOpenRoot,
   onOpenSettings,
   onRetryRecovery,
   recovering,
@@ -55,15 +49,9 @@ export function RepairZone({
   /** Bumps the poller epoch so the repair center re-reads status.json on demand. */
   onRetry: () => void;
   busy: boolean;
-  onOpenDiagnostics: () => void;
   onFeedback: (feedback: Feedback) => void;
   onTakeover: (intent: "takeover" | "release") => void;
   takeoverBusy: boolean;
-  onExport: () => void;
-  exporting: boolean;
-  diag: DiagDto | null;
-  diagError: string;
-  onOpenRoot: () => void;
   onOpenSettings: () => void;
   onRetryRecovery: () => void;
   recovering: boolean;
@@ -74,28 +62,25 @@ export function RepairZone({
 
   return (
     <div className="mx-auto max-w-[980px]">
-      <div className="mb-4 flex flex-wrap items-center gap-3">
-        <div className="atlas-seg" role="tablist">
-          {(
-            [
-              { id: "checklist", label: "zone.nav.checklist" },
-              { id: "checks", label: "zone.diag.checks" },
-              { id: "relay", label: "zone.nav.relay" },
-            ] as { id: RepairTab; label: "zone.nav.checklist" | "zone.diag.checks" | "zone.nav.relay" }[]
-          ).map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              role="tab"
-              aria-selected={tab === item.id}
-              className={`atlas-seg-btn ${tab === item.id ? "is-on" : ""}`}
-              onClick={() => onTab(item.id)}
-            >
-              {t(item.label)}
-            </button>
-          ))}
-        </div>
-        <span className="text-[11px] text-faint">{t("zone.checklist.projection")}</span>
+      <div className="mb-4 atlas-seg" role="tablist">
+        {(
+          [
+            { id: "checklist", label: "zone.nav.checklist" },
+            { id: "checks", label: "zone.sub.checks" },
+            { id: "relay", label: "zone.nav.relay" },
+          ] as { id: RepairTab; label: "zone.nav.checklist" | "zone.sub.checks" | "zone.nav.relay" }[]
+        ).map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            role="tab"
+            aria-selected={tab === item.id}
+            className={`atlas-seg-btn ${tab === item.id ? "is-on" : ""}`}
+            onClick={() => onTab(item.id)}
+          >
+            {t(item.label)}
+          </button>
+        ))}
       </div>
 
       <div key={tab} className="atlas-view-enter">
@@ -103,7 +88,6 @@ export function RepairZone({
           <Checklist
             snapshot={snapshot}
             config={config}
-            onOpenDiagnostics={onOpenDiagnostics}
             onRepairAction={onRepairAction}
             onRecheck={onRecheck}
             busy={busy}
@@ -115,19 +99,10 @@ export function RepairZone({
             checksError={checksError}
             snapshot={snapshot}
             config={config}
-            onExport={onExport}
-            exporting={exporting}
-            diag={diag}
-            diagError={diagError}
-            onOpenRoot={onOpenRoot}
             onOpenSettings={onOpenSettings}
             onRetryRecovery={onRetryRecovery}
             recovering={recovering}
             recoveryNote={recoveryNote}
-            // 与 5.x 一致：体检段不再重复一张审计表（检查表是唯一真相），也顺带让 j4.2/j4.4 两个
-            // 只出按钮不出动作的占位行不进入日常视野——它们在底部「高级 · 未实现登记」里如实登记。
-            diagnostics
-            onOpenChecklist={() => onTab("checklist")}
           />
         ) : null}
         {tab === "relay" ? (

@@ -112,26 +112,6 @@ export function LiveOverview({
         </div>
       </div>
 
-      <div className="border-t border-[var(--stroke)]/60 px-2 pt-2">
-        <div className="mb-1 text-[10.5px] uppercase tracking-[0.08em] text-faint">{t("m.rows")}</div>
-        {(live.rows ?? []).length === 0 ? (
-          <div className="text-[11.5px] text-faint">{t("m.noRows")}</div>
-        ) : (
-          <div className="max-h-[210px] overflow-y-auto text-[11px]">
-            {live.rows.map((row, index) => (
-              <div
-                key={`${index}-${row.destination}`}
-                className="grid grid-cols-[90px_minmax(0,1fr)_90px_90px] gap-2 border-b border-[var(--stroke)]/50 py-1 last:border-b-0"
-              >
-                <span className="truncate text-ink" title={row.process}>{row.process || "—"}</span>
-                <span className="truncate text-muted" title={row.destination}>{row.destination || "—"}</span>
-                <span className="truncate text-faint" title={row.rule}>{row.rule || "—"}</span>
-                <span className="truncate text-faint" title={row.outbound}>{row.outbound || "—"}</span>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
     </section>
   );
 }

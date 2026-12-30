@@ -25,11 +25,19 @@ export interface RepairCardSpec {
   twoStep: boolean;
 }
 
-/** The L1/L2/L3 classification — the only place that decides what Local can and cannot fix. */
+/**
+ * The L1/L2/L3 classification — the only place that decides what Local can and cannot fix.
+ *
+ * `reason` is the machine word the probe row carries (`foreign-fake-ip`, `fake-ip-answered`, …). It is
+ * optional because the probe is sometimes judged without its evidence, but when it says the answer came
+ * from *another* tunnel's pool, compatibility is not the fix: turning it on here cannot take the lookup
+ * back, so the card must point at the competing TUN instead (j4.8 offer / relay center).
+ */
 export function repairCardFor(
   probe: string,
   status: StatusSnapshot | null | undefined,
   config: ConfigDto | null | undefined,
+  reason = "",
 ): RepairCardSpec {
   if (probe === "p5") {
     return card("p5", 1, "接管", "takeover", false);
@@ -38,6 +46,9 @@ export function repairCardFor(
     return card("p6", 1, "j4.3", "patch:j4.3", false);
   }
   if (probe === "p7") {
+    if (reason === "foreign-fake-ip") {
+      return card("p7foreign", 2, "j4.8", "open-relay", false);
+    }
     return card("p7", 1, "compat", "compat", false);
   }
   if (probe === "p2") {
@@ -74,13 +85,13 @@ function card(
     what: `repair.card.${id}.what` as MessageKey,
     why: `repair.card.${id}.why` as MessageKey,
     where: `repair.card.${id}.where` as MessageKey,
-    act: ["p2", "p5", "p6", "p7", "foreign"].includes(id)
+    act: ["p2", "p5", "p6", "p7", "p7foreign", "foreign"].includes(id)
       ? (`repair.card.${id}.act` as MessageKey)
       : undefined,
-    rollback: ["p2", "p5", "p6", "p7", "foreign"].includes(id)
+    rollback: ["p2", "p5", "p6", "p7", "p7foreign", "foreign"].includes(id)
       ? (`repair.card.${id}.rollback` as MessageKey)
       : undefined,
-    chance: ["p2", "foreign"].includes(id)
+    chance: ["p2", "p7foreign", "foreign"].includes(id)
       ? (`repair.card.${id}.chance` as MessageKey)
       : undefined,
     action,

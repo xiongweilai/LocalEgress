@@ -15,6 +15,7 @@ export function RepairCard({
   status,
   config,
   known,
+  reason = "",
   onAction,
   onRecheck,
   busy,
@@ -23,6 +24,8 @@ export function RepairCard({
   status: StatusSnapshot | null | undefined;
   config: ConfigDto | null | undefined;
   known: boolean;
+  /** The probe's machine reason word; it decides whether p7 is a compatibility or a competing-TUN case. */
+  reason?: string;
   onAction: (action: RepairAction) => void;
   onRecheck: () => void;
   busy: boolean;
@@ -30,7 +33,7 @@ export function RepairCard({
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [armed, setArmed] = useState(false);
-  const spec = repairCardFor(probe, status, config);
+  const spec = repairCardFor(probe, status, config, reason);
   const tierKey = `repair.tier${spec.tier}` as MessageKey;
 
   return (

@@ -636,11 +636,9 @@ export default function App() {
                     setZone("repair");
                     setRepairTab("checklist");
                   }}
-                  onOpenDiagnostics={() => {
-                    setZone("system");
-                    setSystemTab("tools");
-                  }}
+                  checks={checks ?? []}
                   onOpenLink={() => setZone("link")}
+                  onRepairAction={(action) => void onRepairAction(action)}
                   onTakeover={(intent) => void onTakeover(intent)}
                   takeoverBusy={takeoverBusyState}
                 />
@@ -678,18 +676,9 @@ export default function App() {
                 onRecheck={() => void onCheckNow()}
                 onRetry={() => setEpoch((value) => value + 1)}
                 busy={takeoverBusyState || checkBusy}
-                onOpenDiagnostics={() => {
-                  setZone("system");
-                  setSystemTab("tools");
-                }}
                 onFeedback={setFeedback}
                 onTakeover={(intent) => void onTakeover(intent)}
                 takeoverBusy={takeoverBusyState}
-                onExport={() => void onExport()}
-                exporting={exporting}
-                diag={diag}
-                diagError={diagError}
-                onOpenRoot={onOpenRoot}
                 onOpenSettings={() => {
                   setZone("system");
                   setSystemTab("basics");
@@ -703,10 +692,7 @@ export default function App() {
             {zone === "system" ? (
               <SystemZone
                 config={config}
-                settingsActions={{
-                  ...actions,
-                  onOpenDiagnostics: () => setSystemTab("tools"),
-                }}
+                settingsActions={actions}
                 systemTab={systemTab}
                 onSystemTab={setSystemTab}
                 listeners={listeners ?? []}
@@ -729,29 +715,11 @@ export default function App() {
                 coreBusy={coreBusy}
                 quality={quality}
                 qualityError={qualityError}
-                onOpenDiagnosticsTools={() => setSystemTab("tools")}
-                diagnostics={{
-                  checks: checks ?? [],
-                  checksError,
-                  connections,
-                  connectionsError,
-                  feedback,
-                  busy: busyAction,
-                  onSaveRules,
-                  onExport: () => void onExport(),
-                  exporting,
-                  diag,
-                  diagError,
-                  onOpenRoot,
-                  onRetryRecovery: () => void onRecovery(),
-                  recovering,
-                  recoveryNote,
-                  onFeedback: setFeedback,
-                  onRefresh: () => setEpoch((value) => value + 1),
-                  onBack: () => {
-                    setZone("overview");
-                  },
-                }}
+                onExport={() => void onExport()}
+                exporting={exporting}
+                diag={diag}
+                diagError={diagError}
+                onOpenRoot={onOpenRoot}
               />
             ) : null}
           </div>

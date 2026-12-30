@@ -11,10 +11,13 @@ export function TakeoverControl({
   status,
   onTakeover,
   busy,
+  emphasis = false,
 }: {
   status: StatusSnapshot | null | undefined;
   onTakeover: (intent: "takeover" | "release") => void;
   busy: boolean;
+  /** 总览 hero 用大按钮；补位中心保持原来的小控件。 */
+  emphasis?: boolean;
 }) {
   const { t } = useI18n();
   const phase = status?.takeover?.phase ?? "standby";
@@ -31,6 +34,7 @@ export function TakeoverControl({
         onClick={() => onTakeover(intent)}
         disabled={working || !status}
         title={t("k.intro")}
+        className={emphasis ? "atlas-cta" : undefined}
       >
         {working
           ? phase === "releasing"

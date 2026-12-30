@@ -46,7 +46,6 @@ interface Actions {
   }) => Promise<boolean>;
   onReload: () => void;
   onDismissFeedback: () => void;
-  onOpenDiagnostics: () => void;
 }
 
 /**
@@ -221,10 +220,7 @@ export function SettingsZone({ config, actions }: { config: ConfigDto | null; ac
 
       {/* Common: the settings most people touch, kept to one screen. */}
       <section className="card mb-5">
-        <div className="flex items-center gap-2 px-2 pb-2">
-          <span className="text-[11.5px] text-faint">{t("zone.diag.upstream")}</span>
-          <GhostButton onClick={actions.onOpenDiagnostics}>{t("zone.openDiagnostics")}</GhostButton>
-        </div>
+
         {recheckNote ? <div className="px-2 pb-2 text-[11.5px] text-ok">{recheckNote}</div> : null}
         <div className="set-group">
           <SectionLabel>{t("set.language")}</SectionLabel>
@@ -288,9 +284,7 @@ export function SettingsZone({ config, actions }: { config: ConfigDto | null; ac
 
       <section className="card mb-5">
         <SectionLabel>{t("set.agentCompat")}</SectionLabel>
-        <div className="mt-1 text-[11px] text-faint">
-          {t("zone.settings.impact")}: p7（compat 开 → AI 域名真实地址；compat 关 → 100.99/fd99 假段 leak）
-        </div>
+        <div className="mt-1 text-[11px] text-faint">{t("zone.settings.impact")}</div>
         <div className="mt-1">
           <Row
             title={t("set.agentCompatEnable")}

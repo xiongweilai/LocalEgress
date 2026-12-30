@@ -20,13 +20,11 @@ export function CoreManagement({
   coreInfo,
   onSwitchCore,
   switching,
-  onOpenDiagnostics,
 }: {
   snapshot: SnapshotDto | null;
   coreInfo: CoreInfoDto | null;
   onSwitchCore: (target: "mihomo" | "clash-rs") => void;
   switching: boolean;
-  onOpenDiagnostics: () => void;
 }) {
   const { t } = useI18n();
   const status = snapshot?.status ?? null;
@@ -162,7 +160,7 @@ export function CoreManagement({
             </div>
           ))}
         </div>
-        <div className="px-2 pt-1 text-[11px] leading-relaxed text-faint">{t("zone.checklist.projection")}</div>
+
       </section>
 
       <section className="card mb-5">
@@ -216,12 +214,7 @@ export function CoreManagement({
         ) : null}
       </section>
 
-      <section className="card">
-        <div className="flex items-center gap-2 px-2 py-2">
-          <span className="text-[11.5px] text-faint">{t("zone.core.diagEntry")}</span>
-          <GhostButton onClick={onOpenDiagnostics}>{t("zone.openDiagnostics")}</GhostButton>
-        </div>
-      </section>
+
     </div>
   );
 }

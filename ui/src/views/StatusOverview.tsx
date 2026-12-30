@@ -1,7 +1,8 @@
-import type { AdaptersDto, ConfigDto, ConnectionsDto, SnapshotDto } from "../lib/ipc";
+import type { AdaptersDto, CheckDto, ConfigDto, ConnectionsDto, SnapshotDto } from "../lib/ipc";
+import type { RepairAction } from "../lib/repair";
+import { repairCardFor } from "../lib/repair";
 import {
   auditRows,
-  capsuleGold,
   egressAdapter,
   egressPath,
   formatStamp,
@@ -9,34 +10,35 @@ import {
   zoneConclusion,
 } from "../lib/derive";
 import { useI18n } from "../lib/i18n";
-import type { MessageKey } from "../lib/i18n";
 import { Dot, GhostButton, Tag } from "../components/Primitives";
 import { TakeoverControl } from "../components/TakeoverControl";
 import { LiveOverview } from "../components/LiveOverview";
 
 /**
- * v6.0 总览 — one hero glass card plus four metric cards.
+ * v6.0 总览 — a Bento dashboard, not a wall of framed rows.
  *
- * The card answers the three questions a person actually opens this window with, in order:
+ *   row 1  60% hero (state dot + plain-language headline + one big action + a light re-check) and 40%
+ *           two compact cards: exit address & region, and who currently owns the network.
+ *   row 2  three light metrics: upstream, live connections & rate, system proxy.
+ *   row 3  advice, only when there is something real to do — the card comes from `repairCardFor`, so a
+ *           lookup answered by *another* tunnel (`reason=foreign-fake-ip`) points at that tunnel instead of
+ *           offering the compatibility switch, which could not have caused it.
+ *   row 4  the traffic curve (`LiveOverview` keeps its own standby/no-data sentence).
  *
- *   • 谁在管网   — the takeover phase and the core that is really running;
- *   • 安不安全   — the audit's own sentence (never a verdict computed here);
- *   • 下一步点哪 — exactly one next action, chosen from the same status.json the rest of the app reads.
- *
- * Every number is a projection of the snapshot; nothing is estimated. The five-state capsule and the single
- * `TakeoverControl` are the 5.x originals, kept verbatim so the K1 "one control, one status source" contract
- * still holds.
+ * Every number is a projection of status.json; the takeover button is still the single `TakeoverControl`
+ * the K1 contract counts, only drawn with `.atlas-cta` when it is the hero action.
  */
 export function StatusOverview({
   snapshot,
   adapters,
   config,
   connections,
+  checks,
   onCheckNow,
   checking,
   onOpenChecklist,
-  onOpenDiagnostics,
   onOpenLink,
+  onRepairAction,
   onTakeover,
   takeoverBusy,
 }: {
@@ -44,11 +46,12 @@ export function StatusOverview({
   adapters: AdaptersDto | null;
   config: ConfigDto | null;
   connections: ConnectionsDto | null;
+  checks: CheckDto[];
   onCheckNow: () => void;
   checking: boolean;
   onOpenChecklist: () => void;
-  onOpenDiagnostics: () => void;
   onOpenLink: () => void;
+  onRepairAction: (action: RepairAction) => void;
   onTakeover: (intent: "takeover" | "release") => void;
   takeoverBusy: boolean;
 }) {
@@ -57,8 +60,6 @@ export function StatusOverview({
   const present = snapshot?.statusPresent ?? false;
   const audit = status?.audit ?? null;
   const zone = statusZoneState(status);
-  const gold = capsuleGold(status);
-  const capsuleKey = zone.key === "safe" && !gold ? "partial" : zone.key;
   const conclusion = present ? zoneConclusion(status, t) : null;
   const report = audit?.last ?? null;
   const preset = config?.rulesPreset || status?.preset || "";
@@ -66,96 +67,142 @@ export function StatusOverview({
   const path = status ? egressPath(status, config, preset, paused) : "direct";
   const egress = status ? egressAdapter(adapters, status) : null;
   const phase = status?.takeover?.phase ?? "";
-  const core = status?.coreKind || "—";
   const live = status?.live;
-
-  // 谁在管网: the phase decides the sentence, the core is named beside it.
-  const who =
-    phase === "taken-over" || phase === "entering"
-      ? t("zone.hub.who.tunnel", { core })
-      : status?.upstream && path === "upstream"
-        ? t("zone.hub.who.upstream", { core })
-        : t("zone.hub.who.direct");
-
-  // 下一步点哪: one action, derived from the same facts the capsule uses.
-  const leaked = auditRows(report).filter((row) => row.verdict === "leak").length;
   const serviceDown = !present || !status?.service || status.service !== "running";
-  const next =
-    serviceDown
-      ? t("zone.hub.next.start")
-      : zone.key === "leak" && leaked > 0
-        ? t("zone.hub.next.repair", { n: leaked })
-        : phase === "taken-over"
-          ? t("zone.hub.next.keep")
-          : t("zone.hub.next.check");
+  const takenOver = phase === "taken-over" || phase === "entering";
+
+  const rows = auditRows(report);
+  const leaks = rows.filter((row) => row.verdict === "leak");
+  const rival = checks.find((item) => item.id === "rival-tun" && item.state === "bad");
+  const rivalName = rival ? rival.detail.split("(")[0].trim() || rival.detail : "";
+
+  // ---- headline: one sentence, plain words, no developer vocabulary.
+  const head =
+    audit?.state === "checking" || checking
+      ? t("bento.head.checking")
+      : serviceDown
+        ? t("bento.head.down")
+        : leaks.length > 0
+          ? t("bento.head.leak", { n: leaks.length })
+          : takenOver
+            ? t("bento.head.takenOver")
+            : zone.key === "safe"
+              ? t("bento.head.safe")
+              : zone.key === "down"
+                ? t("bento.head.down")
+                : rival
+                  ? t("bento.head.standbyOther")
+                  : present
+                    ? t("bento.head.standby")
+                    : t("bento.head.unknown");
+
+  const headTone = leaks.length > 0 || serviceDown || zone.key === "down" ? "bad" : takenOver || zone.key === "safe" ? "ok" : "idle";
+
+  const owner = takenOver
+    ? t("bento.ownerTun")
+    : rival
+      ? t("bento.ownerRival", { name: rivalName })
+      : status?.upstream && path === "upstream"
+        ? t("bento.ownerUpstream")
+        : t("bento.ownerNone");
+
+  // ---- advice: the first unresolved probe decides the card; a leak always names its own fix.
+  const firstLeak = leaks[0];
+  const adviceReason =
+    firstLeak && /reason=foreign-fake-ip/.test(firstLeak.evidence) ? "foreign-fake-ip" : "";
+  const advice = firstLeak ? repairCardFor(firstLeak.id, status, config, adviceReason) : null;
+  const showAdvice = leaks.length > 0 || zone.key === "down" || serviceDown;
 
   const proxyOn = (status?.proxyEnable ?? 0) > 0;
-  const rateOf = (value: number | null | undefined) => {
-    if (value === null || value === undefined) return "—";
-    const units = ["B/s", "KB/s", "MB/s", "GB/s"];
-    let n = value;
-    let i = 0;
-    while (n >= 1024 && i < units.length - 1) {
-      n /= 1024;
-      i += 1;
-    }
-    return `${i > 0 && n < 10 ? n.toFixed(1) : Math.round(n)} ${units[i]}`;
-  };
 
   return (
     <div className="mx-auto max-w-[980px]">
-      {/* ---------------------------------------------------------------- hero */}
-      <section className="atlas-glass px-7 py-6" data-capsule={capsuleKey}>
-        <div className="flex items-center gap-2 text-[11.5px] tracking-[0.03em] text-faint">
-          <Dot tone={zone.tone} size={6} />
-          <span>{t("zone.checklist.projection")}</span>
-          {status?.time ? <span className="ml-auto tabular-nums">{formatStamp(status.time)}</span> : null}
-        </div>
+      {/* ------------------------------------------------------------- row 1 */}
+      <section className="grid gap-3 lg:grid-cols-5">
+        <div className="atlas-glass flex flex-col p-6 lg:col-span-3">
+          <div className="flex items-center gap-2 text-[11px] tracking-[0.04em] text-faint">
+            <Dot tone={headTone} size={6} />
+            <span>{t("zone.nav.overview")}</span>
+            {status?.time ? <span className="ml-auto tabular-nums">{formatStamp(status.time)}</span> : null}
+          </div>
 
-        {/* 五态大胶囊；金色只给真通过（statusZoneState.gold / auditGold）。 */}
-        <div className="relative mt-4 flex flex-wrap items-center justify-between gap-4">
-          <div className={`gilded-btn zone-${capsuleKey}`}>
-            <div className="gilded-core">
-              <span className="rdot" />
-              <span className="gilded-text">{t(`zone.capsule.${zone.key}` as MessageKey)}</span>
+          <div className="mt-4 flex items-start gap-3">
+            <span className="atlas-beacon mt-1.5" style={{ color: beaconColor(headTone) }}>
+              <i />
+            </span>
+            <div className="min-w-0">
+              <h1 className="text-[22px] font-medium leading-tight tracking-[-0.01em] text-ink">{head}</h1>
+              <p className="mt-1.5 text-[13px] leading-relaxed text-muted">
+                {conclusion?.text ?? t("zone.noCheck")}
+              </p>
             </div>
           </div>
-          {/* K1/K2: one active-takeover entry, same status source as the repair center. */}
-          <TakeoverControl status={status} onTakeover={onTakeover} busy={takeoverBusy} />
-        </div>
 
-        {/* 三问三答：谁在管网 / 安不安全 / 下一步点哪 */}
-        <div className="mt-5 grid gap-3 sm:grid-cols-3">
-          <Answer label={t("zone.hub.who")} text={who} />
-          <Answer
-            label={t("zone.hub.safe")}
-            text={conclusion?.text ?? t("zone.noCheck")}
-            tone={zone.tone}
-          />
-          <Answer label={t("zone.hub.next")} text={next} tone="warn" />
-        </div>
+          {/* 主按钮只有一个：接管 / 释放。K1 的 TakeoverControl 仍是唯一控制源。 */}
+          <div className="mt-5 flex flex-wrap items-center gap-2">
+            <TakeoverControl
+              status={status}
+              onTakeover={onTakeover}
+              busy={takeoverBusy}
+              emphasis
+            />
+            <button
+              type="button"
+              onClick={onCheckNow}
+              disabled={checking || !present}
+              title={t("zone.checkNow")}
+              className="btn-ghost inline-flex h-9 items-center gap-2 px-3.5 text-[12px]"
+            >
+              {checking ? <span className="atlas-spinner" aria-hidden /> : null}
+              {checking ? t("zone.checking") : t("zone.checkNow")}
+            </button>
+            <button
+              type="button"
+              onClick={onOpenLink}
+              className="reveal text-[11.5px] text-faint underline-offset-2 hover:text-muted hover:underline"
+            >
+              {t("zone.nav.link")}
+            </button>
+          </div>
 
-        <div className="mt-5 flex flex-wrap items-center gap-2">
-          <GhostButton onClick={onCheckNow} disabled={checking || !present} title={t("zone.checkNow")}>
-            {checking ? t("zone.checking") : t("zone.checkNow")}
-          </GhostButton>
-          <GhostButton onClick={onOpenChecklist}>{t("zone.openChecklist")}</GhostButton>
-          <GhostButton onClick={onOpenLink}>{t("zone.nav.link")}</GhostButton>
-          <span className="ml-auto text-[11.5px] tabular-nums text-faint">
+          <div className="mt-auto pt-4 text-[11px] tabular-nums text-faint">
             {audit && audit.state.length > 0 ? t("zone.lastCheck") : t("zone.auditOff")}
-            {report?.finishedAt ? ` · ${formatStamp(report.finishedAt)}` : ` · ${t("zone.noCheck")}`}
+            {report?.finishedAt ? ` · ${formatStamp(report.finishedAt)}` : ""}
             {audit?.expired ? <Tag tone="warn">{t("zone.expired")}</Tag> : null}
-          </span>
+          </div>
+        </div>
+
+        <div className="grid gap-3 lg:col-span-2">
+          <section className="atlas-glass flex flex-col justify-between p-5">
+            <div className="text-[10.5px] uppercase tracking-[0.08em] text-faint">{t("bento.exit")}</div>
+            <div className="mt-2 truncate font-mono text-[20px] leading-none text-ink" title={report?.exitIp || ""}>
+              {report?.exitIp || "—"}
+            </div>
+            <div className="mt-2 flex items-center gap-2">
+              {report?.exitCountry ? <Tag tone="neutral">{report.exitCountry}</Tag> : null}
+              <span className="text-[11px] text-faint">
+                {report ? `${t("bento.region")} · ${report.finishedAt ? formatStamp(report.finishedAt) : "—"}` : t("bento.exitNone")}
+              </span>
+            </div>
+          </section>
+
+          <section className="atlas-glass flex flex-col justify-between p-5">
+            <div className="text-[10.5px] uppercase tracking-[0.08em] text-faint">{t("bento.owner")}</div>
+            <div
+              className={`mt-2 text-[15px] font-medium leading-snug ${rival ? "text-warn" : "text-ink"}`}
+              title={rival ? rival.detail : ""}
+            >
+              {owner}
+            </div>
+            <div className="mt-2 truncate text-[11px] text-faint" title={egress?.name ?? ""}>
+              {egress ? `${egress.name} · ${egress.ipv4 || "—"}` : t("ov.noEgress")}
+            </div>
+          </section>
         </div>
       </section>
 
-      {/* ------------------------------------------------------- four metrics */}
-      <section className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        <Metric
-          label={t("ov.exitIp")}
-          value={report?.exitIp || "—"}
-          note={report?.exitCountry || ""}
-        />
+      {/* ------------------------------------------------------------- row 2 */}
+      <section className="mt-3 grid gap-3 sm:grid-cols-3">
         <Metric
           label={t("ov.activeUpstream")}
           value={status?.activeUpstream || "—"}
@@ -164,11 +211,7 @@ export function StatusOverview({
         <Metric
           label={t("zone.hub.metric.conn")}
           value={connections ? String(connections.active) : t("ov.standbyNoController")}
-          note={
-            live?.ok
-              ? `↑ ${rateOf(live.upBps)} · ↓ ${rateOf(live.downBps)}`
-              : t("ov.sampling")
-          }
+          note={live?.ok ? `↑ ${rateOf(live.upBps)} · ↓ ${rateOf(live.downBps)}` : t("ov.sampling")}
         />
         <Metric
           label={t("zone.hub.metric.proxy")}
@@ -177,55 +220,56 @@ export function StatusOverview({
         />
       </section>
 
-      {/* -------------------------------------------- anomalies, only on a leak */}
-      {zone.key === "leak" || zone.key === "down" ? (
-        <section
-          className="atlas-glass mt-4 flex flex-wrap items-center gap-3 px-5 py-3"
-          style={{ borderColor: "rgba(239, 68, 68, 0.35)" }}
-        >
-          <Tag tone="bad">{t("zone.hub.alerts")}</Tag>
-          <span className="min-w-[200px] flex-1 text-[12px] text-muted">{conclusion?.text ?? ""}</span>
-          <GhostButton danger onClick={onOpenChecklist}>
-            {t("zone.nav.repair")}
-          </GhostButton>
+      {/* ------------------------------------------------------------- row 3 */}
+      {showAdvice ? (
+        <section className="atlas-glass atlas-advice mt-3 flex flex-wrap items-center gap-3 px-5 py-3.5">
+          <Tag tone="bad">{t("bento.advice")}</Tag>
+          <div className="min-w-[220px] flex-1">
+            <div className="text-[12.5px] text-ink">
+              {advice ? t(advice.title) : conclusion?.text ?? t("zone.noCheck")}
+            </div>
+            <div className="mt-0.5 text-[11.5px] text-muted">
+              {advice ? t(advice.what) : t("bento.adviceLeak", { n: leaks.length })}
+            </div>
+          </div>
+          {advice && advice.action ? (
+            <GhostButton danger onClick={() => onRepairAction(advice.action)}>
+              {t("bento.openRepair")}
+            </GhostButton>
+          ) : null}
+          <GhostButton onClick={onOpenChecklist}>{t("zone.nav.repair")}</GhostButton>
         </section>
       ) : (
-        <section className="mt-4 flex items-center gap-2 px-2 text-[11.5px] text-faint">
+        <section className="mt-3 flex items-center gap-2 px-2 text-[11.5px] text-faint">
           <Dot tone="ok" size={5} />
           <span>{t("zone.hub.clean")}</span>
         </section>
       )}
 
-      {/* M: only real controller numbers while taken-over; standby shows the explicit no-data sentence. */}
+      {/* ------------------------------------------------------------- row 4 */}
       <LiveOverview status={status} report={report} />
-
-      <section className="mt-4 flex items-center gap-2 px-2 pb-2 text-[11px] text-faint">
-        <span>{t("zone.diagnostics")}</span>
-        <GhostButton onClick={onOpenDiagnostics}>{t("zone.openDiagnostics")}</GhostButton>
-        <span className="ml-auto">{egress ? `${egress.name} · ${egress.ipv4 || "—"}` : t("ov.noEgress")}</span>
-      </section>
     </div>
   );
 }
 
-function Answer({
-  label,
-  text,
-  tone,
-}: {
-  label: string;
-  text: string;
-  tone?: "ok" | "warn" | "bad" | "idle" | "unknown";
-}) {
-  return (
-    <div className="rounded-[14px] bg-[rgba(255,255,255,0.42)] px-3.5 py-3 dark:bg-[rgba(255,255,255,0.05)]">
-      <div className="mb-1 flex items-center gap-1.5 text-[10.5px] uppercase tracking-[0.08em] text-faint">
-        {tone ? <Dot tone={tone} size={5} /> : null}
-        <span>{label}</span>
-      </div>
-      <div className="text-[12.5px] leading-snug text-ink">{text}</div>
-    </div>
-  );
+/** Dot colour by tone, kept in one place so the beacon and the ring never drift. */
+function beaconColor(tone: "ok" | "warn" | "bad" | "idle" | "unknown"): string {
+  if (tone === "ok") return "var(--ok)";
+  if (tone === "bad") return "var(--bad)";
+  if (tone === "warn") return "var(--warn)";
+  return "var(--faint)";
+}
+
+function rateOf(value: number | null | undefined): string {
+  if (value === null || value === undefined) return "—";
+  const units = ["B/s", "KB/s", "MB/s", "GB/s"];
+  let n = value;
+  let i = 0;
+  while (n >= 1024 && i < units.length - 1) {
+    n /= 1024;
+    i += 1;
+  }
+  return `${i > 0 && n < 10 ? n.toFixed(1) : Math.round(n)} ${units[i]}`;
 }
 
 function Metric({ label, value, note }: { label: string; value: string; note: string }) {

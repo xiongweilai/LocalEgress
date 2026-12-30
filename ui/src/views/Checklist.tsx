@@ -12,28 +12,26 @@ import {
 } from "../lib/derive";
 import { useI18n } from "../lib/i18n";
 import type { MessageKey } from "../lib/i18n";
-import { Dot, GhostButton, SectionLabel, Tag } from "../components/Primitives";
+import { Dot, SectionLabel, Tag } from "../components/Primitives";
 import { RepairCard } from "../components/RepairCard";
 
 /**
- * G5 step one — 检查表. Answers only "漏在哪".
+ * 检查与修复 · 检查表. Answers only "漏在哪".
  *
- * Read-only projection of `status.json` audit block: seven rows in fixed order (name / result /
- * evidence / elapsed), every `untested` and every `leak` kept in place, p3 labelled as a sentinel,
- * known-leak first-seen on the same row. No verdict is computed here and no row is ever folded away.
- * The old check area is a diagnostics subpage and does not compete with this table for the truth.
+ * Read-only projection of the audit block: seven rows in fixed order (question / answer / what it read),
+ * every `untested` and every `leak` kept in place, p3 labelled as a sentinel, known-leak first-seen on the
+ * same row. No verdict is computed here and no row is ever folded away. The machine's `k=v;k=v` readings
+ * stay in the row's title; the visible line is the plain next step, so nobody has to read probe ids.
  */
 export function Checklist({
   snapshot,
   config,
-  onOpenDiagnostics,
   onRepairAction,
   onRecheck,
   busy,
 }: {
   snapshot: SnapshotDto | null;
   config: ConfigDto | null;
-  onOpenDiagnostics: () => void;
   onRepairAction: (action: RepairAction) => void;
   onRecheck: () => void;
   busy: boolean;
@@ -47,25 +45,25 @@ export function Checklist({
 
   return (
     <div className="mx-auto max-w-[920px]">
-      <section className="card mb-5">
+      <section className="atlas-glass mb-4 px-5 py-4">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <SectionLabel>{t("zone.checklist.title")}</SectionLabel>
-          <span className="text-[11px] text-faint">{t("zone.checklist.projection")}</span>
+          <span className="text-[11px] text-faint">
+            {report?.finishedAt ? `${t("zone.checklist.finished")} ${formatStamp(report.finishedAt)}` : ""}
+          </span>
         </div>
-        <div className="px-2 pb-2 text-[12px] leading-relaxed text-muted">{t("zone.checklist.subtitle")}</div>
+        <div className="text-[12px] leading-relaxed text-muted">{t("zone.checklist.subtitle")}</div>
 
         {report ? (
-          <div className="mb-2 flex flex-wrap items-center gap-2 px-2 text-[11.5px] tabular-nums text-faint">
+          <div className="mt-2 flex flex-wrap items-center gap-2 text-[11.5px] tabular-nums text-faint">
             <Tag tone={report.tier === "passed" ? "ok" : report.tier === "leak-found" || report.tier === "upstream-down" ? "bad" : "warn"}>
               {auditTierText(report, t)}
             </Tag>
             <span>{t(`audit.trigger.${report.trigger}` as MessageKey)}</span>
-            <span>·</span>
-            <span>{t("zone.checklist.finished")} {formatStamp(report.finishedAt)}</span>
             {audit?.expired ? <Tag tone="warn">{t("zone.expired")}</Tag> : null}
           </div>
         ) : (
-          <div className="px-2 pb-1 text-[12px] text-faint">{t("audit.noResult")}</div>
+          <div className="mt-2 text-[12px] text-faint">{t("audit.noResult")}</div>
         )}
 
         {audit?.kill?.state === "offered" ? (
@@ -91,7 +89,7 @@ export function Checklist({
           />
         ) : null}
 
-        <div className="border-t border-[var(--stroke)] pt-1">
+        <div className="mt-3 border-t border-[var(--stroke)] pt-1">
           {rows.map((row) => {
             const probe = probes.get(row.id);
             const known = probe && probe.verdict === "leak" ? knownLeakOf(audit, probe) : null;
@@ -103,16 +101,17 @@ export function Checklist({
                 key={row.id}
                 data-probe={row.id}
                 data-verdict={row.verdict ?? "none"}
-                className="reveal flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-[var(--stroke)]/60 px-2 py-2 text-[12.5px] last:border-b-0"
+                className="reveal flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-[var(--stroke)]/60 py-2 text-[12.5px] last:border-b-0"
               >
                 <Dot tone={row.verdict ? verdictTone(row.verdict) : "idle"} size={6} />
-                <span className="w-[150px] shrink-0 text-ink">{t(`audit.probe.${row.id}` as MessageKey)}</span>
+                <span className="w-[196px] shrink-0 text-ink">{t(`audit.probe.${row.id}` as MessageKey)}</span>
                 {row.sentinel ? <Tag tone="info">{t("zone.checklist.sentinel")}</Tag> : null}
                 <span className="w-[52px] shrink-0 text-[11.5px] text-muted">
                   {row.verdict ? t(`audit.verdict.${row.verdict}` as MessageKey) : "—"}
                 </span>
+                {/* The plain reading stands in for the raw `k=v` evidence; the machine text stays in the tooltip. */}
                 <span className="min-w-[220px] flex-1 truncate text-muted" title={row.evidence}>
-                  {row.evidence || "—"}
+                  {nextStep || row.evidence || "—"}
                 </span>
                 {probe?.verdict === "leak" ? (
                   known ? (
@@ -133,13 +132,11 @@ export function Checklist({
                     status={status}
                     config={config}
                     known={Boolean(known)}
+                    reason={probe.reason}
                     onAction={onRepairAction}
                     onRecheck={onRecheck}
                     busy={busy}
                   />
-                ) : null}
-                {nextStep ? (
-                  <div className="w-full pl-[162px] text-[11px] leading-snug text-faint">{nextStep}</div>
                 ) : null}
               </div>
             );
@@ -147,15 +144,8 @@ export function Checklist({
         </div>
 
         {sentinelUntested(report) ? (
-          <div className="px-2 pt-2 text-[11px] leading-snug text-faint">{t("zone.checklist.sentinelNote")}</div>
+          <div className="pt-2 text-[11px] leading-snug text-faint">{t("zone.checklist.sentinelNote")}</div>
         ) : null}
-      </section>
-
-      <section className="card">
-        <div className="flex items-center gap-2 px-2 py-2">
-          <span className="text-[11.5px] text-faint">{t("zone.diagnostics")}</span>
-          <GhostButton onClick={onOpenDiagnostics}>{t("zone.openDiagnostics")}</GhostButton>
-        </div>
       </section>
     </div>
   );
