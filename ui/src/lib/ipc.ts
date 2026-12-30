@@ -578,6 +578,11 @@ export const openRoot = () => invoke<void>("open_root");
 export const copyText = (text: string) => invoke<void>("copy_text", { text });
 export const hideWindow = () => invoke<void>("hide_window");
 export const quitApp = () => invoke<void>("quit_app");
+/**
+ * Reported the moment `app-exiting` arrives, so `data/logs/gui-exit.log` carries the webview side of the exit
+ * timeline next to the GUI's own lines. The returned stamp is the one written to the log.
+ */
+export const noteExitVisible = () => invoke<string>("note_exit_visible");
 
 export const probeExitIps = (force: boolean) => invoke<ProbeDto>("probe_exit_ips", { force });
 export const cachedExitIps = () => invoke<ProbeDto | null>("cached_exit_ips");

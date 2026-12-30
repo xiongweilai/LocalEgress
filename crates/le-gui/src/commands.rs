@@ -953,9 +953,32 @@ pub fn hide_window(app: AppHandle) {
     }
 }
 
+/// Quit from inside the window goes through the same path as the tray: raise, draw the overlay, release,
+/// restore the proxy, only then leave. `app.exit(0)` here was a second, silent exit that skipped the animation
+/// and — worse — skipped the tunnel hand-back the v5.1 exit path exists for.
 #[tauri::command]
 pub fn quit_app(app: AppHandle) {
-    app.exit(0);
+    crate::quit(&app);
+}
+
+/// Called by the webview the instant it receives `app-exiting`. It exists for one reason: the overlay is a
+/// promise to the user, and the only proof the promise was kept is this line landing next to the GUI's own
+/// `quit:` lines in `data/logs/gui-exit.log`. Returns the stamp it wrote, so the frontend can log the same
+/// value while developing against a window that is closing anyway.
+#[tauri::command]
+pub fn note_exit_visible(state: State<'_, AppState>) -> String {
+    let stamp = le_core::local_stamp();
+    let dir = state.paths.logs_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("gui-exit.log"))
+    {
+        use std::io::Write;
+        let _ = writeln!(file, "{stamp}  webview: app-exiting received, overlay on screen");
+    }
+    stamp
 }
 
 // ---------------------------------------------------------------------------

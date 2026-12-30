@@ -160,11 +160,52 @@ fn show_main(app: &tauri::AppHandle) {
     }
 }
 
+/// Like [`show_main`], but also raised above other windows. A Quit arrives from the tray while the window is
+/// hidden, and a window that is merely shown again can stay behind the browser the user was looking at — which
+/// is one of the two reasons the 3-second overlay was never actually seen.
+fn show_above(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_always_on_top(true);
+        let _ = window.set_focus();
+    }
+}
+
+/// Append one line to `data/logs/gui-exit.log`. The overlay is only trustworthy if the two sides of it can be
+/// compared afterwards, so the GUI writes when it asks for the overlay and when it finally leaves, and the
+/// webview writes the moment it receives the event (`note_exit_visible`). A failure here is not worth blocking
+/// a quit over, but it is not worth hiding either.
+fn exit_log(paths: &le_core::AppPaths, line: &str) {
+    use std::io::Write;
+    let dir = paths.logs_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("gui-exit.log"))
+    {
+        let _ = writeln!(file, "{}  {line}", le_core::local_stamp());
+    }
+}
+
 static EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// How long a quitting window waits for the service to report `standby`. The animation is 3 s, so this is a
 /// ceiling on a slow release rather than a second wait stacked on top of it.
 const EXIT_RELEASE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Minimum time the overlay stays on screen, counted from the moment Quit was pressed (i.e. from before the
+/// release work starts), so a fast release cannot make it flash and a slow one cannot skip it: the release
+/// happens *behind* a visible overlay instead of eating the animation's budget.
+const EXIT_OVERLAY_MIN: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// An extra beat on the final "handed back, leaving now" line, so the last sentence can be read.
+const EXIT_OVERLAY_READ: std::time::Duration = std::time::Duration::from_millis(900);
+
+/// Time handed to the webview to paint the overlay before the release work begins. The work runs on its own
+/// thread, but a 0 ms start still races the first frame on a cold window.
+const EXIT_FIRST_PAINT: std::time::Duration = std::time::Duration::from_millis(350);
 
 /// The takeover phase the service last published, or `None` when `status.json` is absent or unreadable.
 fn takeover_phase(paths: &le_core::AppPaths) -> Option<le_core::takeover::TakeoverState> {
@@ -188,26 +229,36 @@ fn wait_for_release(paths: &le_core::AppPaths, budget: std::time::Duration) -> b
     }
 }
 
-/// Really exit: show the window with a 3-second loading animation, hand the tunnel back, restore the user's
-/// loopback system proxy if it is still alive and LocalEgress was the one that disabled it, then destroy the
-/// tray/window and exit.
+/// Really exit: raise the window with a 3-second loading overlay, hand the tunnel back behind it, restore the
+/// user's loopback system proxy if it is still alive and LocalEgress was the one that disabled it, then destroy
+/// the tray/window and exit.
 ///
 /// v5.1 P0: quitting **is** a request to leave the machine clean. 5.0 exited with the service still carrying
 /// a tunnel, so the Wintun node outlived the window and the machine was left with a default route nothing
 /// served — "only the internet, no LAN". A real Quit now writes the same one-shot release the button writes,
 /// waits (bounded) for `standby`, and only then restores the proxy and exits. Closing the window still only
 /// hides it; nothing here runs unless the user picked Quit.
-fn quit(app: &tauri::AppHandle) {
+///
+/// v5.1.0 (visible exit): three things kept this overlay off the screen. The window was shown but not raised,
+/// the animation's 3 s ran on the same clock as the release (a 5 s release timeout destroyed the window with
+/// the overlay never painted), and — the fatal one — the webview was never granted `core:event:default`, so
+/// `listen("app-exiting")` rejected and no handler existed at all. Now the window is raised, the event goes
+/// out before any work starts, the minimum hold is counted from the press rather than from the release, and
+/// both sides stamp `data/logs/gui-exit.log` so the next person can see what actually happened.
+pub(crate) fn quit(app: &tauri::AppHandle) {
     use tauri::Emitter;
     if EXITING.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
-    show_main(app);
+    let paths = app.state::<AppState>().paths.clone();
+    show_above(app);
+    let visible_from = std::time::Instant::now();
+    exit_log(&paths, "quit: window raised, app-exiting emitted");
     let _ = app.emit("app-exiting", serde_json::json!({ "delayMs": 3000 }));
     let handle = app.clone();
-    let paths = app.state::<AppState>().paths.clone();
     std::thread::spawn(move || {
-        let started = std::time::Instant::now();
+        // Paint first, release second: the overlay has to be on screen before the work that can take seconds.
+        std::thread::sleep(EXIT_FIRST_PAINT);
         // Only a live tunnel needs handing back; on standby the service has nothing to release and asking
         // would only add a release step to the history for nothing.
         if matches!(
@@ -215,20 +266,33 @@ fn quit(app: &tauri::AppHandle) {
             Some(le_core::takeover::TakeoverState::TakenOver | le_core::takeover::TakeoverState::Entering)
         ) {
             let _ = handle.emit("app-exiting-status", serde_json::json!({ "stage": "releasing" }));
+            exit_log(&paths, "quit: release requested");
             let released = commands::request_release_for_exit(&paths).is_ok()
                 && wait_for_release(&paths, EXIT_RELEASE_TIMEOUT);
             let stage = if released { "released" } else { "release-timeout" };
+            exit_log(&paths, &format!("quit: release {stage}"));
             let _ = handle.emit("app-exiting-status", serde_json::json!({ "stage": stage }));
         }
         let restored = sys_proxy::restore_if_alive(&paths).ok().flatten();
+        exit_log(
+            &paths,
+            &format!("quit: proxy {}", restored.as_deref().unwrap_or("nothing-to-restore")),
+        );
         let _ = handle.emit(
             "app-exiting-status",
             serde_json::json!({ "stage": "done", "restoredEndpoint": restored }),
         );
-        let target = std::time::Duration::from_secs(3);
-        if let Some(remaining) = target.checked_sub(started.elapsed()) {
-            std::thread::sleep(remaining);
+        // The hold is measured from the press, not from here, so the 3 s is guaranteed *visible* time and a
+        // slow release only ever extends it. The read beat is added on top of the guarantee.
+        let shown = visible_from.elapsed();
+        if shown < EXIT_OVERLAY_MIN {
+            std::thread::sleep(EXIT_OVERLAY_MIN - shown);
         }
+        std::thread::sleep(EXIT_OVERLAY_READ);
+        exit_log(
+            &paths,
+            &format!("quit: overlay held {} ms, exiting", visible_from.elapsed().as_millis()),
+        );
         let finish = handle.clone();
         let _ = handle.run_on_main_thread(move || {
             if let Some(tray) = finish.tray_by_id("main") {
@@ -291,6 +355,7 @@ fn main() {
             commands::open_root,
             commands::copy_text,
             commands::hide_window,
+            commands::note_exit_visible,
             commands::quit_app,
         ])
         .setup(move |app| {

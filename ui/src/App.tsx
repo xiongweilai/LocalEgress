@@ -179,6 +179,9 @@ export default function App() {
       setFeedback({ tone: "ok", text: t("proxy.restored", { endpoint: event.payload.endpoint }) });
     }).then((fn) => unlisteners.push(fn));
     void listen<{ delayMs: number }>("app-exiting", (event) => {
+      // The quit path raises the window and paints this overlay *before* it hands the tunnel back; this line
+      // goes to `data/logs/gui-exit.log` so the overlay's presence is provable afterwards instead of assumed.
+      void ipc.noteExitVisible().catch(() => {});
       // A quit releases the tunnel on its own: the confirmation window must not fire a second release.
       setConfirmWindow(null);
       const secs = Math.max(1, Math.ceil((event.payload?.delayMs ?? 3000) / 1000));
@@ -190,7 +193,14 @@ export default function App() {
       countdown = window.setInterval(() => {
         setExitSeconds((prev) => (prev > 1 ? prev - 1 : 0));
       }, 1000);
-    }).then((fn) => unlisteners.push(fn));
+    })
+      .then((fn) => unlisteners.push(fn))
+      .catch((error: unknown) => {
+        // `listen` is a `plugin:event|listen` call: a missing `core:event:default` makes it reject and the
+        // handler above never runs. That silent rejection is what once hid the whole exit overlay, so it gets
+        // said out loud rather than swallowed.
+        console.error("listen(app-exiting) failed:", ipc.errorText(error));
+      });
     void listen<{ stage?: string; restoredEndpoint: string | null }>("app-exiting-status", (event) => {
       const stage = event.payload?.stage;
       if (stage) setExitStage(stage as typeof exitStage);
@@ -705,11 +715,15 @@ export default function App() {
       </main>
       {exiting ? (
         <div
-          className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-sheet/90 backdrop-blur-sm"
+          // `bg-sheet/90` compiled to nothing — `sheet` is a bare `var(--bg)`, so Tailwind cannot apply an
+          // opacity to it and silently drops the utility. A quit needs a backdrop that cannot disappear, so
+          // the dark wash is an explicit colour and the card sits on top of it.
+          className="fixed inset-0 z-[999] flex flex-col items-center justify-center backdrop-blur-sm"
+          style={{ backgroundColor: "rgba(12, 12, 14, 0.62)" }}
           role="status"
           aria-live="polite"
         >
-          <div className="flex flex-col items-center gap-3 rounded-2xl border border-ink/10 bg-white px-8 py-6 text-center shadow-sm">
+          <div className="flex flex-col items-center gap-3 rounded-2xl border border-ink/10 bg-white px-8 py-6 text-center shadow-lg">
             <Spinner size={22} />
             <div className="text-[14px] font-medium text-ink">{t("exit.title")}</div>
             <div className="text-[12px] text-muted">
@@ -719,11 +733,11 @@ export default function App() {
                   ? t("exit.released")
                   : exitStage === "release-timeout"
                     ? t("exit.releaseTimeout")
-                    : exitRestored === undefined
-                      ? t("exit.checking")
-                      : exitRestored
-                        ? t("exit.restored", { endpoint: exitRestored })
-                        : t("exit.none")}
+                    : exitStage === "done"
+                      ? exitRestored
+                        ? t("exit.doneRestored", { endpoint: exitRestored })
+                        : t("exit.done")
+                      : t("exit.checking")}
             </div>
             <div className="text-[11px] tabular-nums text-faint">
               {t("exit.countdown", { s: exitSeconds })}

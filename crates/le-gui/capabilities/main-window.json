@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main-window",
-  "description": "Only window dragging is granted to the webview. Every read and the two actions go through Rust commands; no plugin command is exposed.",
+  "description": "Window dragging plus the event API. `core:event:default` is not optional here: every `listen()` in the UI (app-exiting, the proxy toasts) is a `plugin:event|listen` call, and without the grant that promise rejects and the handler never runs — which is exactly why the Quit overlay never reached the screen.",
   "windows": ["main"],
-  "permissions": ["core:window:allow-start-dragging"]
+  "permissions": ["core:window:allow-start-dragging", "core:event:default"]
 }

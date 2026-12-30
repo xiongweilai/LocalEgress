@@ -2,6 +2,64 @@
 
 The Rust + Tauri line. The legacy C# 1.1.7 client lives on the `legacy-csharp` branch and is not listed here.
 
+## 5.1.0 — 2026-12-30
+
+**The exit batch: quitting leaves nothing behind, DNS goes out over the proxy instead of the carrier, a v4-only
+tunnel stops swallowing every AAAA, and the window that says goodbye is actually on screen.**
+
+### Fixed — quitting leaves the machine as it found it
+
+- **Quit hands the tunnel back before it leaves.** `quit()` (tray *and* the in-window quit, which used to call
+  `app.exit(0)` straight away) writes the same one-shot release the button writes, waits — bounded at 5 s — for
+  `standby`, and only then restores a still-live loopback system proxy and exits. 5.0 exited with the service
+  still carrying the tunnel, so `LocalEgress-TUN` outlived the window with a default route nothing served:
+  "internet only, no LAN".
+- **`stop()` cleans up too**: `remove_stale_adapter_detailed`, `flush_dns_cache` (it had no caller at all),
+  `adapter=false`, phase back to `standby`, live samples cleared for standby.
+- **The exit overlay is drawn before the work.** The window is un-minimised, shown, raised above other windows
+  and focused; `app-exiting` is emitted before any release work starts; the 3 s minimum is counted from the
+  press rather than from the release, so a slow release extends it instead of eating it. The real reason the
+  animation was never visible is simpler and worse: the capability granted only `core:window:allow-start-dragging`,
+  so every `listen()` — `plugin:event|listen` — was **denied**, its promise rejected, and the handler that sets
+  `exiting` never ran. `core:event:default` is now granted, the overlay's backdrop is an explicit colour
+  (`bg-sheet/90` was silently dropped, because `sheet` is a bare `var(--bg)` Tailwind cannot apply opacity to),
+  and `data/logs/gui-exit.log` carries the GUI's lines next to the webview's `app-exiting received` line.
+
+### Fixed — DNS
+
+- **Foreign resolvers are DoH over the proxy**: `https://1.1.1.1/dns-query#PROXY`, `https://8.8.8.8/dns-query#PROXY`
+  with `respect-rules: true`, so resolver traffic rides the same rules as the answers it returns.
+- **Domestic upstreams can no longer be pushed into the proxy**: `223.5.5.5` and `119.29.29.29` are pinned
+  `IP-CIDR,…,/32,DIRECT,no-resolve` ahead of the geo rules, which also means a missing `country.mmdb`
+  (with its `GEOIP,CN` hole) cannot send them to `MATCH,PROXY`.
+- **A leftover `UDP 443 REJECT` no longer kills a domestic app's QUIC**: it now sits after the user's
+  `PROCESS-NAME,…,DIRECT` rules (`PROCESS-NAME,Doubao.exe,DIRECT` before it), and before `GEOSITE/GEOIP`.
+- **SMHNR (Smart Multi-Homed Name Resolution) is suppressed for the duration of a takeover.** The prior state
+  is persisted to `data/smhnr-backup.json` first, `DisableSmartNameResolution=1` is written under
+  `HKLM\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient`, and release, rollback, stop and the boot sweep
+  restore it symmetrically — deleted when it never existed, a foreign `1` never overwritten. A failure is a log
+  line, never a blocked takeover. Real machine, one takeover round trip:
+  `19:57:03 smhnr action=suppress result=sealed by=gui` → `19:59:32 smhnr action=restore result=deleted`.
+
+### Fixed — a v4-only tunnel is no longer an IPv6 black hole
+
+- `ipv6: false` no longer writes `"::/0"` into `tun.route-address`, and no longer writes `tun.gateway-v6` or
+  `dns.fake-ip-range6`. Before this, AAAA answers were swallowed by a tunnel the machine had no IPv6 egress for:
+  1488 `os error 10022` lines in 11 minutes and every dual-stack domestic site timing out at 8 s, while proxy
+  sites stayed green because they resolve and connect at the far end. The fork translation layer and the mihomo
+  renderer both assert the invariant in `check()`, in both directions.
+
+### Changed — checks that name the next step
+
+- **30 s confirmation bar** after a takeover lands: keep it, release now, or let it release itself and restore
+  the proxy — with a UI state machine, cancellation on a manual release, and unit tests for the countdown.
+- **p7** reports `foreign-fake-ip` with the sample (`claude.ai=198.18.0.25`) when another TUN's fake-IP pool
+  answers, instead of a generic leak.
+- **A competing TUN** (`rival-tun`) is a row on the check table, and every `untested` / `leak` row carries a
+  one-line next step ("stop the other tool's TUN mode and keep only its 11808 port").
+- **The first beat of a fresh service** publishes `takeover.phase: "standby"` explicitly, instead of an empty
+  string that the stop path read as "already fine".
+
 ## 5.0.0 — 2026-12-30
 
 **State governance closeout: the TUN name follows the core that runs, the takeover moment gets a real first
