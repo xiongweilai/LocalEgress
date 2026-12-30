@@ -187,7 +187,7 @@ export function Checks({
             })}
           </span>
         </div>
-        <div className="mt-1">
+        <div className="mt-1 grid gap-x-7 gap-y-1 sm:grid-cols-2">
         {checks.map((check) => {
           // T2.2: while the audit stands by, "no controller / no core / no TUN" are what the design says, not
           // faults — the row keeps its place, its detail and its tone only when the machine really failed.

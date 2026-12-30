@@ -25,7 +25,7 @@ type UpstreamActions = Parameters<typeof Upstream>[0]["actions"];
  * the five tools behind it are the same components the 5.x build ran, minus the third navigation layer
  * that used to wrap them. `导出与日志` is three plain tool cards, not a subpage.
  */
-export type SystemTab = "basics" | "upstream" | "adapters" | "core" | "quality" | "tools";
+export type SystemTab = "basics" | "upstream" | "adapters" | "core";
 
 export function SystemZone({
   config,
@@ -79,8 +79,6 @@ export function SystemZone({
     { id: "upstream", label: t("zone.sub.upstream") },
     { id: "adapters", label: t("zone.sub.adapters") },
     { id: "core", label: t("zone.nav.core") },
-    { id: "quality", label: t("zone.sub.quality") },
-    { id: "tools", label: t("zone.tools.title") },
   ];
 
   return (
@@ -114,23 +112,24 @@ export function SystemZone({
         ) : null}
         {systemTab === "adapters" ? <Adapters data={adapters} error={adaptersError} /> : null}
         {systemTab === "core" ? (
-          <CoreManagement
-            snapshot={snapshot}
-            coreInfo={coreInfo}
-            onSwitchCore={onSwitchCore}
-            switching={coreBusy}
-          />
-        ) : null}
-        {systemTab === "quality" ? <Quality data={quality} error={qualityError} /> : null}
-        {systemTab === "tools" ? (
-          <ExportTools
-            diag={diag}
-            diagError={diagError}
-            onExport={onExport}
-            exporting={exporting}
-            onOpenRoot={onOpenRoot}
-            rootLabel={snapshot?.root ?? ""}
-          />
+          <div className="grid gap-3">
+            <CoreManagement
+              snapshot={snapshot}
+              coreInfo={coreInfo}
+              onSwitchCore={onSwitchCore}
+              switching={coreBusy}
+            />
+            {/* 核心与日志: the quality curve and the three export/log tools live beside the core, not in a subpage. */}
+            <Quality data={quality} error={qualityError} />
+            <ExportTools
+              diag={diag}
+              diagError={diagError}
+              onExport={onExport}
+              exporting={exporting}
+              onOpenRoot={onOpenRoot}
+              rootLabel={snapshot?.root ?? ""}
+            />
+          </div>
         ) : null}
       </div>
     </div>

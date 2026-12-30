@@ -222,6 +222,7 @@ export function SettingsZone({ config, actions }: { config: ConfigDto | null; ac
       <section className="card mb-5">
 
         {recheckNote ? <div className="px-2 pb-2 text-[11.5px] text-ok">{recheckNote}</div> : null}
+        <div className="grid gap-5 sm:grid-cols-2">
         <div className="set-group">
           <SectionLabel>{t("set.language")}</SectionLabel>
           <Segmented
@@ -235,6 +236,27 @@ export function SettingsZone({ config, actions }: { config: ConfigDto | null; ac
         </div>
 
         <div className="set-group">
+          <SectionLabel>{t("set.startup")}</SectionLabel>
+          <div className="kv-row mt-1">
+            <div className="min-w-0">
+              <div className="text-[12.5px] text-ink">{t("set.autostart")}</div>
+              <div className="text-[11px] text-faint">{t("set.autostartNote")}</div>
+            </div>
+            <div className="flex shrink-0 items-center gap-2 pt-1">
+              {autostart === null ? <span className="text-[11px] text-faint">{t("set.reading")}</span> : null}
+              <Toggle
+                checked={autostart ?? false}
+                onChange={(next) => void onToggleAutostart(next)}
+                disabled={autostart === null || autostartBusy}
+                label={t("set.autostart")}
+              />
+            </div>
+          </div>
+          {autostartNote ? <div className="mt-1 text-[11px] leading-5 text-faint">{autostartNote}</div> : null}
+        </div>
+        </div>
+
+        <div className="set-group mb-0">
           <SectionLabel>{t("set.systemProxy")}</SectionLabel>
           <div className="mt-1 flex flex-wrap items-center gap-3">
             <Segmented
@@ -260,31 +282,10 @@ export function SettingsZone({ config, actions }: { config: ConfigDto | null; ac
             />
           </div>
         </div>
-
-        <div className="set-group mb-0">
-          <SectionLabel>{t("set.startup")}</SectionLabel>
-          <div className="kv-row mt-1">
-            <div className="min-w-0">
-              <div className="text-[12.5px] text-ink">{t("set.autostart")}</div>
-              <div className="text-[11px] text-faint">{t("set.autostartNote")}</div>
-            </div>
-            <div className="flex shrink-0 items-center gap-2 pt-1">
-              {autostart === null ? <span className="text-[11px] text-faint">{t("set.reading")}</span> : null}
-              <Toggle
-                checked={autostart ?? false}
-                onChange={(next) => void onToggleAutostart(next)}
-                disabled={autostart === null || autostartBusy}
-                label={t("set.autostart")}
-              />
-            </div>
-          </div>
-          {autostartNote ? <div className="mt-1 text-[11px] leading-5 text-faint">{autostartNote}</div> : null}
-        </div>
       </section>
 
       <section className="card mb-5">
         <SectionLabel>{t("set.agentCompat")}</SectionLabel>
-        <div className="mt-1 text-[11px] text-faint">{t("zone.settings.impact")}</div>
         <div className="mt-1">
           <Row
             title={t("set.agentCompatEnable")}
@@ -413,7 +414,7 @@ export function SettingsZone({ config, actions }: { config: ConfigDto | null; ac
               <div className="mt-1">
                 <Row
                   title={t("zone.settings.patchAuto")}
-                  note={`${t("zone.settings.patchAutoNote")} · ${t("zone.settings.impact")}: j4.1(p2) / j4.3(p6)`}
+                  note={t("zone.settings.patchAutoNote")}
                   checked={autoPatch}
                   disabled={!actions.ready}
                   onChange={(next) => {
@@ -430,7 +431,7 @@ export function SettingsZone({ config, actions }: { config: ConfigDto | null; ac
               <div className="mt-1">
                 <Row
                   title={t("zone.settings.auditEnable")}
-                  note={`${t("zone.settings.impact")}: p1–p7 / passed / passed-with-untested`}
+                  note={t("zone.settings.auditEnableNote")}
                   checked={auditEnabled}
                   disabled={!actions.ready}
                   onChange={(next) => {
@@ -439,7 +440,7 @@ export function SettingsZone({ config, actions }: { config: ConfigDto | null; ac
                   }}
                 />
                 <div className="mt-1 flex flex-wrap items-center gap-3 py-[3px]">
-                  <Field label={t("zone.settings.auditMaxAge")} hint="expired → 过期降级">
+                  <Field label={t("zone.settings.auditMaxAge")} hint={t("zone.settings.auditMaxAgeHint")}>
                     <input
                       value={auditMaxAge}
                       onChange={(event) => {
@@ -450,7 +451,7 @@ export function SettingsZone({ config, actions }: { config: ConfigDto | null; ac
                       inputMode="numeric"
                     />
                   </Field>
-                  <Field label={t("zone.settings.auditDebounce")} hint="debounce">
+                  <Field label={t("zone.settings.auditDebounce")} hint={t("zone.settings.auditDebounceHint")}>
                     <input
                       value={auditDebounce}
                       onChange={(event) => {

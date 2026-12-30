@@ -735,10 +735,15 @@ test("I1 strong-kill is never automatable: the policy switch covers j4.1/j4.3 on
   const settings = readFileSync(new URL("../views/SettingsZone.tsx", import.meta.url), "utf8");
   const i18n = readFileSync(new URL("./i18n.tsx", import.meta.url), "utf8");
   assert.ok(settings.includes("zone.settings.killAlwaysAsk"), "the no-auto sentence stays visible in settings");
-  assert.ok(i18n.includes('"zone.settings.killAlwaysAsk": "Strong-kill (j4.8) always asks first and has no auto switch."'));
-  assert.ok(i18n.includes('"zone.settings.killAlwaysAsk": "强杀（j4.8）永远先问，不提供自动开关。"'));
+  assert.ok(i18n.includes('"zone.settings.killAlwaysAsk": "Strong-kill always asks first; there is no auto switch for it."'));
+  assert.ok(i18n.includes('"zone.settings.killAlwaysAsk": "强杀永远先问，不提供自动开关。"'));
   const policy = settings.slice(settings.indexOf("zone.settings.patchPolicy"), settings.indexOf("zone.settings.checkTrigger"));
-  assert.ok(policy.includes("j4.1(p2) / j4.3(p6)"), "auto switch lists only j4.1 and j4.3");
+  // B3: the panel no longer prints j4.x codes; the auto switch still has to say what it automates.
+  assert.ok(policy.includes("zone.settings.patchAutoNote"), "auto switch keeps its one-line explanation");
+  assert.ok(
+    i18n.includes('"zone.settings.patchAutoNote": "Whether a detected leak may take over on its own."'),
+    "auto switch still describes leak takeover",
+  );
   assert.ok(!/j4\.8|kill/i.test(policy.replace(/zone\.settings\.killAlwaysAsk/g, "")), "no auto switch for j4.8");
   assert.ok(settings.includes("const [autoPatch, setAutoPatch] = useState(false)"), "auto-patch switch exists for j4.1/j4.3 only");
 });

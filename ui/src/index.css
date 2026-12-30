@@ -4,44 +4,53 @@
 
 /* ============================== design tokens ============================== */
 :root {
-  --bg: #fafafb;
-  --ink: #18181b;
-  --body: #3f3f46;
-  --muted: #63636c;
+  /* v6.0 B3 — Cosmin solid palette. Every surface is opaque; nothing relies on a blurred backdrop. */
+  --bg: #f6f5f2;
+  --bg-2: #eceae4;
+  --ink: #14181f;
+  --body: #3a414d;
+  --muted: #5c6573;
   --faint: #8a8a93;
-  --card: rgba(255, 255, 255, 0.8);
-  --shadow: 0 18px 50px -14px rgba(24, 24, 27, 0.075), 0 4px 12px -2px rgba(24, 24, 27, 0.028);
-  --shadow-hover: 0 26px 60px -14px rgba(24, 24, 27, 0.115), 0 6px 16px -2px rgba(24, 24, 27, 0.04);
-  --ok: #10b981;
-  --blue: #3b82f6;
-  --warn: #f59e0b;
-  --bad: #ef4444;
+  --card: #ffffff;
+  --shadow: 0 1px 2px rgba(17, 19, 23, 0.04), 0 10px 26px -16px rgba(17, 19, 23, 0.12);
+  --shadow-hover: 0 1px 2px rgba(17, 19, 23, 0.05), 0 16px 34px -18px rgba(17, 19, 23, 0.18);
+  --ok: #12b886;
+  --blue: #1a73e8;
+  --warn: #f59f00;
+  --bad: #e5484d;
   --gold: #d4af37;
-  --clay: #d97757;
-  --clay-hover: #c6613f;
-  --clay-soft: rgba(217, 119, 87, 0.12);
+  --clay: #d96b43;
+  --clay-hover: #eb7e56;
+  --clay-soft: rgba(217, 107, 67, 0.12);
   --on-clay: #ffffff;
   --ice: #7ab6e8;
-  --nav-bg: rgba(255, 255, 255, 0.86);
-  --row-hover: #f3f4f6;
-  --backdrop: rgba(24, 24, 27, 0.18);
-  --stroke: #e5e7eb;
+  --nav-bg: #ffffff;
+  --row-hover: #f7f6f3;
+  --backdrop: rgba(17, 19, 23, 0.18);
+  --stroke: rgba(17, 19, 23, 0.08);
 }
 
 html[data-theme="dark"] {
-  --bg: #070709;
-  --ink: #fafafa;
-  --body: #d4d4d8;
-  --muted: #b6b6bf;
-  --faint: #8b8b93;
-  --card: rgba(22, 22, 26, 0.7);
-  --shadow: 0 18px 50px -14px rgba(0, 0, 0, 0.55), 0 4px 12px -2px rgba(0, 0, 0, 0.35);
-  --shadow-hover: 0 26px 60px -14px rgba(0, 0, 0, 0.6), 0 6px 16px -2px rgba(0, 0, 0, 0.4);
-  --nav-bg: rgba(20, 20, 24, 0.86);
-  --row-hover: rgba(250, 250, 250, 0.06);
-  --backdrop: rgba(0, 0, 0, 0.42);
-  --stroke: #26262c;
-  --clay-soft: rgba(217, 119, 87, 0.18);
+  --bg: #111317;
+  --bg-2: #171a21;
+  --ink: #f2f4f8;
+  --body: #c3c9d4;
+  --muted: #98a2b3;
+  --faint: #7f8798;
+  --card: #1a1e26;
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 12px 28px -18px rgba(0, 0, 0, 0.6);
+  --shadow-hover: 0 1px 2px rgba(0, 0, 0, 0.45), 0 18px 36px -18px rgba(0, 0, 0, 0.7);
+  --ok: #12b886;
+  --blue: #4dabf7;
+  --warn: #f59f00;
+  --bad: #e5484d;
+  --clay: #eb7e56;
+  --clay-hover: #f08f6b;
+  --nav-bg: #1a1e26;
+  --row-hover: #20252f;
+  --backdrop: rgba(0, 0, 0, 0.5);
+  --stroke: rgba(255, 255, 255, 0.08);
+  --clay-soft: rgba(235, 126, 86, 0.18);
 }
 
 /* ---- dark theme: buttons drop the Clay orange, gray text on black ---- */
@@ -255,11 +264,11 @@ html[data-theme="dark"] .toggle-on {
     }
   }
 
-  /* Frosted card, matching the preview surface. */
+  /* Solid card: one hairline border, one soft shadow, no backdrop blur (v6.0 B3). */
   .card {
     background: var(--card);
-    backdrop-filter: blur(10px);
-    border-radius: 20px;
+    border: 1px solid var(--stroke);
+    border-radius: 18px;
     box-shadow: var(--shadow);
     padding: 22px;
     transition: box-shadow 0.34s ease, transform 0.34s cubic-bezier(0.22, 1, 0.36, 1);
@@ -339,281 +348,10 @@ html[data-theme="dark"] .toggle-on {
     transform: translateX(6px);
   }
 
-  /* ============================== status capsule ============================== */
-  /*
-   * Method A: a static capsule whose outline never rotates. A huge square conic
-   * disc sits behind the opaque core and rotates inside the clipped 2px edge.
-   */
-  .gilded-btn {
-    position: relative;
-    display: inline-flex;
-    padding: 2px;
-    border-radius: 9999px;
-    overflow: hidden;
-  }
-  .gilded-btn::before {
-    content: "";
-    position: absolute;
-    left: 50%;
-    top: 50%;
-    width: 240%;
-    aspect-ratio: 1 / 1;
-    background: conic-gradient(
-      from 0deg,
-      rgba(212, 175, 55, 0.12) 0deg,
-      rgba(212, 175, 55, 0.35) 60deg,
-      #f7e39c 115deg,
-      #fff9e2 150deg,
-      #d4af37 190deg,
-      #9f7512 245deg,
-      rgba(212, 175, 55, 0.12) 360deg
-    );
-    transform: translate(-50%, -50%) rotate(0deg);
-    animation: goldSpin 9s linear infinite;
-  }
-  @keyframes goldSpin {
-    to {
-      transform: translate(-50%, -50%) rotate(360deg);
-    }
-  }
-  .gilded-core {
-    position: relative;
-    z-index: 1;
-    display: flex;
-    align-items: center;
-    gap: 14px;
-    height: 64px;
-    padding: 0 56px;
-    border-radius: 9999px;
-    background: var(--card);
-    backdrop-filter: blur(10px);
-    color: var(--ink);
-    font-size: 22px;
-    font-weight: 600;
-    letter-spacing: 0.16em;
-    transition: background 0.25s ease, color 0.25s ease;
-  }
-  .gilded-core .rdot {
-    width: 9px;
-    height: 9px;
-    border-radius: 50%;
-    background: var(--gold);
-  }
-
-  /* Paused: iced light-blue box, ice-blue text, frost edge + drifting snow. */
-  .gilded-btn.paused::before {
-    animation: none;
-    opacity: 0.9;
-    background: conic-gradient(
-      from 0deg,
-      rgba(168, 216, 235, 0.16) 0deg,
-      rgba(255, 255, 255, 0.9) 60deg,
-      #dceff7 115deg,
-      #ffffff 150deg,
-      #a8d8eb 190deg,
-      #bfe3f2 245deg,
-      rgba(168, 216, 235, 0.16) 360deg
-    );
-  }
-  .gilded-btn.paused .gilded-core {
-    background: #e6f2fb;
-    color: #3e7fb8;
-  }
-  .gilded-btn.paused .rdot {
-    background: var(--ice);
-  }
-  html[data-theme="dark"] .gilded-btn.paused .gilded-core {
-    background: rgba(122, 182, 232, 0.16);
-    color: #9ccbef;
-  }
-  html[data-theme="dark"] .frost-snow span {
-    color: #c8e6f5;
-  }
-
-  /* Idle / down: neutral gray capsule, no gold spin. Stopped service, missing snapshot, or a controller
-     that is not answering all land here — the capsule must never read as "connected". */
-  .gilded-btn.idle::before {
-    animation: none;
-    opacity: 0.7;
-    background: conic-gradient(
-      from 0deg,
-      rgba(113, 113, 122, 0.1) 0deg,
-      rgba(161, 161, 170, 0.28) 60deg,
-      rgba(228, 228, 231, 0.9) 115deg,
-      rgba(161, 161, 170, 0.28) 245deg,
-      rgba(113, 113, 122, 0.1) 360deg
-    );
-  }
-  .gilded-btn.idle .gilded-core {
-    background: var(--card);
-    color: var(--muted);
-  }
-  .gilded-btn.idle .rdot {
-    background: var(--faint);
-  }
-  .gilded-btn.idle .rdot {
-    background: var(--faint);
-  }
-
-  /* G5 five-state capsule: only `zone-safe` keeps the gold ring. Every other state turns the spin
-     off and colours the core from the same semantic tokens the rest of the interface uses. */
-  .gilded-btn.zone-partial::before,
-  .gilded-btn.zone-checking::before,
-  .gilded-btn.zone-leak::before,
-  .gilded-btn.zone-down::before,
-  .gilded-btn.zone-unknown::before {
-    animation: none;
-    opacity: 0.75;
-  }
-  .gilded-btn.zone-partial::before {
-    background: conic-gradient(from 0deg, rgba(245, 158, 11, 0.15), rgba(245, 158, 11, 0.75), rgba(245, 158, 11, 0.15));
-  }
-  .gilded-btn.zone-checking::before {
-    background: conic-gradient(from 0deg, rgba(59, 130, 246, 0.15), rgba(59, 130, 246, 0.7), rgba(59, 130, 246, 0.15));
-  }
-  .gilded-btn.zone-leak::before,
-  .gilded-btn.zone-down::before {
-    background: conic-gradient(from 0deg, rgba(239, 68, 68, 0.15), rgba(239, 68, 68, 0.75), rgba(239, 68, 68, 0.15));
-  }
-  .gilded-btn.zone-unknown::before {
-    background: conic-gradient(from 0deg, rgba(113, 113, 122, 0.1), rgba(161, 161, 170, 0.45), rgba(113, 113, 122, 0.1));
-  }
-  .gilded-btn.zone-partial .gilded-core { color: var(--warn); }
-  .gilded-btn.zone-checking .gilded-core { color: var(--blue); }
-  .gilded-btn.zone-leak .gilded-core,
-  .gilded-btn.zone-down .gilded-core { color: var(--bad); }
-  .gilded-btn.zone-unknown .gilded-core { color: var(--muted); }
-  .gilded-btn.zone-partial .rdot { background: var(--warn); }
-  .gilded-btn.zone-checking .rdot { background: var(--blue); }
-  .gilded-btn.zone-leak .rdot,
-  .gilded-btn.zone-down .rdot { background: var(--bad); }
-  .gilded-btn.zone-unknown .rdot { background: var(--faint); }
-
-  /* Five-zone nav: the reserved chips must read as reserved, not as clickable destinations. */
-  .zone-nav-chip[disabled] { cursor: default; }
-
-  .frost-snow {
-    position: absolute;
-    inset: -22px;
-    pointer-events: none;
-    opacity: 0;
-    transition: opacity 0.25s ease;
-  }
-  .gilded-btn.paused ~ .frost-snow {
-    opacity: 1;
-  }
-  .frost-snow span {
-    position: absolute;
-    font-size: 15px;
-    line-height: 1;
-    color: #5e9fcf;
-    opacity: 0;
-    animation: snowFloat 4s ease-in-out infinite;
-  }
-  .frost-snow .f1 {
-    left: 4%;
-    top: 32%;
-    animation-delay: 0s;
-  }
-  .frost-snow .f2 {
-    left: 16%;
-    top: 8%;
-    animation-delay: 0.7s;
-  }
-  .frost-snow .f3 {
-    right: 12%;
-    top: 20%;
-    animation-delay: 1.3s;
-  }
-  .frost-snow .f4 {
-    right: 4%;
-    top: 42%;
-    animation-delay: 1.9s;
-  }
-  .frost-snow .f5 {
-    left: 36%;
-    top: -6%;
-    animation-delay: 2.4s;
-  }
-  .frost-snow .f6 {
-    right: 28%;
-    top: -8%;
-    animation-delay: 1s;
-  }
-  @keyframes snowFloat {
-    0% {
-      transform: translateY(8px) rotate(0deg);
-      opacity: 0;
-    }
-    25% {
-      opacity: 0.95;
-    }
-    100% {
-      transform: translateY(-12px) rotate(30deg);
-      opacity: 0;
-    }
-  }
 }
 
-/* Ambient layers: canvas plus soft breathing glows behind the shell. */
-#bg-canvas {
-  position: fixed;
-  inset: 0;
-  z-index: 0;
-  pointer-events: none;
-}
-.ambient-glow {
-  position: fixed;
-  inset: 0;
-  z-index: 0;
-  pointer-events: none;
-  overflow: hidden;
-  filter: blur(6px);
-}
-.ambient-glow i {
-  position: absolute;
-  border-radius: 50%;
-  opacity: 0.5;
-  animation: breathe 28s ease-in-out infinite alternate;
-}
-.ambient-glow i:nth-child(1) {
-  width: 52vw;
-  height: 52vw;
-  left: -14vw;
-  top: -18vw;
-  background: radial-gradient(circle, rgba(212, 175, 55, 0.1), transparent 62%);
-}
-.ambient-glow i:nth-child(2) {
-  width: 46vw;
-  height: 46vw;
-  right: -16vw;
-  top: 8vw;
-  background: radial-gradient(circle, rgba(59, 130, 246, 0.1), transparent 60%);
-  animation-delay: -9s;
-}
-.ambient-glow i:nth-child(3) {
-  width: 40vw;
-  height: 40vw;
-  left: 22vw;
-  bottom: -20vw;
-  background: radial-gradient(circle, rgba(16, 185, 129, 0.09), transparent 60%);
-  animation-delay: -18s;
-}
-@keyframes breathe {
-  0% {
-    transform: translate3d(0, 0, 0) scale(1);
-  }
-  100% {
-    transform: translate3d(4vw, 3vw, 0) scale(1.12);
-  }
-}
 
 @media (prefers-reduced-motion: reduce) {
-  .gilded-btn::before,
-  .frost-snow span,
-  .ambient-glow i {
-    animation: none;
-  }
   .row:hover,
   .card:hover {
     transform: none;

@@ -5,6 +5,8 @@ import { useI18n } from "../lib/i18n";
 import { useTheme } from "../lib/theme";
 import type { ThemePref } from "../lib/theme";
 import { IconButton } from "./Primitives";
+import { FluidOrb } from "./FluidOrb";
+import type { OrbTone } from "./FluidOrb";
 
 /**
  * Dragging a borderless window.
@@ -31,9 +33,14 @@ const THEME_OPTIONS: { id: ThemePref; labelKey: "theme.light" | "theme.dark" | "
 export function TitleBar({
   subtitle,
   version,
+  orbTone = "idle",
+  orbBusy = false,
 }: {
   subtitle: string;
   version: string | null;
+  /** v6.0 B3: the mark reports the machine itself — mint carried, rose conflict, grey standby. */
+  orbTone?: OrbTone;
+  orbBusy?: boolean;
 }) {
   const { t } = useI18n();
   const { theme, setTheme } = useTheme();
@@ -45,18 +52,7 @@ export function TitleBar({
       className="flex h-[52px] w-full shrink-0 select-none items-center justify-between pl-4 pr-1.5"
     >
       <div className="flex min-w-0 items-center gap-2.5">
-        <div
-          className="flex h-[28px] shrink-0 items-center gap-1.5 rounded-full px-3 text-[12px] font-bold"
-          style={{ background: "var(--ink)", color: "var(--bg)" }}
-        >
-          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden>
-            <path
-              d="M9.5 1.5L4.5 8.5h3L6 14.5 11.5 7h-3l1-5.5z"
-              fill="currentColor"
-            />
-          </svg>
-          LE
-        </div>
+        <FluidOrb tone={orbTone} busy={orbBusy} />
         <div className="flex min-w-0 flex-col leading-tight">
           <div className="flex items-center gap-2">
             <span className="truncate text-[13px] font-semibold tracking-[0.01em]">LocalEgress</span>

@@ -13,6 +13,7 @@ import { useI18n } from "../lib/i18n";
 import { Dot, GhostButton, Tag } from "../components/Primitives";
 import { TakeoverControl } from "../components/TakeoverControl";
 import { LiveOverview } from "../components/LiveOverview";
+import { ProgressStage } from "../components/ProgressStage";
 
 /**
  * v6.0 总览 — a Bento dashboard, not a wall of framed rows.
@@ -118,8 +119,8 @@ export function StatusOverview({
   return (
     <div className="mx-auto max-w-[980px]">
       {/* ------------------------------------------------------------- row 1 */}
-      <section className="grid gap-3 lg:grid-cols-5">
-        <div className="atlas-glass flex flex-col p-6 lg:col-span-3">
+      <section className="grid grid-cols-1 gap-3 lg:grid-cols-12">
+        <div className="atlas-glass flex flex-col p-6 lg:col-span-7">
           <div className="flex items-center gap-2 text-[11px] tracking-[0.04em] text-faint">
             <Dot tone={headTone} size={6} />
             <span>{t("zone.nav.overview")}</span>
@@ -161,9 +162,20 @@ export function StatusOverview({
               onClick={onOpenLink}
               className="reveal text-[11.5px] text-faint underline-offset-2 hover:text-muted hover:underline"
             >
-              {t("zone.nav.link")}
+              {t("zone.nav.link")} →
             </button>
           </div>
+
+          {checking ? (
+            <div className="mt-4">
+              <ProgressStage
+                title={t("stage.check")}
+                detail={t("stage.checkDetail")}
+                tone="mint"
+                className="max-w-full"
+              />
+            </div>
+          ) : null}
 
           <div className="mt-auto pt-4 text-[11px] tabular-nums text-faint">
             {audit && audit.state.length > 0 ? t("zone.lastCheck") : t("zone.auditOff")}
@@ -172,7 +184,7 @@ export function StatusOverview({
           </div>
         </div>
 
-        <div className="grid gap-3 lg:col-span-2">
+        <div className="grid gap-3 lg:col-span-5">
           <section className="atlas-glass flex flex-col justify-between p-5">
             <div className="text-[10.5px] uppercase tracking-[0.08em] text-faint">{t("bento.exit")}</div>
             <div className="mt-2 truncate font-mono text-[20px] leading-none text-ink" title={report?.exitIp || ""}>

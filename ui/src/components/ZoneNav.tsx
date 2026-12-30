@@ -7,13 +7,13 @@ import type { MessageKey } from "../lib/i18n";
  * The five-zone layout of 5.x still buried connections, rules, upstream, adapters and the quality curve
  * inside a diagnostics subpage. This pass promotes every one of them to where a person would look for it:
  *
- *   1. 总览         — one glass card that answers "who runs the network / is it safe / what do I click".
+ *   1. 总览         — one solid card that answers "who runs the network / is it safe / what do I click".
  *   2. 连接与规则   — the live connection table and the rule editor, side by side.
  *   3. 检查与修复   — the seven-probe check table, the ten-row machine check and the repair center.
- *   4. 设置与系统   — settings on top, then upstream / adapters / core / quality / the full tool page.
+ *   4. 设置与系统   — settings on top, then upstream / adapters / core / quality / the export tools.
  *
- * The old `Diagnostics` subpage still exists, but as the *last* tab of 设置与系统 ("全部工具"), so no retired
- * capability got dropped while the maze stops being the only way in.
+ * Two levels at most: this bar plus, inside a zone, one row of small segment pills. The 5.x diagnostics
+ * subpage is gone — every capability it held has a single home in one of the four zones above.
  */
 export type ZoneId = "overview" | "link" | "repair" | "system";
 

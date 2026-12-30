@@ -7,7 +7,7 @@ import type { ZoneId } from "./components/ZoneNav";
 import { TitleBar } from "./components/TitleBar";
 import { AmbientCanvas } from "./components/AmbientCanvas";
 import { FeedbackBar } from "./components/FeedbackBar";
-import { Spinner } from "./components/Primitives";
+import { ProgressStage } from "./components/ProgressStage";
 import { TakeoverConfirmBar } from "./components/TakeoverConfirmBar";
 import {
   beginConfirm,
@@ -15,6 +15,7 @@ import {
   formatStamp,
   presetLabel,
   recoveryOutcome,
+  statusZoneState,
   takeoverJustLanded,
   type TakeoverConfirm,
 } from "./lib/derive";
@@ -563,6 +564,20 @@ export default function App() {
   }, [feedback]);
 
   const version = snapshot?.version ?? null;
+  // v6.0 B3: the title-bar orb reports the machine, not the page: mint = carried, rose = conflict/leak,
+  // grey = standby. It reads the same status.json the overview does, so the two can never disagree.
+  const orbZone = statusZoneState(snapshot?.status ?? null);
+  const orbTone: "safe" | "bad" | "idle" =
+    orbZone.key === "leak" || orbZone.key === "down"
+      ? "bad"
+      : snapshot?.status?.takeover?.phase === "taken-over"
+        ? "safe"
+        : orbZone.key === "safe"
+          ? "safe"
+          : "idle";
+  const orbBusy =
+    takeoverBusyState || switchBusy || checkBusy || busyAction !== "" || exitStage === "releasing";
+
   const subtitle = snapshot?.status.time
     ? formatStamp(snapshot.status.time)
     : snapshotError
@@ -590,18 +605,8 @@ export default function App() {
   return (
     <div className="relative flex h-screen w-screen select-none flex-col overflow-hidden bg-sheet text-ink">
       <AmbientCanvas />
-      <div className="ambient-glow" aria-hidden>
-        <i></i>
-        <i></i>
-        <i></i>
-      </div>
-      <div className="atlas-orbs" aria-hidden>
-        <i></i>
-        <i></i>
-        <i></i>
-      </div>
       <div className="relative z-[1] shrink-0">
-        <TitleBar subtitle={subtitle} version={version} />
+        <TitleBar subtitle={subtitle} version={version} orbTone={orbTone} orbBusy={orbBusy} />
       </div>
       <ZoneNav active={zone} onSelect={setZone} />
       {confirm ? (
@@ -730,16 +735,15 @@ export default function App() {
           // `bg-sheet/90` compiled to nothing — `sheet` is a bare `var(--bg)`, so Tailwind cannot apply an
           // opacity to it and silently drops the utility. A quit needs a backdrop that cannot disappear, so
           // the dark wash is an explicit colour and the card sits on top of it.
-          className="fixed inset-0 z-[999] flex flex-col items-center justify-center backdrop-blur-sm"
+          className="fixed inset-0 z-[999] flex items-center justify-center"
           style={{ backgroundColor: "rgba(12, 12, 14, 0.62)" }}
           role="status"
           aria-live="polite"
         >
-          <div className="flex flex-col items-center gap-3 rounded-2xl border border-ink/10 bg-white px-8 py-6 text-center shadow-lg">
-            <Spinner size={22} />
-            <div className="text-[14px] font-medium text-ink">{t("exit.title")}</div>
-            <div className="text-[12px] text-muted">
-              {exitStage === "releasing"
+          <ProgressStage
+            title={t("exit.title")}
+            detail={`${
+              exitStage === "releasing"
                 ? t("exit.releasing")
                 : exitStage === "released"
                   ? t("exit.released")
@@ -749,12 +753,10 @@ export default function App() {
                       ? exitRestored
                         ? t("exit.doneRestored", { endpoint: exitRestored })
                         : t("exit.done")
-                      : t("exit.checking")}
-            </div>
-            <div className="text-[11px] tabular-nums text-faint">
-              {t("exit.countdown", { s: exitSeconds })}
-            </div>
-          </div>
+                      : t("exit.checking")
+            } · ${t("exit.countdown", { s: exitSeconds })}`}
+            tone={exitStage === "release-timeout" ? "rose" : "clay"}
+          />
         </div>
       ) : null}
     </div>
