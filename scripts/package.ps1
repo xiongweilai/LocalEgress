@@ -18,7 +18,8 @@
     installs it to <InstallRoot>\bin\clash-rs\. Their hashes are listed in SHA256SUMS.txt as `clash-rs/<name>`.
 
 .PARAMETER Version
-    Version string for the release folder and its VERSION file. Default 2.3.1 (the workspace version).
+    Version string for the release folder and its VERSION file. When omitted it is read from
+    `[workspace.package] version` in the repo's Cargo.toml, so the manifest stays the single source of truth.
 
 .PARAMETER SkipBuild
     Assemble from the binaries already in target\release (useful when only the manifest changed).
@@ -28,12 +29,20 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = '2.3.1',
+    [string]$Version = '',
     [switch]$SkipBuild
 )
 
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $cargoToml = Get-Content -LiteralPath (Join-Path $repo 'Cargo.toml') -Raw
+    if ($cargoToml -match '(?m)^\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"') {
+        $Version = $Matches[1]
+    } else {
+        throw 'Could not determine workspace version from Cargo.toml; pass -Version explicitly.'
+    }
+}
 $ui = Join-Path $repo 'ui'
 $target = Join-Path $repo 'target\release'
 $out = Join-Path $repo ('dist\release-' + $Version)
