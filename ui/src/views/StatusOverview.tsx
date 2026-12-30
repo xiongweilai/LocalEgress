@@ -251,7 +251,7 @@ export function StatusOverview({
           ) : null}
           <GhostButton onClick={onOpenChecklist}>{t("zone.nav.repair")}</GhostButton>
         </section>
-      ) : (
+      ) : serviceDown ? null : (
         <section className="mt-3 flex items-center gap-2 px-2 text-[11.5px] text-faint">
           <Dot tone="ok" size={5} />
           <span>{t("zone.hub.clean")}</span>

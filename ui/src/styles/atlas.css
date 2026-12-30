@@ -60,9 +60,9 @@
   --orb-bad-a: #ff9e9e;
   --orb-bad-b: #e5484d;
   --orb-bad-c: #b8292e;
-  --orb-idle-a: #c4c9d4;
-  --orb-idle-b: #7c8594;
-  --orb-idle-c: #4e5663;
+  --orb-idle-a: #98e0c7;
+  --orb-idle-b: #3ca986;
+  --orb-idle-c: #1e6e58;
 }
 
 html[data-theme="dark"] {
