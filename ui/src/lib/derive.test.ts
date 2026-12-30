@@ -690,6 +690,23 @@ test("I1 strong-kill card is wired live with the 2.3.2 wording and gate words in
   assert.ok(commands.includes('decision == "approved" && device.is_empty()'), "approved must name a device");
 });
 
+test("relay gate words: j4.1 and j4.3 never borrow the strong-kill no-leak sentence", () => {
+  const relay = readFileSync(new URL("../views/RelayCenter.tsx", import.meta.url), "utf8");
+  const i18n = readFileSync(new URL("./i18n.tsx", import.meta.url), "utf8");
+  const j41 = relay.slice(relay.indexOf('id: "j4.1"'), relay.indexOf('id: "j4.3"'));
+  const j43 = relay.slice(relay.indexOf('id: "j4.3"'), relay.indexOf('id: "j4.6"'));
+  assert.ok(j41.length > 0 && j43.length > 0, "both relay rows are still listed");
+  assert.ok(j41.includes("repair.gate.j41"), "j4.1 explains its own gate");
+  assert.ok(j43.includes("repair.gate.j43"), "j4.3 explains its own gate");
+  assert.ok(
+    !j41.includes("ck.killSkip.no-leak") && !j43.includes("ck.killSkip.no-leak"),
+    "the strong-kill no-leak sentence stays on the j4.8 card only",
+  );
+  // Pinned literally: the two gate sentences say what is missing, not that a kill was refused.
+  assert.ok(i18n.includes('"repair.gate.j41": "未检测到可由隧道接管修复的泄露，暂不触发补位。"'));
+  assert.ok(i18n.includes('"repair.gate.j43": "系统代理无死残留，暂不需清理。"'));
+});
+
 test("I1 gate words map to their own sentences; cooling, cap and refusal never collapse", () => {
   assert.equal(killSkipKey("cooling"), "ck.killSkip.cooling");
   assert.equal(killSkipKey("capped"), "ck.killSkip.capped");
@@ -843,6 +860,19 @@ test("L1-L5: per-probe repair cards, three tiers, aligned j numbers, no fix-all 
   assert.ok(checklist.includes('probe="foreign"') && checklist.includes('probe="upstream"'));
 });
 
+test("v5.0 routing-rules card shows the preset, the rule count and the reload read-back", () => {
+  const core = readFileSync(new URL("../views/CoreManagement.tsx", import.meta.url), "utf8");
+  const i18n = readFileSync(new URL("./i18n.tsx", import.meta.url), "utf8");
+  const apply = readFileSync(new URL("../../../crates/le-gui/src/apply.rs", import.meta.url), "utf8");
+  assert.ok(core.includes(".readRules()"), "the card reads the rule set through the service-side DTO");
+  assert.ok(core.includes(".reloadConfigs()"), "one button reloads the rendered config");
+  assert.ok(core.includes("reload.verified.join"), "the read-back is shown, not just an OK message");
+  assert.ok(core.includes("ruleList.length > RULE_PREVIEW"), "first N rules stay collapsed behind 展开全部");
+  assert.ok(apply.includes('verified.push(format!("rules={}"'), "the reload report carries the rules read back from GET /configs");
+  assert.ok(i18n.includes('"zone.core.rules": "分流规则"'));
+  assert.ok(i18n.includes('"zone.core.rulesReload": "重载规则"'));
+});
+
 test("M1-M5 standby never shows old numbers, freshness is honest, curve gaps stay gaps", () => {
   const liveView = readFileSync(new URL("../components/LiveOverview.tsx", import.meta.url), "utf8");
   assert.ok(liveView.includes('t("m.standby")'), "standby has its own no-data sentence");
@@ -867,6 +897,14 @@ test("M1-M5 standby never shows old numbers, freshness is honest, curve gaps sta
   } as never;
   assert.equal(liveFreshness(takenOver, new Date(2026, 11, 29, 20, 0, 12)), "fresh");
   assert.equal(liveFreshness(takenOver, new Date(2026, 11, 29, 20, 0, 20)), "stale", ">5 s is stale");
+  // The service stamps `live.updatedAt` with `local_stamp()` (`YYYY-MM-DD HH:MM:SS`), so freshness must read
+  // the clock part of a full stamp — otherwise a one-second-old reading is reported as 数据过期.
+  const fullStamp = {
+    ...takenOver,
+    live: { ...(takenOver as never as { live: object }).live, updatedAt: "2026-12-29 20:00:10" },
+  } as never;
+  assert.equal(liveFreshness(fullStamp, new Date(2026, 11, 29, 20, 0, 12)), "fresh");
+  assert.equal(liveFreshness(fullStamp, new Date(2026, 11, 29, 20, 0, 20)), "stale");
   assert.equal(liveFreshness({ ...takenOver, live: { ...(takenOver as never as { live: object }).live, ok: false, error: "GET /traffic: timeout" } } as never), "unavailable");
   assert.equal(takeoverEvidenceOk(takenOver), true);
   assert.equal(capsuleGold(takenOver), true, "gold only when the M3 chain agrees with a passing audit");
@@ -884,4 +922,11 @@ test("M1-M5 standby never shows old numbers, freshness is honest, curve gaps sta
   assert.equal(segments.length, 2, "a 7 s gap breaks the line instead of interpolating");
   assert.equal(segments[0].length, 2);
   assert.equal(segments[1].length, 2);
+  // A curve fed with full stamps (older status files, hand-edited samples) still draws one line, not dots.
+  const fullStampSegments = curveSegments([
+    { time: "2026-12-29 20:00:01", up: 1, down: 2 },
+    { time: "2026-12-29 20:00:02", up: 3, down: 4 },
+  ]);
+  assert.equal(fullStampSegments.length, 1);
+  assert.equal(fullStampSegments[0].length, 2);
 });

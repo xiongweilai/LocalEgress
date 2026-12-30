@@ -1,6 +1,11 @@
-import type { CoreInfoDto, SnapshotDto } from "../lib/ipc";
+import { useEffect, useState } from "react";
+import * as ipc from "../lib/ipc";
+import type { CoreInfoDto, ReloadReportDto, RulesDto, SnapshotDto } from "../lib/ipc";
 import { useI18n } from "../lib/i18n";
 import { Dot, GhostButton, SectionLabel, Tag } from "../components/Primitives";
+
+/** How many rules the collapsed card shows before "expand all" (`前 N 条 + 展开全部`). */
+const RULE_PREVIEW = 5;
 
 /**
  * H2 核心管理 — "谁在干活、能不能换".
@@ -28,6 +33,45 @@ export function CoreManagement({
   const active = coreInfo?.coreKind || status?.coreKind || "";
   const isFork = active === "clash-rs";
   const rollbackNotice = status?.lastError || "";
+
+  // v5.0 routing-rules card: the rule set is read through `read_rules` (config file + renderer verdict) and
+  // re-read after a reload, so the button shows what the core actually loaded instead of a hopeful message.
+  const [rules, setRules] = useState<RulesDto | null>(null);
+  const [rulesOpen, setRulesOpen] = useState(false);
+  const [rulesError, setRulesError] = useState("");
+  const [reload, setReload] = useState<ReloadReportDto | null>(null);
+  const [reloading, setReloading] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    void ipc
+      .readRules()
+      .then((next) => {
+        if (alive) setRules(next);
+      })
+      .catch((err: unknown) => {
+        if (alive) setRulesError(String(err));
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const reloadRules = () => {
+    setReloading(true);
+    setRulesError("");
+    void ipc
+      .reloadConfigs()
+      .then(async (report) => {
+        setReload(report);
+        setRules(await ipc.readRules());
+      })
+      .catch((err: unknown) => setRulesError(String(err)))
+      .finally(() => setReloading(false));
+  };
+
+  const ruleList = rules?.rules ?? [];
+  const shownRules = rulesOpen ? ruleList : ruleList.slice(0, RULE_PREVIEW);
 
   const fingerprintRows = [
     {
@@ -119,6 +163,57 @@ export function CoreManagement({
           ))}
         </div>
         <div className="px-2 pt-1 text-[11px] leading-relaxed text-faint">{t("zone.checklist.projection")}</div>
+      </section>
+
+      <section className="card mb-5">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <SectionLabel>{t("zone.core.rules")}</SectionLabel>
+          <span className="text-[11px] text-faint">
+            {t("zone.core.rulesPreset")}: {rules?.preset || "—"} · {t("zone.core.rulesCount", { n: ruleList.length })}
+            {" / "}
+            {rules?.maxRules ?? "—"}
+          </span>
+        </div>
+        {ruleList.length === 0 ? (
+          <div className="px-2 pt-1 text-[11.5px] leading-relaxed text-faint">{t("zone.core.rulesEmpty")}</div>
+        ) : (
+          <div className="mt-1 border-t border-[var(--stroke)] pt-1">
+            {shownRules.map((rule, index) => (
+              <div
+                key={`${rule.kind}-${rule.value}-${index}`}
+                data-rule-row={rule.kind}
+                className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-[var(--stroke)]/60 px-2 py-1.5 font-mono text-[11.5px] last:border-b-0"
+              >
+                <span className="text-faint">{rule.kind}</span>
+                <span className="min-w-0 flex-1 truncate text-ink" title={rule.value}>
+                  {rule.value}
+                </span>
+                <span className="text-muted">→ {rule.action}</span>
+                {rule.supported ? null : <Tag tone="warn">{t("zone.core.rulesUnsupported")}</Tag>}
+              </div>
+            ))}
+            {ruleList.length > RULE_PREVIEW ? (
+              <div className="px-2 py-1.5">
+                <GhostButton onClick={() => setRulesOpen((open) => !open)}>
+                  {rulesOpen ? t("zone.core.rulesCollapse", { n: RULE_PREVIEW }) : t("zone.core.rulesExpand")}
+                </GhostButton>
+              </div>
+            ) : null}
+          </div>
+        )}
+        <div className="flex flex-wrap items-center gap-2 px-2 pt-2">
+          <GhostButton onClick={reloadRules} disabled={reloading || !rules?.present}>
+            {reloading ? t("zone.core.rulesReloading") : t("zone.core.rulesReload")}
+          </GhostButton>
+          {reload ? (
+            <span className="text-[11px] text-faint">
+              {t("zone.core.rulesReadback")}: {reload.verified.join(" · ")} · {reload.checkedAt}
+            </span>
+          ) : null}
+        </div>
+        {rulesError ? (
+          <div className="px-2 pt-1 text-[11.5px] leading-relaxed text-warn">{rulesError}</div>
+        ) : null}
       </section>
 
       <section className="card">

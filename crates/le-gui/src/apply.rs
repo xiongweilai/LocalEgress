@@ -1150,6 +1150,23 @@ pub fn reload_rendered(paths: &AppPaths, extra: &[Expectation]) -> Result<Reload
         format!("reload failed: {err}. Nothing changed; the service was not restarted.")
     })?;
 
+    // The rules the core actually loaded, read back from the same `GET /configs` (v5.0 routing-rules card):
+    // a reload that dropped every rule would otherwise still "verify" on the interface name alone.
+    match snapshot.get("rules").and_then(|value| value.as_array()) {
+        Some(list) => {
+            verified.push(format!("rules={}", list.len()));
+            let first_type = list
+                .first()
+                .and_then(|rule| rule.get("type").or_else(|| rule.get("payload")))
+                .and_then(|value| value.as_str())
+                .unwrap_or("");
+            if !first_type.is_empty() {
+                verified.push(format!("rules[0]={first_type}"));
+            }
+        }
+        None => verified.push("rules: absent from GET /configs".to_string()),
+    }
+
     Ok(ReloadReport {
         config_path: config.display().to_string(),
         verified,
