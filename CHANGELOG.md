@@ -2,7 +2,61 @@
 
 The Rust + Tauri line. The legacy C# 1.1.7 client lives on the `legacy-csharp` branch and is not listed here.
 
+## 5.0.0 — 2026-12-30
+
+**State governance closeout: the TUN name follows the core that runs, the takeover moment gets a real first
+reading, the sample clock is readable, routing rules are reachable in the five zones, and the exit-IP card stops
+printing a literal `{AT}`.**
+
+### Release
+
+- **Version is 5.0.0 everywhere it is read**: `Cargo.toml` (`[workspace.package] version`), `crates/le-gui/tauri.conf.json`,
+  and `scripts/package.ps1` no longer hardcodes it — the script parses the workspace version out of `Cargo.toml`, so a
+  release can no longer ship a stale number.
+
+### Fixed — the TUN device is named by the running core, not by a leftover field
+
+- `le-core::config::tun_device_name(core, tun)` is the single source of the device name: mihomo keeps
+  `tun.adapter_name`, the clash-rs fork always uses `FORK_TUN_DEVICE_ID` (`LocalEgress-TUN`). `expected_tun_adapter_name_for`
+  now delegates to it, `LiveState` stores the whole `TunConfig` and resolves the name at read time
+  (`tunnel_is_up(core)`), `verify_core_ready` checks the core it is verifying (`ReadyCheck::core`) instead of the boot
+  copy, and `release_takeover` cleans the device of the *active* core. Before this, an install whose config still said
+  `"Meta"` reported `adapter=false` forever, which kept `status.health` false, which kept the live sampler behind a gate
+  that never opened — "no reading", an incomplete evidence chain and a direct-exit label on a taken-over machine.
+
+### Fixed — readings
+
+- **First reading at the moment of takeover**: `handle_takeover` samples once after the re-check and before the final
+  publish, so the window no longer spends its first seconds on an empty sample.
+- **Sample clock**: the service wrote `YYYY-MM-DD HH:MM:SS` while the view parsed only `HH:MM:SS`, so freshness was
+  permanently `NaN` ("data expired") and the curve broke at every point. `clock_time()` writes `HH:MM:SS` into
+  `sample.time` (the full stamp stays in `updatedAt`) and `derive.ts` reads the clock tail of either form.
+- **Process image**: `image_name_by_pid` (Toolhelp snapshot `PROCESSENTRY32W.szExeFile`) answers when `OpenProcess`
+  cannot — an unelevated window could not open a core started by the SYSTEM service, so the column read `—`.
+
+### Changed — five zones
+
+- **Settings header** reads `readCoreInfo()` at mount: `配置文件 {state} · 控制器端口 {port} · 核心 {core}` plus
+  `TUN{name}` and `(stack)` only while the running core is mihomo. The literal `TUN Meta (gvisor)` that came from a
+  legacy config value is gone.
+- **Exit IP card**: the `m.exitIp` template carried `{at}` but was called without it, so the literal placeholder was
+  printed; the value and its completion time already have their own line, so the placeholder was removed.
+- **Relay center**: `j4.1` / `j4.3` borrowed the strong-kill sentence "没有可杀的理由"; they now have their own gate
+  wording (`repair.gate.j41` / `repair.gate.j43`) and `j4.1` says "no patch to apply" when v6 blocks it.
+- **Routing rules card** in Core management: preset, rule count against the cap, the first five rules read-only,
+  expand/collapse, and one `重载规则` button that reloads through the controller and prints the `GET /configs`
+  read-back (`rules=<n>`, `rules[0]=<type>`).
+
+### Stance — IP leaks (scheme B)
+
+- The upstream audit keeps its two-step honesty: **standby only tells**, and after takeover the same probes measure
+  again and the window repeats what they read. A probe left `untested` (P3 DNS ownership is a sentinel by design, and
+  P2/P5 need a live takeover) stays `untested`; a surviving leak is reported as surviving, with its first sighting.
+- No document claims full cure of the leak families. See `docs/v5.0.0-真机验收与未测试清单.md` for what was measured
+  on a real install and what was not.
+
 ## 2.3.1 — 2026-12-29
+
 
 **After the first real-machine run of 2.3.0: the probes measure again, standby stops looking broken, and a known
 WebRTC leak stops reading like news.** (整改施工包二 T1–T5; merge and tags stay frozen.)
