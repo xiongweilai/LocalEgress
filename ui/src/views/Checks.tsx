@@ -33,6 +33,7 @@ const LABEL_KEY: Record<string, MessageKey> = {
   controller: "ck.label.controller",
   core: "ck.label.core",
   tun: "ck.label.tun",
+  "rival-tun": "ck.label.rival",
   upstream: "ck.label.upstream",
   lease: "ck.label.lease",
   recovery: "ck.label.recovery",
@@ -56,6 +57,11 @@ function detailFor(check: CheckDto, t: Translate): string {
       if (raw.startsWith("hotspot compatibility")) return t("ck.detail.tunHotspot");
       if (raw.startsWith("TUN adapter missing: the core answered")) return t("ck.detail.tunStartFailed");
       if (raw === "TUN adapter missing") return t("ck.detail.tunBad");
+      return raw;
+    case "rival-tun":
+      // v5.1: the machine tail is `Meta (ifIndex 32)`; the sentence around it belongs to the UI language.
+      if (check.state === "ok") return t("ck.detail.rivalOk");
+      if (check.state === "bad") return `${t("ck.detail.rival")} ${raw}`;
       return raw;
     case "upstream":
       return raw === "no active upstream recorded" ? t("ck.detail.upstreamNone") : raw;

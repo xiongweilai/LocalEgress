@@ -240,6 +240,41 @@ pub fn by_index(if_index: u32) -> Result<Option<AdapterInfo>, WinError> {
     Ok(list()?.into_iter().find(|a| a.if_index == if_index))
 }
 
+/// Friendly names that are never reported as a rival tunnel: ours, the physical NIC the tunnel rides on, and
+/// the mesh/VPN adapters whose presence is normal. Compared case-insensitively.
+pub const RIVAL_TUNNEL_ALLOWED: [&str; 4] = ["以太网", "Ethernet", "Tailscale", "Loopback"];
+
+/// A driver description that names a userspace tunnel (Wintun / TAP / a product that calls itself a tunnel).
+fn looks_like_tunnel(info: &AdapterInfo) -> bool {
+    let description = info.description.to_ascii_lowercase();
+    description.contains("wintun")
+        || description.contains("tap-windows")
+        || description.contains("tap-0901")
+        || description.contains("tunnel")
+}
+
+/// The tunnels that are **not ours** and are up right now (v5.1).
+///
+/// Why this exists: two Wintun tunnels can be up at once, and the second one wins the default route *and*
+/// the port-53 hijack without either product noticing. The check table then printed a clean 9/9 while every
+/// name resolved through the other tunnel's fake-ip pool — the `198.18.0.13` field reading. Naming the
+/// adapter is the only honest way to say "a second TUN is on"; nothing here touches it.
+///
+/// `ours` is the tunnel name the running core is expected to create (see `config::tun_device_name`), not the
+/// raw config field: under the fork the config still says `Meta` while the adapter is `LocalEgress-TUN`.
+pub fn rival_tunnels<'a>(adapters: &'a [AdapterInfo], ours: &str, allowed: &[&str]) -> Vec<&'a AdapterInfo> {
+    let ours = ours.trim();
+    adapters
+        .iter()
+        .filter(|info| info.is_up)
+        .filter(|info| looks_like_tunnel(info))
+        .filter(|info| ours.is_empty() || !info.name.eq_ignore_ascii_case(ours))
+        .filter(|info| !allowed.iter().any(|name| info.name.eq_ignore_ascii_case(name.trim())))
+        // Tailscale's driver description says "Tunnel" too; it carries its own routes and never hijacks 53.
+        .filter(|info| !info.description.to_ascii_lowercase().contains("tailscale"))
+        .collect()
+}
+
 /// Decode the `SOCKADDR_INET` a route row carries as an IPv4 address.
 pub(crate) fn sockaddr_inet_ipv4(address: &SOCKADDR_INET) -> Option<Ipv4Addr> {
     // SAFETY: reading the union's family tag, then the matching member, is the documented access pattern.
@@ -338,9 +373,47 @@ mod tests {
         assert!(!tun_is_fresh(Some(35), None, true, true));
     }
 
+    /// v5.1: the field state that made the check table read 9/9 while `claude.ai` answered `198.18.0.13` —
+    /// our fork tunnel up on one side, SpeedLinkTun's `Meta` up on the other.
     #[test]
-    fn listing_finds_at_least_the_loopback_adapter() {
-        let adapters = list().expect("GetAdaptersAddresses succeeds on any Windows box");
+    fn a_second_live_tunnel_is_named_and_ours_and_the_allow_list_are_not() {
+        let mk = |name: &str, description: &str, if_index: u32, is_up: bool| AdapterInfo {
+            name: name.to_string(),
+            description: description.to_string(),
+            guid: format!("{{00000000-0000-0000-0000-{if_index:012}}}"),
+            if_index,
+            is_up,
+            is_wireless: false,
+            ipv4: Some(Ipv4Addr::new(192, 0, 2, 1)),
+            prefix_len: 30,
+            gateway: None,
+        };
+        let adapters = vec![
+            mk("LocalEgress-TUN", "Wintun Userspace Tunnel", 53, true),
+            mk("Meta", "Meta Tunnel", 32, true),
+            mk("Tailscale", "Tailscale Tunnel", 43, true),
+            mk("以太网", "Realtek Gaming 2.5GbE Family Controller", 9, true),
+            mk("Loopback", "Microsoft KM-TEST Loopback Adapter", 1, true),
+            mk("Meta 2", "Meta Tunnel", 60, false),
+        ];
+
+        let ours = rival_tunnels(&adapters, "LocalEgress-TUN", &RIVAL_TUNNEL_ALLOWED);
+        assert_eq!(ours.len(), 1, "{ours:?}");
+        assert_eq!(ours[0].name, "Meta");
+        assert_eq!(ours[0].if_index, 32);
+
+        // The fork's own adapter is never a rival, even though its config still names `Meta`.
+        let none = rival_tunnels(&adapters[..1], "LocalEgress-TUN", &RIVAL_TUNNEL_ALLOWED);
+        assert!(none.is_empty());
+
+        // A physical NIC whose driver description says "tunnel" is still excluded by name, and a down
+        // adapter is not "up" no matter what it is.
+        let quiet = rival_tunnels(&adapters[3..], "LocalEgress-TUN", &RIVAL_TUNNEL_ALLOWED);
+        assert!(quiet.is_empty(), "{quiet:?}");
+    }
+
+    #[test]
+    fn listing_finds_at_least_the_loopback_adapter() {        let adapters = list().expect("GetAdaptersAddresses succeeds on any Windows box");
         assert!(!adapters.is_empty(), "an adapter list without loopback is not believable");
         assert!(
             adapters.iter().any(|a| a.name.contains("Loopback") || a.description.contains("Loopback")),

@@ -846,6 +846,42 @@ pub fn p7_verdict_for(answered: bool, fake: Option<&str>, pool: &FakeIpPool) -> 
     }
 }
 
+/// The first answer that came from **another TUN's** fake-IP pool (v5.1).
+///
+/// `198.18.0.0/15` is mihomo's default pool. Under the fork (pool `100.99.0.0/16`) an answer of
+/// `198.18.0.13` is not ours at all — it belongs to a second Wintun tunnel (SpeedLinkTun / `Meta`) that has
+/// taken the default route and the port-53 hijack. Before this, P7 asked only "is it *my* fake IP", so that
+/// answer read `pass`, and the check table printed a clean table while every AI domain resolved to a dead
+/// address. A foreign fake address is a leak with a different owner, and it must be named.
+pub fn foreign_fake_ip(answer: Option<&str>, pool: &FakeIpPool) -> Option<String> {
+    let address = answer?.trim();
+    if address.is_empty() || pool.contains(address) {
+        return None;
+    }
+    mihomo_default_pool().contains(address).then(|| address.to_string())
+}
+
+/// P7 with the foreign pool taken into account: an answer inside `198.18.0.0/15` that is not the running
+/// core's own pool wins over everything else, because the leak is "another tunnel is resolving for us".
+pub fn p7_verdict_for_with_foreign(
+    answered: bool,
+    fake: Option<&str>,
+    foreign: Option<&str>,
+    pool: &FakeIpPool,
+) -> Verdict {
+    if !answered {
+        return Verdict::Untested;
+    }
+    // Defensive: an address inside *our* pool cannot be foreign, whoever passed it in.
+    if foreign.is_some_and(|address| !address.trim().is_empty() && !pool.contains(address.trim())) {
+        return Verdict::Leak;
+    }
+    match fake {
+        Some(address) if pool.contains(address) => Verdict::Leak,
+        _ => Verdict::Pass,
+    }
+}
+
 /// T3.2: one leak that has been seen before. Keyed by probe **and** the evidence fingerprint, so a new variant
 /// of the same leak keeps its own "first seen" while the daily repeat of yesterday's reading does not read as
 /// news.
@@ -1386,6 +1422,45 @@ mod tests {
         assert_eq!(p7_verdict_for(true, Some("fd99:1234::1"), &fork), Verdict::Leak);
         assert_eq!(fake_ip_verdict_in(Some("100.99.0.7"), &fork), Verdict::Leak);
         assert_eq!(fake_ip_verdict_in(Some("100.99.0.7"), &mihomo), Verdict::Pass);
+    }
+
+    /// v5.1: the field reading that produced a false green — under the fork, `claude.ai` answered
+    /// `198.18.0.13`, a second tunnel's fake address, and P7 said `pass` because the address was not *ours*.
+    #[test]
+    fn p7_names_another_tunnels_fake_ip_instead_of_passing_it() {
+        use crate::config::CoreKind;
+
+        let mihomo = fake_ip_pool(CoreKind::Mihomo, "198.18.0.1/16");
+        let fork = fake_ip_pool(CoreKind::ClashRs, "198.18.0.1/16");
+
+        // The foreign witness is only foreign when it is outside the running core's own pool.
+        assert_eq!(foreign_fake_ip(Some("198.18.0.13"), &fork), Some("198.18.0.13".to_string()));
+        assert_eq!(foreign_fake_ip(Some("198.18.0.13"), &mihomo), None);
+        assert_eq!(foreign_fake_ip(Some("100.99.0.13"), &fork), None);
+        assert_eq!(foreign_fake_ip(Some("47.129.128.212"), &fork), None);
+        assert_eq!(foreign_fake_ip(None, &fork), None);
+
+        // The verdict: a foreign pool answer is a leak even though it is not our fake IP.
+        assert_eq!(
+            p7_verdict_for_with_foreign(true, None, Some("198.18.0.13"), &fork),
+            Verdict::Leak
+        );
+        assert_eq!(p7_verdict_for_with_foreign(true, None, Some("198.18.0.13"), &mihomo), Verdict::Pass);
+        assert_eq!(
+            p7_verdict_for_with_foreign(true, Some("100.99.0.4"), None, &fork),
+            Verdict::Leak,
+            "our own fake IP still reads `leak` through the old path"
+        );
+        assert_eq!(
+            p7_verdict_for_with_foreign(true, None, None, &fork),
+            Verdict::Pass,
+            "a real public answer is still a pass"
+        );
+        assert_eq!(
+            p7_verdict_for_with_foreign(false, None, Some("198.18.0.13"), &fork),
+            Verdict::Untested,
+            "nothing measured stays untested"
+        );
     }
 
     #[test]

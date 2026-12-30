@@ -188,6 +188,7 @@ fn p7_evidence(
     compat_on: bool,
     readings: &[String],
     fake: Option<&str>,
+    foreign: Option<&str>,
 ) -> String {
     let mut evidence = format!(
         "core={};pool={};compat={};sample={}",
@@ -198,6 +199,10 @@ fn p7_evidence(
     );
     if let Some(fake) = fake {
         evidence.push_str(&format!(";fake={fake}"));
+    }
+    // v5.1: name the other tunnel's pool explicitly, so the line itself says why the probe failed.
+    if let Some(foreign) = foreign {
+        evidence.push_str(&format!(";foreign-fake={foreign};reason=foreign-fake-ip"));
     }
     evidence
 }
@@ -579,6 +584,8 @@ impl<'a> Probes<'a> {
         let mut answered = false;
         // The first fake-IP answer anywhere in the sample: one is enough to prove the leak.
         let mut fake: Option<String> = None;
+        // v5.1: the first answer from *another* tunnel's pool (`198.18.0.0/15` while we run the fork).
+        let mut foreign: Option<String> = None;
         for domain in &sample {
             match (domain.as_str(), 443).to_socket_addrs() {
                 Ok(addrs) => {
@@ -594,21 +601,39 @@ impl<'a> Probes<'a> {
                         // Both families: the fork core also answers from its IPv6 fake-IP pool.
                         let text = address.to_string();
                         if fake.is_none() && self.fake_pool.contains(&text) {
-                            fake = Some(text);
+                            fake = Some(text.clone());
+                        }
+                        if foreign.is_none() {
+                            foreign = le_core::audit::foreign_fake_ip(Some(&text), &self.fake_pool);
                         }
                     }
                 }
                 Err(err) => readings.push(format!("{domain}=resolve:{}", token_of(&err.to_string()))),
             }
         }
-        let verdict = le_core::audit::p7_verdict_for(answered, fake.as_deref(), &self.fake_pool);
+        let verdict =
+            le_core::audit::p7_verdict_for_with_foreign(answered, fake.as_deref(), foreign.as_deref(), &self.fake_pool);
         let millis = elapsed(started);
-        let evidence = p7_evidence(self.core, &self.fake_pool, compat_on, &readings, fake.as_deref());
+        let evidence = p7_evidence(
+            self.core,
+            &self.fake_pool,
+            compat_on,
+            &readings,
+            fake.as_deref(),
+            foreign.as_deref(),
+        );
         match verdict {
             Verdict::Pass => ProbeResult::pass(ProbeId::P7, evidence, millis, "system"),
             Verdict::Leak => ProbeResult::leak(
                 ProbeId::P7,
-                if compat_on { "fake-ip-answered" } else { "compat-off" },
+                if foreign.is_some() {
+                    // A foreign pool answering cannot be fixed by the compat switch; the word says who did it.
+                    "foreign-fake-ip"
+                } else if compat_on {
+                    "fake-ip-answered"
+                } else {
+                    "compat-off"
+                },
                 evidence,
                 millis,
                 "system",
@@ -1582,8 +1607,22 @@ mod tests {
         assert_eq!(pool_mihomo.label(), "198.18.0.0/15");
         assert_eq!(pool_fork.label(), "100.99.0.0/16,fd99:1234::/64");
 
-        let before = p7_evidence(mihomo, &pool_mihomo, true, &["claude.ai=198.18.0.34".into()], Some("198.18.0.34"));
-        let after = p7_evidence(fork, &pool_fork, true, &["claude.ai=100.99.0.34".into()], Some("100.99.0.34"));
+        let before = p7_evidence(
+            mihomo,
+            &pool_mihomo,
+            true,
+            &["claude.ai=198.18.0.34".into()],
+            Some("198.18.0.34"),
+            None,
+        );
+        let after = p7_evidence(
+            fork,
+            &pool_fork,
+            true,
+            &["claude.ai=100.99.0.34".into()],
+            Some("100.99.0.34"),
+            None,
+        );
         let line_before = ProbeResult::leak(ProbeId::P7, "fake-ip-answered", before.clone(), 12, "system").log_line(1);
         let line_after = ProbeResult::leak(ProbeId::P7, "fake-ip-answered", after.clone(), 12, "system").log_line(1);
 
@@ -1595,7 +1634,14 @@ mod tests {
         println!("SAMPLE {line_after}");
 
         // The old behaviour, reconstructed: judging a fork sample with the boot-time mihomo pool.
-        let stale = p7_evidence(cfg.core, &pool_mihomo, true, &["claude.ai=100.99.0.34".into()], None);
+        let stale = p7_evidence(
+            cfg.core,
+            &pool_mihomo,
+            true,
+            &["claude.ai=100.99.0.34".into()],
+            None,
+            None,
+        );
         let stale_line = ProbeResult::pass(ProbeId::P7, stale, 12, "system").log_line(1);
         assert!(stale_line.contains("core=mihomo;pool=198.18.0.0/15"), "{stale_line}");
         assert!(stale_line.contains("sample=claude.ai=100.99.0.34"), "{stale_line}");

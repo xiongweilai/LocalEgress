@@ -301,6 +301,20 @@ pub fn read_checks(state: State<'_, AppState>) -> Vec<CheckDto> {
     };
     checks.push(CheckDto::new("tun", "TUN adapter", tun.0, tun.1));
 
+    // v5.1: a second, foreign tunnel being up is the state that printed a clean table while `claude.ai`
+    // answered another product's fake IP (`198.18.0.13`) and nothing loaded. It is reported, never touched —
+    // the removal stays a consent-gated strong-kill offer (X7).
+    match rival_tunnels_detail(paths, &status) {
+        Err(err) => checks.push(CheckDto::new("rival-tun", "Rival TUN", "unknown", err)),
+        Ok(found) => {
+            let (mark, detail) = match found {
+                Some(names) => ("bad", names),
+                None => ("ok", "no rival TUN adapter is up".to_string()),
+            };
+            checks.push(CheckDto::new("rival-tun", "Rival TUN", mark, detail));
+        }
+    }
+
     checks.push(CheckDto::new(
         "upstream",
         "Upstream",
@@ -397,6 +411,36 @@ fn compat_test_domain(cfg: &LocalEgressConfig) -> String {
     let first = cfg.dns.agent_compat.effective_domains().into_iter().next().unwrap_or("claude.ai");
     let stripped = first.strip_prefix("+.").or_else(|| first.strip_prefix("*.")).unwrap_or(first);
     if stripped.is_empty() { "claude.ai".to_string() } else { stripped.to_string() }
+}
+
+/// The up, foreign tunnels on this machine, as `Meta (ifIndex 32), …` (v5.1).
+///
+/// `ok(None)` means "really none"; `Err` means the adapter table could not be read, which is `unknown` — a
+/// table that cannot be read must never be reported as "no rival". Ours is resolved through
+/// `tun_device_name` for the running core, so the fork's `LocalEgress-TUN` is never mistaken for a rival even
+/// though the config still names the mihomo-era `Meta`.
+fn rival_tunnels_detail(
+    paths: &le_core::AppPaths,
+    status: &StatusSnapshot,
+) -> Result<Option<String>, String> {
+    let cfg = std::fs::read_to_string(paths.config_file())
+        .ok()
+        .and_then(|text| LocalEgressConfig::from_json(&text).ok())
+        .unwrap_or_default();
+    let core = le_core::config::CoreKind::from_str_lossy(&status.core_kind);
+    let ours = le_core::config::tun_device_name(core, &cfg.tun);
+    let table = adapter::list().map_err(|err| err.to_string())?;
+    let rivals = adapter::rival_tunnels(&table, &ours, &adapter::RIVAL_TUNNEL_ALLOWED);
+    if rivals.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(
+        rivals
+            .iter()
+            .map(|info| format!("{} (ifIndex {})", info.name, info.if_index))
+            .collect::<Vec<_>>()
+            .join(", "),
+    ))
 }
 
 /// Start the LocalEgress service from the Overview self-help button.

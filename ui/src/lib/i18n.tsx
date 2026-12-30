@@ -448,6 +448,7 @@ const en = {
   "ck.label.controller": "Controller",
   "ck.label.core": "Core process",
   "ck.label.tun": "TUN adapter",
+  "ck.label.rival": "Rival TUN",
   "ck.label.upstream": "Upstream",
   "ck.label.lease": "Lease",
   "ck.label.recovery": "Recovery gate",
@@ -459,6 +460,9 @@ const en = {
   "ck.detail.tunOk": "TUN adapter present",
   "ck.detail.tunHotspot": "hotspot compatibility mode, TUN off by design",
   "ck.detail.tunBad": "TUN adapter missing",
+  "ck.detail.rivalOk": "no rival TUN adapter is up",
+  "ck.detail.rival":
+    "another TUN adapter is up at the same time and is fighting for DNS and routes:",
   "ck.detail.tunStartFailed":
     "TUN creation failed: the core answers the controller but no working adapter exists. Usually an old adapter with the same name survived a crash and blocks the create; Retry recovery removes it and restarts the core first",
   "ck.repairTun": "Retry recovery",
@@ -1179,6 +1183,7 @@ const zhCN: Record<MessageKey, string> = {
   "ck.label.controller": "控制器",
   "ck.label.core": "核心进程",
   "ck.label.tun": "TUN 网卡",
+  "ck.label.rival": "竞争 TUN",
   "ck.label.upstream": "上游",
   "ck.label.lease": "租约",
   "ck.label.recovery": "恢复闸门",
@@ -1190,6 +1195,8 @@ const zhCN: Record<MessageKey, string> = {
   "ck.detail.tunOk": "TUN 网卡在位",
   "ck.detail.tunHotspot": "热点兼容模式，按设计关闭 TUN",
   "ck.detail.tunBad": "缺少 TUN 网卡",
+  "ck.detail.rivalOk": "没有其他 TUN 网卡在线",
+  "ck.detail.rival": "检测到另一张 TUN 网卡同时在线，正在抢 DNS 和路由：",
   "ck.detail.tunStartFailed":
     "TUN 虚拟网卡创建失败：核心在应答控制器，但没有能用的网卡。常见是上次崩溃残留的同名旧网卡（状态通常还是 Up）挡住了创建；点「重试恢复」会先定向清理旧网卡再重启核心",
   "ck.repairTun": "重试恢复",

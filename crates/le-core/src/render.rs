@@ -65,6 +65,25 @@ pub const AGENT_COMPAT_DOH: [&str; 2] = [
     "https://8.8.8.8/dns-query#PROXY",
 ];
 
+/// v5.1: what every **non-domestic** name resolves through, i.e. the main `dns.nameserver` list.
+///
+/// Before this, the main resolvers were plaintext `223.5.5.5 / 119.29.29.29`: every overseas lookup the
+/// tunnel carried still left the physical NIC as visible UDP to the carrier (CMNET), and its answer could be
+/// the thing that decided whether the agent reached its target at all. These are DoH **literal-IP** endpoints
+/// bound to the `PROXY` group, so the query itself rides the tunnel, needs no bootstrap lookup of its own,
+/// and can never be answered by a hijacking resolver on port 53. The IP-literal form is deliberate: a DoH
+/// hostname would have to be resolved first, which is exactly the plaintext step being removed.
+pub const FOREIGN_DOH: [&str; 2] = AGENT_COMPAT_DOH;
+
+/// v5.1: names that must **not** take the overseas DoH path — the domestic ones whose resolution has to stay
+/// fast and local. Written as one `nameserver-policy` key (the core accepts a comma-separated domain list),
+/// so the file stays short; `+.cn` covers the ccTLD and the list below covers the big `.com` properties that
+/// mainland users resolve dozens of times a minute.
+///
+/// Kept as a constant, not a setting: it is a rendering decision ("do not send these to a resolver abroad"),
+/// and `check()` asserts that a plaintext resolver may appear under exactly this key and nowhere else.
+pub const DOMESTIC_POLICY_KEY: &str = "+.cn,+.baidu.com,+.bdstatic.com,+.qq.com,+.gtimg.com,+.taobao.com,+.alicdn.com,+.aliyun.com,+.tmall.com,+.jd.com,+.bilibili.com,+.bilivideo.com,+.zhihu.com,+.163.com,+.126.net,+.douyin.com,+.bytedance.com,+.byteimg.com,+.weibo.com,+.sina.com.cn,+.csdn.net,+.lan";
+
 /// Normalize a user-entered compat domain into the mihomo suffix wildcard `+.host`. Accepts `host`,
 /// `*.host`, `+.host`; strips a scheme, trailing slash, port or path. Returns `None` for an empty or
 /// malformed entry so a typo can never widen the filter onto the whole public suffix space.
@@ -245,7 +264,17 @@ pub fn render(input: &RenderInput<'_>) -> Rendered {
     out.push_str(&format!("  enhanced-mode: {}\n", cfg.dns.mode.as_str()));
     out.push_str(&format!("  fake-ip-range: {}\n", cfg.dns.fake_ip_range));
     out.push_str("  use-hosts: false\n");
-    out.push_str("  respect-rules: false\n");
+    // v5.1: the DNS **dials** follow the rule engine, so a resolver named in `nameserver-policy` can be sent
+    // DIRECT or through `PROXY` by the same rules as traffic. Without this, a DoH resolver would be dialed
+    // DIRECT on a `cn-direct` preset and fail in a mainland network.
+    out.push_str("  respect-rules: true\n");
+    // Bootstrap only: the plain IP pair the core may use to reach a DoH endpoint that is named by host. It is
+    // never the resolver for a user's name — see `nameserver` below. `config.rs` of the core refuses a TUN
+    // DNS that has no usable default upstream, so this block is not optional.
+    out.push_str("  default-nameserver:\n");
+    for entry in DEFAULT_NAMESERVERS {
+        out.push_str(&format!("    - \"{}\"\n", yaml_escape(entry)));
+    }
     // Agent compatibility: keep the listed AI/agent domains out of fake-ip, so an agent's SSRF guard does
     // not read the 198.18.x.x fake address as an internal target and block it. These names still resolve
     // through encrypted DoH bound to PROXY (no plaintext local DNS, no polluted answer), and the traffic
@@ -275,11 +304,16 @@ pub fn render(input: &RenderInput<'_>) -> Rendered {
         out.push_str(&format!("    - \"{}\"\n", yaml_escape(domain)));
     }
     out.push_str("  nameserver:\n");
-    // mihomo refuses the whole file when `enable: true` and `nameserver` is empty ("if DNS configuration is
-    // turned on, NameServer cannot be empty"), so an empty list cannot be passed through: a default install
-    // writes these two, and a config that somehow lost them gets them back with a warning rather than a core
-    // that will not start.
-    let nameservers: Vec<&str> = if cfg.dns.direct_dns.is_empty() {
+    // v5.1: what is **not** domestic resolves through DoH bound to `PROXY` (see [`FOREIGN_DOH`]), so an
+    // overseas lookup can no longer reach the carrier as plaintext UDP on 53. mihomo/clash-rs refuse the whole
+    // file when `enable: true` and `nameserver` is empty, so the list is a constant, not a config field: a
+    // user-supplied resolver can only land in the domestic policy below, where plaintext is the point.
+    for entry in FOREIGN_DOH {
+        out.push_str(&format!("    - \"{}\"\n", yaml_escape(entry)));
+    }
+    // The domestic half. `dns.direct_dns` is the user's own resolver list (default `223.5.5.5/119.29.29.29`);
+    // it is no longer the main nameserver, it is the answer for the names that must stay local and fast.
+    let domestic: Vec<&str> = if cfg.dns.direct_dns.is_empty() {
         warnings.push(
             "dns.direct_dns is empty; the installer defaults 223.5.5.5 / 119.29.29.29 were written instead \
              (mihomo rejects an empty nameserver list)"
@@ -289,16 +323,15 @@ pub fn render(input: &RenderInput<'_>) -> Rendered {
     } else {
         cfg.dns.direct_dns.iter().map(String::as_str).collect()
     };
-    for entry in nameservers {
-        out.push_str(&format!("    - \"{}\"\n", yaml_escape(entry)));
+    out.push_str("  nameserver-policy:\n");
+    out.push_str(&format!("    \"{}\":\n", yaml_escape(DOMESTIC_POLICY_KEY)));
+    for entry in domestic {
+        out.push_str(&format!("      - \"{}\"\n", yaml_escape(entry)));
     }
-    if !compat_domains.is_empty() {
-        out.push_str("  nameserver-policy:\n");
-        for domain in &compat_domains {
-            out.push_str(&format!("    \"{}\":\n", yaml_escape(domain)));
-            for doh in AGENT_COMPAT_DOH {
-                out.push_str(&format!("      - \"{}\"\n", doh));
-            }
+    for domain in &compat_domains {
+        out.push_str(&format!("    \"{}\":\n", yaml_escape(domain)));
+        for doh in AGENT_COMPAT_DOH {
+            out.push_str(&format!("      - \"{}\"\n", doh));
         }
     }
     out.push('\n');
@@ -687,30 +720,83 @@ pub fn check(yaml: &str) -> Vec<String> {
         }
     }
 
-    // dns: `enable: true` with an empty `nameserver` is refused by mihomo outright ("if DNS configuration
-    // is turned on, NameServer cannot be empty"), so the file would never start the core.
+    // v5.1: `respect-rules: true` and a DoH main resolver cannot be optional any more — a file that lost them
+    // is back to plaintext resolution, which is the leak this release is about.
+    if !lines.iter().any(|line| line.trim() == "respect-rules: true") {
+        violations.push("dns.respect-rules: true is required once the main resolvers are DoH".to_string());
+    }
     if let Some(at) = lines.iter().position(|line| line.trim() == "nameserver:") {
-        let entries = lines[at + 1..]
+        let entries: Vec<&str> = lines[at + 1..]
             .iter()
             .take_while(|line| line.trim().is_empty() || line.starts_with("    "))
             .filter(|line| line.trim_start().starts_with("- "))
-            .count();
-        if entries == 0 {
+            .map(|line| line.trim().trim_start_matches("- ").trim_matches('"'))
+            .collect();
+        if entries.is_empty() {
             violations.push("nameserver must list at least one resolver".to_string());
+        }
+        for entry in &entries {
+            if !(entry.starts_with("https://") || entry.starts_with("tls://")) {
+                violations.push(format!(
+                    "main resolver {entry} is plaintext; only nameserver-policy may hold a plain resolver"
+                ));
+            } else if !entry.contains('#') {
+                violations.push(format!(
+                    "main resolver {entry} must name its outbound (`#…`) so the rule engine cannot dial it DIRECT"
+                ));
+            }
+        }
+    }
+    // The bootstrap pair is what a DoH endpoint named by host is reached through; it must exist and must be a
+    // literal address (a host there would be a lookup that needs the very resolver it is bootstrapping).
+    match lines.iter().position(|line| line.trim() == "default-nameserver:") {
+        None => violations.push("dns.default-nameserver is required beside a DoH nameserver".to_string()),
+        Some(at) => {
+            let bootstrap: Vec<&str> = lines[at + 1..]
+                .iter()
+                .take_while(|line| line.trim().is_empty() || line.starts_with("    "))
+                .filter(|line| line.trim_start().starts_with("- "))
+                .map(|line| line.trim().trim_start_matches("- ").trim_matches('"'))
+                .collect();
+            if bootstrap.is_empty() {
+                violations.push("dns.default-nameserver must list at least one literal address".to_string());
+            }
+            for entry in bootstrap {
+                if entry.parse::<std::net::IpAddr>().is_err() {
+                    violations.push(format!("dns.default-nameserver entry {entry} is not a literal address"));
+                }
+            }
         }
     }
 
-    // Agent compat policy: every DoH entry under `nameserver-policy` must be bound to the PROXY group, so a
-    // mainland network never reaches the encrypted resolver over plaintext local DNS or a polluted answer.
+    // dns.nameserver-policy (v5.1): an encrypted resolver must name the outbound it dials through, so
+    // `respect-rules` can never route a DoH dial DIRECT; a plaintext resolver is allowed only under the one
+    // key the renderer itself classifies as domestic, because keeping those names off the overseas DoH is the
+    // whole point of that block.
     if let Some(at) = lines.iter().position(|line| line.trim() == "nameserver-policy:") {
-        let policy_entries = lines[at + 1..]
-            .iter()
-            .take_while(|line| line.trim().is_empty() || line.starts_with("    "))
-            .filter(|line| line.trim_start().starts_with("- "))
-            .map(|line| line.trim_matches('"'));
-        for entry in policy_entries {
-            if !entry.contains("#PROXY") {
-                violations.push(format!("compat DoH resolver {entry} must be bound to the PROXY group (#PROXY)"));
+        let mut under_domestic_key = false;
+        for line in &lines[at + 1..] {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if !line.starts_with("    ") {
+                break;
+            }
+            let trimmed = line.trim();
+            if let Some(key) = trimmed.strip_suffix(':') {
+                under_domestic_key = key.trim_matches('"') == DOMESTIC_POLICY_KEY;
+                continue;
+            }
+            let Some(entry) = trimmed.strip_prefix("- ") else { continue };
+            let entry = entry.trim_matches('"');
+            let encrypted = entry.starts_with("https://") || entry.starts_with("tls://");
+            if encrypted && !entry.contains('#') {
+                violations.push(format!("policy resolver {entry} must be bound to an outbound (`#PROXY`)"));
+            }
+            if !encrypted && !under_domestic_key {
+                violations.push(format!(
+                    "policy resolver {entry} is plaintext outside the domestic block; overseas names must use DoH"
+                ));
             }
         }
     }
@@ -1544,19 +1630,68 @@ mod tests {
         let mut cfg = sample_cfg();
         cfg.dns.direct_dns.clear();
         let rendered = render_with(&cfg, None);
-        assert!(rendered.yaml.contains("  nameserver:\n    - \"223.5.5.5\"\n    - \"119.29.29.29\"\n"), "{}", rendered.yaml);
+        // v5.1: the main list is DoH; the installer defaults are the foreign block's bootstrap and the
+        // domestic policy's resolvers, not the main nameserver any more.
+        assert!(rendered.yaml.contains("  default-nameserver:\n    - \"223.5.5.5\"\n    - \"119.29.29.29\"\n"), "{}", rendered.yaml);
+        assert!(
+            rendered.yaml.contains(&format!(
+                "  nameserver-policy:\n    \"{DOMESTIC_POLICY_KEY}\":\n      - \"223.5.5.5\"\n      - \"119.29.29.29\"\n"
+            )),
+            "{}",
+            rendered.yaml
+        );
         assert!(rendered.warnings.iter().any(|w| w.contains("direct_dns is empty")), "{:?}", rendered.warnings);
         assert!(check(&rendered.yaml).is_empty(), "{:?}", check(&rendered.yaml));
 
         // And the invariant catches an empty list regardless of how it got there.
-        let broken = rendered.yaml.replace("    - \"223.5.5.5\"\n", "").replace("    - \"119.29.29.29\"\n", "");
+        let broken = rendered
+            .yaml
+            .replace("    - \"https://1.1.1.1/dns-query#PROXY\"\n", "")
+            .replace("    - \"https://8.8.8.8/dns-query#PROXY\"\n", "");
         assert!(check(&broken).iter().any(|v| v.contains("nameserver must list")), "{:?}", check(&broken));
 
-        // A configured list is used as written, with no warning.
+        // A configured list is used as written for the domestic block, with no warning.
         cfg.dns.direct_dns = vec!["1.1.1.1".to_string()];
         let rendered = render_with(&cfg, None);
-        assert!(rendered.yaml.contains("    - \"1.1.1.1\"\n"));
+        assert!(rendered.yaml.contains("      - \"1.1.1.1\"\n"));
         assert!(!rendered.warnings.iter().any(|w| w.contains("direct_dns")));
+    }
+
+    /// v5.1: the whole point of the DNS change is that a plaintext resolver cannot come back as the main one,
+    /// and that a plaintext entry cannot appear outside the domestic block.
+    #[test]
+    fn the_dns_block_is_doh_bound_with_a_bootstrap_and_one_domestic_exception() {
+        let cfg = sample_cfg();
+        let rendered = render_with(&cfg, None);
+        let yaml = &rendered.yaml;
+        assert!(yaml.contains("  respect-rules: true\n"), "{yaml}");
+        assert!(
+            yaml.contains("  nameserver:\n    - \"https://1.1.1.1/dns-query#PROXY\"\n    - \"https://8.8.8.8/dns-query#PROXY\"\n"),
+            "{yaml}"
+        );
+        assert!(check(yaml).is_empty(), "{:?}", check(yaml));
+
+        // A plaintext main resolver is refused outright.
+        let plain = yaml.replace(
+            "    - \"https://1.1.1.1/dns-query#PROXY\"\n    - \"https://8.8.8.8/dns-query#PROXY\"\n",
+            "    - \"223.5.5.5\"\n",
+        );
+        assert!(check(&plain).iter().any(|v| v.contains("is plaintext")), "{:?}", check(&plain));
+
+        // So is a DoH entry that forgot the outbound.
+        let unbound = yaml.replace("https://1.1.1.1/dns-query#PROXY", "https://1.1.1.1/dns-query");
+        assert!(check(&unbound).iter().any(|v| v.contains("must name its outbound")), "{:?}", check(&unbound));
+
+        // And a plaintext resolver smuggled under a non-domestic policy key.
+        let smuggled = yaml.replace(
+            &format!("    \"{DOMESTIC_POLICY_KEY}\":\n"),
+            "    \"+.example.com\":\n",
+        );
+        assert!(check(&smuggled).iter().any(|v| v.contains("plaintext outside the domestic block")), "{:?}", check(&smuggled));
+
+        // respect-rules is not optional either.
+        let no_rules = yaml.replace("  respect-rules: true\n", "");
+        assert!(check(&no_rules).iter().any(|v| v.contains("respect-rules: true is required")), "{:?}", check(&no_rules));
     }
 
     #[test]
@@ -1617,7 +1752,11 @@ mod tests {
         // H4: compat now defaults on, so the off-case must state the operator's explicit choice.
         cfg.dns.agent_compat.enabled = false;
         let rendered = render_with(&cfg, None);
-        assert!(!rendered.yaml.contains("nameserver-policy:"));
+        // v5.1: the policy block itself is no longer optional — it carries the domestic-direct exception that
+        // keeps `+.cn` off the DoH path. What compat adds on top is the per-domain DoH + fake-ip-filter entry.
+        assert!(rendered.yaml.contains("nameserver-policy:"));
+        assert!(rendered.yaml.contains(DOMESTIC_POLICY_KEY));
+        assert!(!rendered.yaml.contains(&format!("    \"+.claude.ai\":")));
         assert!(!rendered.yaml.contains("+.claude.ai"));
         assert!(check(&rendered.yaml).is_empty(), "{:?}", check(&rendered.yaml));
         // The default (absent choice) is on and renders all 17 built-ins.
