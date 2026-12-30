@@ -1968,7 +1968,9 @@ mod tests {
             .expect("yaml");
         let report = reload_rendered(&paths, &[]).expect("reload verified");
         let expected = format!("interface-name={}", pinned_adapter());
-        assert_eq!(report.verified, vec![expected.clone()]);
+        // The report also names the rules it read back; the mock answers without a `rules` array, which is
+        // reported as such rather than quietly passing as "0 rules".
+        assert_eq!(report.verified, vec![expected.clone(), "rules: absent from GET /configs".to_string()]);
         assert!(report.summary.contains(&expected), "{}", report.summary);
 
         std::fs::write(bin.join("config.generated.yaml"), rendered_yaml("Other Adapter"))
