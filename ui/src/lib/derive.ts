@@ -792,9 +792,12 @@ export function takeoverEvidenceOk(status: StatusSnapshot | null | undefined): b
   );
 }
 
-/** Seconds since `HH:MM:SS` on the same machine clock. `NaN` when absent or unparsable. */
+/** Seconds since `HH:MM:SS` (or a full `YYYY-MM-DD HH:MM:SS` stamp) on the same machine clock. `NaN` when absent or unparsable. */
 function secondsSinceStamp(stamp: string, now: Date): number {
-  const match = /^(\d{2}):(\d{2}):(\d{2})$/.exec(stamp.trim());
+  // The service writes `local_stamp()` = `YYYY-MM-DD HH:MM:SS`; older status files carry the bare clock time.
+  // Only the clock part is compared, so a freshly written stamp is never read as unparsable ("数据过期").
+  const clock = stamp.trim().includes(" ") ? stamp.trim().split(/\s+/).pop() ?? "" : stamp.trim();
+  const match = /^(\d{2}):(\d{2}):(\d{2})$/.exec(clock);
   if (!match) return Number.NaN;
   const at = Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]);
   const current = now.getHours() * 3600 + now.getMinutes() * 60 + now.getSeconds();
@@ -834,7 +837,9 @@ export function curveSegments(samples: LiveSample[], maxGapSeconds = 3): LiveSam
 }
 
 function secondsOf(stamp: string): number {
-  const parts = stamp.split(":").map(Number);
+  // Same tolerance as `secondsSinceStamp`: a full stamp is plotted by its clock part, never dropped.
+  const clock = stamp.trim().includes(" ") ? stamp.trim().split(/\s+/).pop() ?? "" : stamp.trim();
+  const parts = clock.split(":").map(Number);
   if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return Number.NaN;
   return parts[0] * 3600 + parts[1] * 60 + parts[2];
 }

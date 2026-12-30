@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { ConfigDto } from "../lib/ipc";
+import type { ConfigDto, CoreInfoDto } from "../lib/ipc";
 import * as ipc from "../lib/ipc";
 import { useI18n } from "../lib/i18n";
 import {
@@ -74,6 +74,34 @@ export function SettingsZone({ config, actions }: { config: ConfigDto | null; ac
   const [auditDebounce, setAuditDebounce] = useState("30");
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [builtinOpen, setBuiltinOpen] = useState(false);
+  /**
+   * The core the service actually runs, read from `read_core_info` (generated YAML + status.json) instead of
+   * the config file: after a core switch the old pair (Meta / gvisor from the mihomo era) is no longer what
+   * is on the machine, so the header must not repeat it.
+   */
+  const [coreInfo, setCoreInfo] = useState<CoreInfoDto | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    void ipc
+      .readCoreInfo()
+      .then((info) => {
+        if (alive) setCoreInfo(info);
+      })
+      .catch(() => {
+        // A missing core reading is not an error to shout about: the header falls back to "TUN" with no name.
+        if (alive) setCoreInfo(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const runningCore = coreInfo?.coreKind?.trim() || config?.coreKind?.trim() || "";
+  const runningAdapter = coreInfo?.tunAdapter?.trim() || "";
+  // The stack only exists for mihomo (`gvisor` / `system`); reading it off a clash-rs build is what printed
+  // "TUN Meta (gvisor)" over a fork that has neither a Meta adapter nor a gvisor stack.
+  const runningStack = runningCore === "mihomo" ? config?.tunStack?.trim() || "" : "";
 
   const proxyPolicies = [
     { id: "managed", label: t("set.managed") },
@@ -186,9 +214,9 @@ export function SettingsZone({ config, actions }: { config: ConfigDto | null; ac
         {t("set.summary", {
           state: config?.present ? t("set.configLoaded") : t("set.configMissing"),
           port: config?.controllerPort ?? "—",
-          adapter: config?.tunAdapter ?? "—",
-          stack: config?.tunStack ?? "—",
+          core: runningCore || "—",
         })}
+        {` · TUN${runningAdapter ? ` ${runningAdapter}` : ""}${runningStack ? ` (${runningStack})` : ""}`}
       </div>
 
       {/* Common: the settings most people touch, kept to one screen. */}

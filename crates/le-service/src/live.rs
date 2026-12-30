@@ -13,7 +13,7 @@ use le_core::fsx::local_stamp;
 use le_core::status::StatusSnapshot;
 use le_core::takeover::{LiveConnection, LiveSample};
 use le_core::win::{adapter, route};
-use le_core::{AppPaths, LocalEgressConfig};
+use le_core::{AppPaths, CoreKind, LocalEgressConfig};
 
 /// One beat: 1 s. A dead controller times out in 700 ms so the heartbeat is never stalled (M5).
 pub const SAMPLE_PERIOD: Duration = Duration::from_secs(1);
@@ -40,12 +40,13 @@ impl LiveSampler {
         settings: &LocalEgressConfig,
         status: &mut StatusSnapshot,
         stop: &AtomicBool,
+        core: CoreKind,
     ) {
         if stop.load(Ordering::SeqCst) {
             return;
         }
         let stamp = local_stamp();
-        self.evidence_chain(settings, status, &stamp);
+        self.evidence_chain(settings, status, &stamp, core);
         match ControllerClient::with_timeout(&paths.controller_file(), CONTROLLER_TIMEOUT) {
             Err(err) => self.degrade(status, &err.to_string()),
             Ok(client) => {
@@ -88,7 +89,7 @@ impl LiveSampler {
                         status.live.down_bps = Some(down);
                         status.live.active = Some(summary.active);
                         status.live.rows = recent_rows(&summary.rows);
-                        status.live.push_sample(LiveSample { time: stamp, up, down });
+                        status.live.push_sample(LiveSample { time: clock_time(&stamp), up, down });
                         // Exit IP/country is the last real probe reading, not a fresh 1 s controller field;
                         // the view labels it with the check timestamp (never as live traffic).
                         let fresh = status.audit.last.as_ref().filter(|_| !status.audit.expired);
@@ -101,8 +102,19 @@ impl LiveSampler {
     }
 
     /// M3: adapter name + ifIndex, default-route owner, and the last verify verdict with its stamp.
-    fn evidence_chain(&self, settings: &LocalEgressConfig, status: &mut StatusSnapshot, stamp: &str) {
-        let name = settings.tun.adapter_name.trim();
+    ///
+    /// The device name comes from the core that is running ([`le_core::config::tun_device_name`]), not from
+    /// `tun.adapter_name` in the config file: a fork run creates `LocalEgress-TUN` and never the mihomo-era
+    /// `Meta`, so reading the config would report a healthy tunnel as absent and a leftover as ours.
+    fn evidence_chain(
+        &self,
+        settings: &LocalEgressConfig,
+        status: &mut StatusSnapshot,
+        stamp: &str,
+        core: CoreKind,
+    ) {
+        let device = le_core::config::tun_device_name(core, &settings.tun);
+        let name = device.trim();
         let ours = adapter::find_by_name(name).ok().flatten();
         status.live.adapter_name = ours.as_ref().map_or_else(|| name.to_string(), |a| a.name.clone());
         status.live.adapter_if_index = ours.as_ref().map_or(0, |a| a.if_index);
@@ -150,6 +162,17 @@ fn measured_rate(total: u64, prev: u64, secs: f64) -> u64 {
     (total.saturating_sub(prev) as f64 / secs).round() as u64
 }
 
+/// `HH:MM:SS` out of the `YYYY-MM-DD HH:MM:SS` stamp the service writes.
+///
+/// The sample list is plotted by clock time only (M4: `curveSegments` splits on a second-level gap), so a
+/// full stamp in `time` would leave every beat unparsable and the curve drawn as one isolated dot per second.
+fn clock_time(stamp: &str) -> String {
+    match stamp.split_once(' ') {
+        Some((_, time)) if !time.trim().is_empty() => time.trim().to_string(),
+        _ => stamp.trim().to_string(),
+    }
+}
+
 fn recent_rows(rows: &[le_core::connections::ConnectionRow]) -> Vec<LiveConnection> {
     rows.iter()
         .take(le_core::takeover::MAX_LIVE_ROWS)
@@ -165,6 +188,15 @@ fn recent_rows(rows: &[le_core::connections::ConnectionRow]) -> Vec<LiveConnecti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sample clock must match the plot's contract: `HH:MM:SS`, never the full stamp the service keeps
+    /// for `live.updatedAt`, or every beat lands on an unparsable gap and the curve loses its line.
+    #[test]
+    fn sample_clock_is_hh_mm_ss() {
+        assert_eq!(clock_time("2026-12-30 14:09:59"), "14:09:59");
+        assert_eq!(clock_time("14:09:59"), "14:09:59");
+        assert_eq!(clock_time(""), "");
+    }
 
     #[test]
     fn rate_fallback_never_underflows_or_guesses() {

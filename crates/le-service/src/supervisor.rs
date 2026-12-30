@@ -259,7 +259,7 @@ impl Supervisor {
         let mut hotspot = HotspotRuntime::new(&paths, &settings, &logs);
         let mut live = LiveState::new(&settings);
         let mut follow = FollowGuard::new();
-        live.observe(&paths, &settings, &mut status);
+        live.observe(&paths, &settings, &mut status, active_core);
         self.publish(&paths, &mut status, &logs);
 
         // ---- the thunder check's gate (spec S1–S3) -------------------------
@@ -328,6 +328,7 @@ impl Supervisor {
                     &mut core,
                     ReadyCheck {
                         paths: &paths,
+                        core: active_core,
                         settings: &settings,
                         status: &mut status,
                         logs: &logs,
@@ -571,6 +572,7 @@ impl Supervisor {
                     &mut tun_baseline,
                     &mut tun_healed,
                     &mut ledger,
+                    &mut live_sampler,
                     &request,
                 );
                 last_tun_fail = (status.service == TUN_START_FAILED).then(Instant::now);
@@ -597,6 +599,7 @@ impl Supervisor {
                     &mut tun_baseline,
                     &mut tun_healed,
                     &mut ledger,
+                    &mut live_sampler,
                     &request,
                 );
                 last_tun_fail = (status.service == TUN_START_FAILED).then(Instant::now);
@@ -750,6 +753,7 @@ impl Supervisor {
                         &mut core,
                         ReadyCheck {
                             paths: &paths,
+                            core: active_core,
                             settings: &settings,
                             status: &mut status,
                             logs: &logs,
@@ -801,7 +805,7 @@ impl Supervisor {
             if Instant::now() >= next_tick {
                 // The live facts first, the hotspot second: yielding the tunnel is what sets `adapter` to
                 // false in hotspot mode, and an observation taken afterwards must not argue with it.
-                if live.observe(&paths, &settings, &mut status) {
+                if live.observe(&paths, &settings, &mut status, active_core) {
                     logs.guard(&format!(
                         "config/localegress.json changed on disk; live state re-read: preset {}, upstream {}",
                         status.preset, status.active_upstream
@@ -856,7 +860,7 @@ impl Supervisor {
             if Instant::now() >= next_sample {
                 next_sample = Instant::now() + live::SAMPLE_PERIOD;
                 if status.takeover.taken_over() && status.health && core.is_some() {
-                    live_sampler.sample(&paths, &settings, &mut status, stop);
+                    live_sampler.sample(&paths, &settings, &mut status, stop, active_core);
                 } else {
                     live_sampler.standby(&mut status);
                 }
@@ -1474,6 +1478,7 @@ impl Supervisor {
         tun_baseline: &mut Option<TunnelId>,
         tun_healed: &mut bool,
         ledger: &mut Ledger,
+        live_sampler: &mut LiveSampler,
         request: &TakeoverIntent,
     ) {
         let word = request.word();
@@ -1488,7 +1493,7 @@ impl Supervisor {
         status.takeover.requested_by = by.to_string();
 
         if word == "release" {
-            self.release_takeover(paths, settings, status, logs, audit, core, by, started);
+            self.release_takeover(paths, settings, status, logs, audit, core, active_core, by, started);
             return;
         }
 
@@ -1568,6 +1573,7 @@ impl Supervisor {
                 core,
                 ReadyCheck {
                     paths,
+                    core: active_core,
                     settings,
                     status,
                     logs,
@@ -1610,6 +1616,10 @@ impl Supervisor {
             &[("result", "ok"), ("verify", "ok"), ("elapsed_ms", &status.takeover.elapsed_ms.to_string())],
         );
         audit.request_recheck("takeover-enter", &logs.watcher);
+        // M: one real beat right here, published together with the taken-over state — the first window that
+        // reads `taken-over` then already has a reading and a whole evidence chain, instead of "no reading"
+        // and a degraded capsule until the next 1 s beat lands.
+        live_sampler.sample(paths, settings, status, stop, active_core);
         self.publish(paths, status, logs);
         logs.guard("takeover finished: controller answered and the TUN adapter is up; a re-check was asked for");
     }
@@ -1623,6 +1633,7 @@ impl Supervisor {
         logs: &Logs,
         audit: &mut AuditRuntime,
         core: &mut Option<CoreProcess>,
+        active_core: CoreKind,
         by: &str,
         started: Instant,
     ) {
@@ -1656,7 +1667,7 @@ impl Supervisor {
         status.recovery_blocked_reason.clear();
         self.publish(paths, status, logs);
 
-        let cleared = tun_heal::remove_stale_adapter_detailed(&settings.tun.adapter_name);
+        let cleared = tun_heal::remove_stale_adapter_detailed(&expected_tun_adapter_name_for(settings, active_core));
         let clear_word = match cleared.0 {
             tun_heal::HealOutcome::Removed => "removed",
             tun_heal::HealOutcome::NotOurs => "none",
@@ -1925,6 +1936,7 @@ impl Supervisor {
             core,
             ReadyCheck {
                 paths,
+                core: active_core,
                 settings,
                 status,
                 logs,
@@ -2051,6 +2063,7 @@ impl Supervisor {
                 core,
                 ReadyCheck {
                     paths,
+                    core: to,
                     settings: &next_settings,
                     status,
                     logs,
@@ -2136,6 +2149,7 @@ impl Supervisor {
                 core,
                 ReadyCheck {
                     paths,
+                    core: previous,
                     settings: &restored,
                     status,
                     logs,
@@ -2601,14 +2615,14 @@ impl Supervisor {
         core: &mut Option<CoreProcess>,
         check: ReadyCheck<'_>,
     ) -> bool {
-        let ReadyCheck { paths, settings, status, logs, log_offset, tun_baseline, tun_healed, budget } = check;
+        let ReadyCheck { paths, core: verifying_core, settings, status, logs, log_offset, tun_baseline, tun_healed, budget } = check;
         // R2/L5: a verifier that stood down must say so and why — a missing line would read as "verified".
         // The expected adapter name is taken from the core that is being verified: mihomo binds the
         // configured `tun.adapter_name` (`Meta` by default), while the fork writes `tun.device-id:
         // LocalEgress-TUN` in its translated YAML and never creates an adapter called `Meta`. Searching
         // for the wrong core's name can only report a healthy tunnel as absent (or a leftover as serving).
-        let tun_name = expected_tun_adapter_name(settings);
-        let core_name = settings.core.as_str();
+        let tun_name = expected_tun_adapter_name_for(settings, verifying_core);
+        let core_name = verifying_core.as_str();
         let note = |result: &str, pairs: &[(&str, &str)]| {
             let line = verify_evidence_line(core_name, &tun_name, result, pairs);
             logs.watcher.write_line(&line).ok();
@@ -3167,8 +3181,10 @@ impl Supervisor {
 /// window fall back to the default route — which *is* the TUN, so it printed `Meta / 198.18.0.1` and
 /// `route direct` while the tunnel was in fact carrying everything.
 struct LiveState {
-    /// `tun.adapter_name` from the loaded config.
-    tun_name: String,
+    /// `tun` block from the loaded config. The device name is not cached: it is derived from the core that
+    /// is running right now (see [`le_core::config::tun_device_name`]), because a fork run never creates the
+    /// mihomo-era `Meta` adapter the config still names.
+    tun: le_core::config::TunConfig,
     upstream: UpstreamName,
     preset: String,
     /// Last measured physical egress; refreshed slowly because it walks the route table.
@@ -3230,7 +3246,7 @@ impl UpstreamName {
 impl LiveState {
     fn new(settings: &LocalEgressConfig) -> Self {
         Self {
-            tun_name: settings.tun.adapter_name.clone(),
+            tun: settings.tun.clone(),
             upstream: UpstreamName::from_config(settings),
             preset: settings.rules.preset.as_str().to_string(),
             outbound: String::new(),
@@ -3268,7 +3284,7 @@ impl LiveState {
         };
         let upstream = UpstreamName::from_config(&cfg);
         let upstream_changed = upstream != self.upstream;
-        self.tun_name = cfg.tun.adapter_name.clone();
+        self.tun = cfg.tun.clone();
         self.preset = cfg.rules.preset.as_str().to_string();
         self.upstream = upstream;
         if upstream_changed {
@@ -3288,11 +3304,13 @@ impl LiveState {
         paths: &AppPaths,
         settings: &LocalEgressConfig,
         status: &mut StatusSnapshot,
+        core: CoreKind,
     ) -> bool {
         let reloaded = self.refresh(paths);
         status.preset = self.preset.clone();
         status.active_upstream = self.upstream.label();
-        status.adapter = self.tunnel_is_up();
+        // The live core, not the boot-time settings copy, names the device: a switch changes it mid-run.
+        status.adapter = self.tunnel_is_up(core);
 
         // A 20 s cadence for the egress: the answer only changes when a NIC is plugged or a route moves.
         let now = Instant::now();
@@ -3313,8 +3331,9 @@ impl LiveState {
         reloaded
     }
 
-    fn tunnel_is_up(&self) -> bool {
-        let name = self.tun_name.trim();
+    fn tunnel_is_up(&self, core: CoreKind) -> bool {
+        let name = le_core::config::tun_device_name(core, &self.tun);
+        let name = name.trim();
         if name.is_empty() {
             return false;
         }
@@ -3566,6 +3585,9 @@ impl Logs {
 /// argument list stays inside clippy's limit.
 struct ReadyCheck<'a> {
     paths: &'a AppPaths,
+    /// The core being verified. Never the boot-time settings.core copy: a switch or a takeover can run a
+    /// different core than the one the service booted with, and each core names its own TUN device.
+    core: CoreKind,
     settings: &'a LocalEgressConfig,
     status: &'a mut StatusSnapshot,
     logs: &'a Logs,
@@ -3827,23 +3849,13 @@ fn tun_error_line(paths: &AppPaths, log_offset: u64) -> Option<String> {
         .find(|line| TUN_START_ERROR_MARKERS.iter().any(|marker| line.contains(marker)))
 }
 
-/// The adapter name the current core is expected to create.
-///
-/// mihomo renders `tun.interface-name` from the app config (`Meta` by default, or a user-chosen name);
-/// the fork translation always overwrites that key with `tun.device-id: LocalEgress-TUN`. Verification
-/// therefore cannot use one fixed name for both cores.
-fn expected_tun_adapter_name(settings: &LocalEgressConfig) -> String {
-    expected_tun_adapter_name_for(settings, settings.core)
-}
-
-/// The same question with the live core passed explicitly: after a live switch the boot-time `settings.core`
-/// copy no longer says which tunnel the service is running, so j4.8's "is this device ours?" must ask with
-/// `active_core`.
+/// The adapter name a core is expected to create: mihomo renders `tun.interface-name` from the app config
+/// (`Meta` by default, or a user-chosen name); the fork translation always overwrites that key with
+/// `tun.device-id: LocalEgress-TUN`. Verification therefore cannot use one fixed name for both cores, and it
+/// must ask with the core that is actually being verified — after a live switch the boot-time
+/// `settings.core` copy no longer says which core the service runs.
 fn expected_tun_adapter_name_for(settings: &LocalEgressConfig, core: CoreKind) -> String {
-    match core {
-        CoreKind::Mihomo => settings.tun.adapter_name.trim().to_string(),
-        CoreKind::ClashRs => clashrs::FORK_TUN_DEVICE_ID.to_string(),
-    }
+    le_core::config::tun_device_name(core, &settings.tun)
 }
 
 /// One `verify` evidence line, with the core and the expected adapter name ahead of the detail pairs so
@@ -3987,6 +3999,12 @@ mod tests {
     use super::*;
     use le_core::fsx::atomic_write;
 
+    /// The boot-time form of the name question (no explicit live core): mihomo takes `tun.adapter_name`,
+    /// the fork always creates `LocalEgress-TUN`.
+    fn expected_tun_adapter_name(settings: &LocalEgressConfig) -> String {
+        expected_tun_adapter_name_for(settings, settings.core)
+    }
+
     fn lab(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "le-r2-sup-{tag}-{}-{}",
@@ -4067,6 +4085,16 @@ mod tests {
         cfg.tun.adapter_name = "Meta".to_string();
         cfg.core = CoreKind::ClashRs;
         assert_eq!(expected_tun_adapter_name(&cfg), "LocalEgress-TUN");
+    }
+
+    #[test]
+    fn verify_uses_the_core_being_verified_not_the_boot_copy() {
+        // A config that still names mihomo (or was never rewritten) must not make a fork run look for `Meta`:
+        // the device question is answered by the core the service is actually verifying.
+        let mut cfg = LocalEgressConfig::default();
+        cfg.core = CoreKind::Mihomo;
+        assert_eq!(expected_tun_adapter_name_for(&cfg, CoreKind::ClashRs), "LocalEgress-TUN");
+        assert_eq!(expected_tun_adapter_name_for(&cfg, CoreKind::Mihomo), cfg.tun.adapter_name);
     }
 
     #[test]
@@ -4185,7 +4213,7 @@ mod tests {
         let mut status = StatusSnapshot::default();
         let paths = AppPaths::from_root(lab("live-fields"));
 
-        live.observe(&paths, &cfg, &mut status);
+        live.observe(&paths, &cfg, &mut status, cfg.core);
         assert_eq!(
             status.active_upstream,
             format!("{} {}:{}", cfg.upstream.kind.as_str(), cfg.upstream.host, cfg.upstream.port)
@@ -4208,7 +4236,7 @@ mod tests {
         let mut status = StatusSnapshot::default();
         let paths = AppPaths::from_root(lab("live-reachable"));
 
-        live.observe(&paths, &cfg, &mut status);
+        live.observe(&paths, &cfg, &mut status, cfg.core);
 
         assert!(status.upstream, "a listening socket must read as reachable");
         drop(listener);
@@ -4231,11 +4259,11 @@ mod tests {
         let booted = LocalEgressConfig::default();
         let mut live = LiveState::new(&booted);
         let mut status = StatusSnapshot::default();
-        assert!(live.observe(&paths, &booted, &mut status), "the first beat adopts the file on disk");
+        assert!(live.observe(&paths, &booted, &mut status, booted.core), "the first beat adopts the file on disk");
         assert_eq!(status.active_upstream, "socks5 127.0.0.1:11808");
 
         // No change, no re-read: the stamp is what makes the 2 s heartbeat cheap.
-        assert!(!live.observe(&paths, &booted, &mut status));
+        assert!(!live.observe(&paths, &booted, &mut status, booted.core));
 
         // The window switched upstream. A distinct length keeps the change visible even on a coarse clock.
         atomic_write(
@@ -4243,7 +4271,7 @@ mod tests {
             br#"{"version":1,"upstream":{"type":"http","host":"127.0.0.1","port":57777}}"#,
         )
         .expect("hot-reloaded config");
-        assert!(live.observe(&paths, &booted, &mut status), "the rewrite must be noticed");
+        assert!(live.observe(&paths, &booted, &mut status, booted.core), "the rewrite must be noticed");
         assert_eq!(
             status.active_upstream, "http 127.0.0.1:57777",
             "the heartbeat reports the endpoint the file names now, not the one it booted with"
@@ -4251,7 +4279,7 @@ mod tests {
 
         // A garbage file (an older build's write, a hand edit) must not blank the live facts.
         atomic_write(&paths.config_file(), b"{ not json").expect("broken config");
-        assert!(!live.observe(&paths, &booted, &mut status));
+        assert!(!live.observe(&paths, &booted, &mut status, booted.core));
         assert_eq!(status.active_upstream, "http 127.0.0.1:57777");
         let _ = fs::remove_dir_all(&root);
     }

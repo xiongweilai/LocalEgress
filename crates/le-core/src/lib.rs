@@ -54,6 +54,7 @@ pub use config::{
     ProxyPolicyMode, RulesConfig, RulesPreset, SupervisorConfig, TunConfig, TunStack,
     UpstreamConfig, UpstreamKind, CONFIG_VERSION,
 };
+pub use config::tun_device_name;
 pub use connections::{summarize as summarize_connections, ConnectionsSummary};
 pub use controller::{ControllerClient, ControllerConfig, ControllerError, Expectation};
 pub use diag::{classify_ipv4, redact, Ipv4Class, Redaction};

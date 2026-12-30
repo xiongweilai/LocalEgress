@@ -66,14 +66,14 @@ export function RelayCenter({
       label: "audit.patch.j4.1",
       probe: "p2",
       state: auditStandby && patchable.includes("j4.1") ? "ready" : "gated",
-      reason: v6Blocked ? t("ck.standbyV6NoPatchTitle") : t("ck.killSkip.no-leak"),
+      reason: v6Blocked ? t("ck.standbyV6NoPatchTitle") : t("repair.gate.j41"),
     },
     {
       id: "j4.3",
       label: "audit.patch.j4.3",
       probe: "p6",
       state: auditStandby && patchable.includes("j4.3") ? "ready" : "gated",
-      reason: t("ck.killSkip.no-leak"),
+      reason: t("repair.gate.j43"),
     },
     {
       id: "j4.6",

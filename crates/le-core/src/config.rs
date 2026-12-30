@@ -362,6 +362,20 @@ impl Default for TunConfig {
     }
 }
 
+/// The TUN device the given core actually creates on this machine.
+///
+/// `tun.adapter_name` is the app-level name the **mihomo** channel binds (`Meta` by default). The fork never
+/// creates that device: [`crate::clashrs::translate`] rewrites `tun.interface-name` into `tun.device-id:
+/// LocalEgress-TUN` unconditionally. Every reader that asks "is our tunnel up" — health, the evidence chain,
+/// the fingerprint table — has to take the name from the core that is running, or a fork run is judged
+/// against a device that does not exist (and a leftover `Meta` adapter is mistaken for ours).
+pub fn tun_device_name(core: CoreKind, tun: &TunConfig) -> String {
+    match core {
+        CoreKind::Mihomo => tun.adapter_name.trim().to_string(),
+        CoreKind::ClashRs => crate::clashrs::FORK_TUN_DEVICE_ID.to_string(),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct IpConfig {
@@ -769,6 +783,16 @@ impl AuditConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tun_device_name_follows_the_core_that_runs() {
+        // `adapter_name` is the mihomo channel's device; the fork names its own device and ignores it.
+        let mut cfg = LocalEgressConfig::default();
+        assert_eq!(tun_device_name(CoreKind::Mihomo, &cfg.tun), "Meta");
+        cfg.tun.adapter_name = "MyTun".into();
+        assert_eq!(tun_device_name(CoreKind::Mihomo, &cfg.tun), "MyTun");
+        assert_eq!(tun_device_name(CoreKind::ClashRs, &cfg.tun), crate::clashrs::FORK_TUN_DEVICE_ID);
+    }
 
     #[test]
     fn defaults_match_the_contract_table() {
