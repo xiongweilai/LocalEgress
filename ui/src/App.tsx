@@ -6,6 +6,7 @@ import { ZoneNav } from "./components/ZoneNav";
 import type { ZoneId } from "./components/ZoneNav";
 import { TitleBar } from "./components/TitleBar";
 import { AmbientCanvas } from "./components/AmbientCanvas";
+import { FeedbackBar } from "./components/FeedbackBar";
 import { Spinner } from "./components/Primitives";
 import { TakeoverConfirmBar } from "./components/TakeoverConfirmBar";
 import {
@@ -27,14 +28,14 @@ import type {
   UpstreamEditDto,
   WriteReportDto,
 } from "./lib/ipc";
-import { Checklist } from "./views/Checklist";
 import { StatusOverview } from "./views/StatusOverview";
-import { RelayCenter } from "./views/RelayCenter";
-import { CoreManagement } from "./views/CoreManagement";
-import { SettingsZone } from "./views/SettingsZone";
-import { Diagnostics } from "./views/Diagnostics";
+import { LinkZone } from "./views/LinkZone";
+import type { LinkTab } from "./views/LinkZone";
+import { RepairZone } from "./views/RepairZone";
+import type { RepairTab } from "./views/RepairZone";
+import { SystemZone } from "./views/SystemZone";
+import type { SystemTab } from "./views/SystemZone";
 import type { RepairAction } from "./lib/repair";
-import type { DiagnosticsTab } from "./views/Diagnostics";
 
 export interface Feedback {
   tone: "ok" | "warn" | "bad" | "idle";
@@ -77,11 +78,14 @@ export function feedbackOf(report: WriteReportDto, t: Translate): Feedback {
  */
 export default function App() {
   const { t } = useI18n();
-  // I2: five zones are the only layout; the legacy TopNav, legacy views and the rollback switch are gone.
-  const [zone, setZone] = useState<ZoneId>("status");
-  /** The old check area, now a diagnostics subpage of the zone layout. */
-  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
-  const [diagnosticsTab, setDiagnosticsTab] = useState<DiagnosticsTab>("checks");
+  /**
+   * v6.0: four destinations instead of five corridors. `Diagnostics` still exists, as the last tab of
+   * 设置与系统, so the H3 "every retired view is still reachable" contract is unchanged.
+   */
+  const [zone, setZone] = useState<ZoneId>("overview");
+  const [linkTab, setLinkTab] = useState<LinkTab>("connections");
+  const [repairTab, setRepairTab] = useState<RepairTab>("checklist");
+  const [systemTab, setSystemTab] = useState<SystemTab>("basics");
   const [checkBusy, setCheckBusy] = useState(false);
   const [coreBusy, setCoreBusy] = useState(false);
   const [diag, setDiag] = useState<DiagDto | null>(null);
@@ -322,10 +326,11 @@ export default function App() {
     void onConfirmTimeout();
   }, [confirmState, onConfirmTimeout]);
 
-  /** L: one repair card, one action, one re-check — never a "fix everything" switch (L5). */  const onRepairAction = useCallback(async (action: RepairAction) => {
+  /** L: one repair card, one action, one re-check — never a "fix everything" switch (L5). */
+  const onRepairAction = useCallback(async (action: RepairAction) => {
     if (action === "open-relay") {
-      setDiagnosticsOpen(false);
-      setZone("relay");
+      setZone("repair");
+      setRepairTab("relay");
       return;
     }
     try {
@@ -590,16 +595,15 @@ export default function App() {
         <i></i>
         <i></i>
       </div>
+      <div className="atlas-orbs" aria-hidden>
+        <i></i>
+        <i></i>
+        <i></i>
+      </div>
       <div className="relative z-[1] shrink-0">
         <TitleBar subtitle={subtitle} version={version} />
       </div>
-      <ZoneNav
-        active={zone}
-        onSelect={(id) => {
-          setZone(id);
-          setDiagnosticsOpen(false);
-        }}
-      />
+      <ZoneNav active={zone} onSelect={setZone} />
       {confirm ? (
         <ConfirmDialog request={confirm} busy={switchBusy} onCancel={() => setConfirm(null)} />
       ) : null}
@@ -614,103 +618,143 @@ export default function App() {
       ) : null}
       <main className="relative z-[1] min-h-0 flex-1 overflow-y-auto">
         <div className="px-9 py-7">
-          {!diagnosticsOpen && zone === "status" ? (
-            <StatusOverview
-              snapshot={snapshot}
-              adapters={adapters}
-              config={config}
-              onCheckNow={() => void onCheckNow()}
-              checking={checkBusy}
-              onOpenChecklist={() => setZone("checklist")}
-              onOpenDiagnostics={() => setDiagnosticsOpen(true)}
-              onTakeover={(intent) => void onTakeover(intent)}
-              takeoverBusy={takeoverBusyState}
-            />
-          ) : null}
-          {!diagnosticsOpen && zone === "checklist" ? (
-            <Checklist
-              snapshot={snapshot}
-              config={config}
-              onOpenDiagnostics={() => setDiagnosticsOpen(true)}
-              onRepairAction={(action) => void onRepairAction(action)}
-              onRecheck={() => void onCheckNow()}
-              busy={takeoverBusyState || checkBusy}
-            />
-          ) : null}
-          {!diagnosticsOpen && zone === "relay" ? (
-            <RelayCenter
-              snapshot={snapshot}
-              config={config}
-              onRetry={() => setEpoch((value) => value + 1)}
-              onFeedback={setFeedback}
-              onTakeover={(intent) => void onTakeover(intent)}
-              takeoverBusy={takeoverBusyState}
-            />
-          ) : null}
-          {!diagnosticsOpen && zone === "core" ? (
-            <CoreManagement
-              snapshot={snapshot}
-              coreInfo={coreInfo}
-              onSwitchCore={(target) => void onSwitchCore(target)}
-              switching={coreBusy}
-              onOpenDiagnostics={() => {
-                setDiagnosticsTab("checks");
-                setDiagnosticsOpen(true);
-              }}
-            />
-          ) : null}
-          {!diagnosticsOpen && zone === "settings" ? (
-            <SettingsZone
-              config={config}
-              actions={{
-                ...actions,
-                onOpenDiagnostics: () => {
-                  setDiagnosticsTab("upstream");
-                  setDiagnosticsOpen(true);
-                },
-              }}
-            />
-          ) : null}
-          {diagnosticsOpen ? (
-            <Diagnostics
-              initialTab={diagnosticsTab}
-              onBack={() => {
-                setDiagnosticsOpen(false);
-                setZone("status");
-              }}
-              checks={checks ?? []}
-              checksError={checksError}
-              snapshot={snapshot}
-              config={config}
-              listeners={listeners ?? []}
-              listenersError={listenersError}
-              reloadSignal={epoch}
-              connections={connections}
-              connectionsError={connectionsError}
-              quality={quality}
-              qualityError={qualityError}
-              adapters={adapters}
-              adaptersError={adaptersError}
-              feedback={feedback}
-              busy={busyAction}
-              onSaveUpstream={onSaveUpstream}
-              onSwitchUpstream={onSwitchUpstream}
-              switching={switchBusy}
-              onDismissFeedback={() => setFeedback(null)}
-              onSaveRules={onSaveRules}
-              onExport={() => void onExport()}
-              exporting={exporting}
-              diag={diag}
-              diagError={diagError}
-              onOpenRoot={onOpenRoot}
-              onOpenSettings={() => setDiagnosticsTab("upstream")}
-              onRetryRecovery={() => void onRecovery()}
-              recovering={recovering}
-              recoveryNote={recoveryNote}
-              onFeedback={setFeedback}
-              onRefresh={() => setEpoch((value) => value + 1)}
-            />
-          ) : null}
+          <div key={zone} className="atlas-view-enter">
+            {zone === "overview" ? (
+              <>
+                {/* 统一动作反馈：总览顶部一条，任何写操作的结论都落在同一处。 */}
+                <div className="mx-auto mb-3 max-w-[980px]">
+                  <FeedbackBar feedback={feedback} onDismiss={() => setFeedback(null)} />
+                </div>
+                <StatusOverview
+                  snapshot={snapshot}
+                  adapters={adapters}
+                  config={config}
+                  connections={connections}
+                  onCheckNow={() => void onCheckNow()}
+                  checking={checkBusy}
+                  onOpenChecklist={() => {
+                    setZone("repair");
+                    setRepairTab("checklist");
+                  }}
+                  onOpenDiagnostics={() => {
+                    setZone("system");
+                    setSystemTab("tools");
+                  }}
+                  onOpenLink={() => setZone("link")}
+                  onTakeover={(intent) => void onTakeover(intent)}
+                  takeoverBusy={takeoverBusyState}
+                />
+              </>
+            ) : null}
+
+            {zone === "link" ? (
+              <LinkZone
+                connections={connections}
+                connectionsError={connectionsError}
+                snapshot={snapshot}
+                onFeedback={setFeedback}
+                onRefresh={() => setEpoch((value) => value + 1)}
+                onOpenChecks={() => {
+                  setZone("repair");
+                  setRepairTab("checks");
+                }}
+                rulesReport={feedback}
+                onSaveRules={onSaveRules}
+                rulesBusy={busyAction === "rules"}
+                tab={linkTab}
+                onTab={setLinkTab}
+              />
+            ) : null}
+
+            {zone === "repair" ? (
+              <RepairZone
+                tab={repairTab}
+                onTab={setRepairTab}
+                snapshot={snapshot}
+                config={config}
+                checks={checks ?? []}
+                checksError={checksError}
+                onRepairAction={(action) => void onRepairAction(action)}
+                onRecheck={() => void onCheckNow()}
+                onRetry={() => setEpoch((value) => value + 1)}
+                busy={takeoverBusyState || checkBusy}
+                onOpenDiagnostics={() => {
+                  setZone("system");
+                  setSystemTab("tools");
+                }}
+                onFeedback={setFeedback}
+                onTakeover={(intent) => void onTakeover(intent)}
+                takeoverBusy={takeoverBusyState}
+                onExport={() => void onExport()}
+                exporting={exporting}
+                diag={diag}
+                diagError={diagError}
+                onOpenRoot={onOpenRoot}
+                onOpenSettings={() => {
+                  setZone("system");
+                  setSystemTab("basics");
+                }}
+                onRetryRecovery={() => void onRecovery()}
+                recovering={recovering}
+                recoveryNote={recoveryNote}
+              />
+            ) : null}
+
+            {zone === "system" ? (
+              <SystemZone
+                config={config}
+                settingsActions={{
+                  ...actions,
+                  onOpenDiagnostics: () => setSystemTab("tools"),
+                }}
+                systemTab={systemTab}
+                onSystemTab={setSystemTab}
+                listeners={listeners ?? []}
+                listenersError={listenersError}
+                snapshot={snapshot}
+                reloadSignal={epoch}
+                upstreamActions={{
+                  feedback,
+                  busy: busyAction,
+                  ready,
+                  onSaveUpstream,
+                  onSwitchUpstream,
+                  switching: switchBusy,
+                  onDismissFeedback: () => setFeedback(null),
+                }}
+                adapters={adapters}
+                adaptersError={adaptersError}
+                coreInfo={coreInfo}
+                onSwitchCore={(target) => void onSwitchCore(target)}
+                coreBusy={coreBusy}
+                quality={quality}
+                qualityError={qualityError}
+                onOpenDiagnosticsTools={() => setSystemTab("tools")}
+                diagnostics={{
+                  checks: checks ?? [],
+                  checksError,
+                  connections,
+                  connectionsError,
+                  feedback,
+                  busy: busyAction,
+                  onSaveRules,
+                  onExport: () => void onExport(),
+                  exporting,
+                  diag,
+                  diagError,
+                  onOpenRoot,
+                  onRetryRecovery: () => void onRecovery(),
+                  recovering,
+                  recoveryNote,
+                  onFeedback: setFeedback,
+                  onRefresh: () => setEpoch((value) => value + 1),
+                  onBack: () => {
+                    setZone("overview");
+                  },
+                }}
+              />
+            ) : null}
+          </div>
         </div>
       </main>
       {exiting ? (
