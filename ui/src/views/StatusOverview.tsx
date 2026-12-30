@@ -112,15 +112,15 @@ export function StatusOverview({
   const adviceReason =
     firstLeak && /reason=foreign-fake-ip/.test(firstLeak.evidence) ? "foreign-fake-ip" : "";
   const advice = firstLeak ? repairCardFor(firstLeak.id, status, config, adviceReason) : null;
-  const showAdvice = leaks.length > 0 || zone.key === "down" || serviceDown;
+  const showAdvice = leaks.length > 0;
 
   const proxyOn = (status?.proxyEnable ?? 0) > 0;
 
   return (
-    <div className="mx-auto max-w-[980px]">
+    <div className="mx-auto max-w-[1060px]">
       {/* ------------------------------------------------------------- row 1 */}
-      <section className="grid grid-cols-1 gap-3 lg:grid-cols-12">
-        <div className="atlas-glass flex flex-col p-6 lg:col-span-7">
+      <section className="grid grid-cols-1 gap-3 md:grid-cols-12">
+        <div className="atlas-glass flex flex-col p-6 md:col-span-7">
           <div className="flex items-center gap-2 text-[11px] tracking-[0.04em] text-faint">
             <Dot tone={headTone} size={6} />
             <span>{t("zone.nav.overview")}</span>
@@ -184,7 +184,7 @@ export function StatusOverview({
           </div>
         </div>
 
-        <div className="grid gap-3 lg:col-span-5">
+        <div className="grid gap-3 md:col-span-5">
           <section className="atlas-glass flex flex-col justify-between p-5">
             <div className="text-[10.5px] uppercase tracking-[0.08em] text-faint">{t("bento.exit")}</div>
             <div className="mt-2 truncate font-mono text-[20px] leading-none text-ink" title={report?.exitIp || ""}>
