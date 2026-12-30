@@ -13,9 +13,11 @@ use std::io::{self, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use windows_sys::Win32::Foundation::SYSTEMTIME;
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, SYSTEMTIME,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
 };
@@ -93,26 +95,43 @@ fn wide(path: &Path) -> Vec<u16> {
 fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
     let from_wide = wide(from);
     let to_wide = wide(to);
-    // SAFETY: both buffers are NUL-terminated UTF-16 owned by this call and outlive it.
-    let ok = unsafe {
-        MoveFileExW(
-            from_wide.as_ptr(),
-            to_wide.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok == 0 {
+    // A reader can hold the destination open for a few milliseconds — an antivirus scan, the window reading
+    // the snapshot it just noticed, a file manager preview. `MoveFileExW` then fails with
+    // ERROR_ACCESS_DENIED (5) or ERROR_SHARING_VIOLATION (32), and a single attempt throws the whole publish
+    // away (field: `writing status.json failed … os error 5`, three times in one standby hour). Retry
+    // briefly — 5 + 10 + 20 + 40 ms, four retries at most, so the caller never stalls for long.
+    const BACKOFF_MS: [u64; 4] = [5, 10, 20, 40];
+    let mut retries = 0u32;
+    loop {
+        // SAFETY: both buffers are NUL-terminated UTF-16 owned by this call and outlive it.
+        let ok = unsafe {
+            MoveFileExW(
+                from_wide.as_ptr(),
+                to_wide.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
         let err = io::Error::last_os_error();
-        return Err(io::Error::new(
-            err.kind(),
-            format!(
-                "MoveFileExW({} -> {}) failed: {err}",
-                from.display(),
-                to.display()
-            ),
-        ));
+        let transient = matches!(
+            err.raw_os_error(),
+            Some(e) if e == ERROR_ACCESS_DENIED as i32 || e == ERROR_SHARING_VIOLATION as i32
+        );
+        if !transient || retries as usize >= BACKOFF_MS.len() {
+            return Err(io::Error::new(
+                err.kind(),
+                format!(
+                    "MoveFileExW({} -> {}) failed: {err} (after {retries} retries)",
+                    from.display(),
+                    to.display()
+                ),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(BACKOFF_MS[retries as usize]));
+        retries += 1;
     }
-    Ok(())
 }
 
 fn contextual(operation: &str, path: &Path, err: io::Error) -> io::Error {

@@ -298,7 +298,7 @@ impl Supervisor {
             // Before a core can create its tunnel, the machine has to be free of the previous attempt: an
             // orphan core of ours still holding the adapter, and the adapter itself when a crash left it
             // behind.
-            let heal = self.heal_before_start(&paths, &settings, &logs, "boot-start");
+            let heal = self.heal_before_start(&paths, &settings, &logs, "boot-start", active_core);
             tun_baseline = heal.baseline;
             tun_healed = heal.healed;
             // A leftover adapter that could not be removed is a hard stop: the core would bind 9090, fail to
@@ -728,7 +728,7 @@ impl Supervisor {
                             .ok();
                     }
                 }
-                let heal = self.heal_before_start(&paths, &settings, &logs, "recovery");
+                let heal = self.heal_before_start(&paths, &settings, &logs, "recovery", active_core);
                 let (tun_baseline, tun_healed) = (heal.baseline, heal.healed);
                 core = match heal.blocked {
                     Some(reason) => {
@@ -1534,7 +1534,7 @@ impl Supervisor {
         self.publish(paths, status, logs);
 
         let budget = Instant::now() + Duration::from_millis(TAKEOVER_TIMEOUT_MS);
-        let heal = self.heal_before_start(paths, settings, logs, "takeover-enter");
+        let heal = self.heal_before_start(paths, settings, logs, "takeover-enter", active_core);
         *tun_baseline = heal.baseline;
         *tun_healed = heal.healed;
         if let Some(reason) = heal.blocked {
@@ -1555,8 +1555,12 @@ impl Supervisor {
             old.terminate();
         }
         ledger.tun(TunPhase::Starting, "takeover-core-spawn", &logs.watcher);
-        let spawned = self.start_core(paths, status, logs, ledger, active_core);
-        if spawned.is_none() {
+        // P0-1 (v5.0.1): the spawned core must be **kept** in `core`. A local `spawned` was dropped when
+        // this function returned, and `Drop for CoreProcess` terminates the job (KILL_ON_JOB_CLOSE), so the
+        // engine died within a second of `verify ok` while the loop's dead-core watchdog saw `core == None`
+        // and stayed silent — "taken-over, no reading, no rollback" with nothing in the logs.
+        *core = self.start_core(paths, status, logs, ledger, active_core);
+        if core.is_none() {
             status.takeover.step("spawn: failed");
             self.takeover_line(logs, "step", &[("step", "spawn"), ("result", "failed")]);
             self.takeover_rollback(paths, status, logs, core, "no-core", by, started, false);
@@ -1912,7 +1916,7 @@ impl Supervisor {
         let mut live_settings = settings.clone();
         live_settings.core = active_core;
         let settings = &live_settings;
-        let heal = self.heal_before_start(paths, settings, logs, trigger);
+        let heal = self.heal_before_start(paths, settings, logs, trigger, active_core);
         *tun_baseline = heal.baseline;
         *tun_healed = heal.healed;
         if let Some(reason) = heal.blocked {
@@ -2040,7 +2044,7 @@ impl Supervisor {
         status.health = false;
         self.publish(paths, status, logs);
 
-        let heal = self.heal_before_start(paths, &next_settings, logs, "core-switch");
+        let heal = self.heal_before_start(paths, &next_settings, logs, "core-switch", to);
         *tun_baseline = heal.baseline;
         *tun_healed = heal.healed;
         if let Some(reason) = heal.blocked {
@@ -2126,7 +2130,7 @@ impl Supervisor {
             failed.terminate();
             logs.guard(&format!("failed core {pid} terminated during rollback"));
         }
-        let heal = self.heal_before_start(paths, &restored, logs, "core-switch-rollback");
+        let heal = self.heal_before_start(paths, &restored, logs, "core-switch-rollback", previous);
         *tun_baseline = heal.baseline;
         *tun_healed = heal.healed;
         if let Some(blocked) = heal.blocked {
@@ -2853,7 +2857,12 @@ impl Supervisor {
         settings: &LocalEgressConfig,
         logs: &Logs,
         trigger: &str,
+        core: CoreKind,
     ) -> HealReport {
+        // P0-2 (v5.0.1): the leftover adapter is the one **the core about to run** will create, not whatever
+        // `tun.adapter_name` the app config still carries. A clash-rs run creates `LocalEgress-TUN`, so asking
+        // for `Meta` walked straight into another product's Wintun node (field: `pnputil-remove-device:Meta`).
+        let tun_name = le_core::config::tun_device_name(core, &settings.tun);
         // R2/L2: one entry line naming the trigger and the layers this run actually looked at. The exit line is
         // written at each decision point below, so "clean" always carries the evidence it was decided on.
         let note = |phase: &str, verdict: &str, basis: &str| {
@@ -2871,11 +2880,7 @@ impl Supervisor {
         if self.cfg.hermetic || !has_shipped_core(paths) {
             note("exit", "skipped", if self.cfg.hermetic { "hermetic-run" } else { "no-shipped-core" });
             return HealReport {
-                baseline: if settings.tun.enabled {
-                    tunnel_id(settings.tun.adapter_name.trim())
-                } else {
-                    None
-                },
+                baseline: if settings.tun.enabled { tunnel_id(&tun_name) } else { None },
                 healed: false,
                 blocked: None,
             };
@@ -2884,7 +2889,7 @@ impl Supervisor {
             note("exit", "skipped", "tun-disabled");
             return HealReport::empty();
         }
-        let name = settings.tun.adapter_name.trim().to_string();
+        let name = tun_name;
         if name.is_empty() {
             note("exit", "skipped", "no-adapter-name");
             return HealReport::empty();
@@ -4003,6 +4008,58 @@ mod tests {
     /// the fork always creates `LocalEgress-TUN`.
     fn expected_tun_adapter_name(settings: &LocalEgressConfig) -> String {
         expected_tun_adapter_name_for(settings, settings.core)
+    }
+
+    /// P0-1 (v5.0.1): the takeover used to spawn into a local `spawned`, which `Drop for CoreProcess`
+    /// terminates on return — the engine died within a second of `verify ok` while the loop's dead-core
+    /// watchdog saw `core == None` and stayed silent. The slot itself is the contract, so it is pinned here.
+    #[test]
+    fn takeover_keeps_the_spawned_core_in_the_option_slot() {
+        // `include_str!` keeps the checkout's CRLF, so normalise before matching an indented statement.
+        let source = include_str!("supervisor.rs").replace("\r\n", "\n");
+        let takeover = source
+            .split("fn handle_takeover(")
+            .nth(1)
+            .and_then(|rest| rest.split("fn release_takeover(").next())
+            .expect("the takeover block is in this file");
+        assert!(
+            takeover.contains("*core = self.start_core(paths, status, logs, ledger, active_core);"),
+            "the takeover must keep the spawned core in `core`; a local binding is dropped and its job killed"
+        );
+        assert!(
+            !takeover.contains("let spawned = self.start_core("),
+            "a local `spawned` is dropped when handle_takeover returns, and Drop terminates the job"
+        );
+        assert!(
+            takeover.contains("if core.is_none() {"),
+            "the spawn gate must read the same slot the verifier will hold"
+        );
+        assert!(
+            takeover.contains("verify_core_ready(\n                stop,\n                core,"),
+            "verify must be handed the slot that owns the process, not a handle that is about to drop"
+        );
+    }
+
+    /// P0-2 (v5.0.1): heal asked the machine for `settings.tun.adapter_name` while a clash-rs run creates
+    /// `LocalEgress-TUN`, so it removed another product's Wintun node (`pnputil-remove-device:Meta`).
+    #[test]
+    fn heal_asks_for_the_tunnel_name_of_the_core_that_will_run() {
+        let source = include_str!("supervisor.rs").replace("\r\n", "\n");
+        let heal = source
+            .split("fn heal_before_start(")
+            .nth(1)
+            .and_then(|rest| rest.split("fn ").next())
+            .expect("the heal block is in this file");
+        assert!(heal.contains("core: CoreKind,"), "heal must take the core that is about to run");
+        assert!(
+            heal.contains("let tun_name = le_core::config::tun_device_name(core, &settings.tun);"),
+            "heal must ask the core-aware helper, never the raw config field"
+        );
+        assert!(
+            !heal.contains("settings.tun.adapter_name"),
+            "the config field is the mihomo-era name; one core-aware value only"
+        );
+        assert!(heal.contains("let name = tun_name;"), "baseline and name must read one value");
     }
 
     fn lab(tag: &str) -> PathBuf {
