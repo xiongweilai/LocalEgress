@@ -1567,6 +1567,10 @@ mod tests {
             log_keep: 3,
             agent_compat: false,
             agent_compat_domains: Vec::new(),
+            auto_patch: None,
+            audit_enabled: None,
+            audit_max_age_s: None,
+            audit_debounce_s: None,
         }
     }
 

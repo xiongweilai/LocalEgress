@@ -15,8 +15,8 @@
 use std::time::Duration;
 
 use le_core::win::service;
-use le_core::{AppPaths, LocalEgressConfig};
-use serde::Serialize;
+use le_core::{fsx, AppPaths, LocalEgressConfig, StatusSnapshot};
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
 use crate::commands::SERVICE_NAME;
@@ -28,12 +28,21 @@ pub const POLL: Duration = Duration::from_secs(3);
 /// `HKCU` subkey WinINET reads the proxy from.
 const INTERNET_SETTINGS: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 
-/// Payload the watchdog emits to the view when it actually closed a leftover proxy.
+/// Payload the watchdog emits to the view when it actually closed or restored a loopback proxy.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClearedProxy {
-    /// The loopback endpoint that was closed, e.g. `127.0.0.1:11808`.
+    /// The loopback endpoint that was closed or restored, e.g. `127.0.0.1:11808`.
     pub endpoint: String,
+}
+
+/// Persisted snapshot written before LocalEgress disables the user's loopback system proxy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProxySnapshot {
+    server: String,
+    closed_at: String,
+    closed_by_us: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -167,6 +176,53 @@ mod reg {
         Ok(())
     }
 
+    /// Write `ProxyEnable = 1` (and restore `ProxyServer` when provided and currently empty), then notify
+    /// WinINET so the system and browsers pick it up without a restart.
+    pub fn enable(server: Option<&str>) -> Result<(), String> {
+        let key = open(KEY_READ | KEY_SET_VALUE)
+            .ok_or_else(|| "could not open Internet Settings".to_string())?;
+        if let Some(target) = server.map(str::trim).filter(|s| !s.is_empty()) {
+            let existing = read_string(key, "ProxyServer").unwrap_or_default();
+            if existing.trim().is_empty() {
+                let name = wide_str("ProxyServer");
+                let value: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
+                // SAFETY: `key` is open for write; `value` is NUL-terminated UTF-16.
+                let _ = unsafe {
+                    RegSetValueExW(
+                        key,
+                        name.as_ptr(),
+                        0,
+                        REG_SZ,
+                        value.as_ptr().cast::<u8>(),
+                        (value.len() * std::mem::size_of::<u16>()) as u32,
+                    )
+                };
+            }
+        }
+        let enable: u32 = 1;
+        let name = wide_str("ProxyEnable");
+        // SAFETY: `key` is open for write; `enable` lives for the call.
+        let status = unsafe {
+            RegSetValueExW(
+                key,
+                name.as_ptr(),
+                0,
+                REG_DWORD,
+                (&enable as *const u32).cast::<u8>(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        // SAFETY: close the handle even on the failure path.
+        unsafe {
+            RegCloseKey(key);
+        }
+        if status != 0 {
+            return Err(format!("RegSetValueExW failed (0x{status:08X})"));
+        }
+        super::refresh_wininet()?;
+        Ok(())
+    }
+
     fn open(sam: u32) -> Option<HKEY> {
         let subkey = wide_str(INTERNET_SETTINGS);
         let mut key: HKEY = std::ptr::null_mut();
@@ -243,6 +299,9 @@ mod reg {
     pub fn disable() -> Result<(), String> {
         Err("system proxy cleanup is Windows-only".to_string())
     }
+    pub fn enable(_server: Option<&str>) -> Result<(), String> {
+        Err("system proxy restore is Windows-only".to_string())
+    }
 }
 
 /// Tell WinINET the proxy settings changed and refresh them, so the system and open browsers re-read
@@ -305,8 +364,86 @@ pub fn spawn(app: AppHandle, paths: AppPaths) {
     });
 }
 
-/// One gated check. Every skip is silent; only a real clear reaches the view.
+fn save_snapshot(paths: &AppPaths, server: &str) {
+    let snapshot = ProxySnapshot {
+        server: server.to_string(),
+        closed_at: fsx::local_stamp(),
+        closed_by_us: true,
+    };
+    if let Ok(bytes) = serde_json::to_vec_pretty(&snapshot) {
+        let _ = fsx::atomic_write(&paths.proxy_backup_file(), &bytes);
+    }
+}
+
+fn load_snapshot(paths: &AppPaths) -> Option<ProxySnapshot> {
+    let text = std::fs::read_to_string(paths.proxy_backup_file()).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn clear_snapshot(paths: &AppPaths) {
+    let _ = std::fs::remove_file(paths.proxy_backup_file());
+}
+
+/// Restore the loopback system proxy that LocalEgress previously closed, only if its original endpoint
+/// is still accepting connections. Returns the restored endpoint when re-enabled.
+pub fn restore_if_alive(paths: &AppPaths) -> Result<Option<String>, String> {
+    let Some(snapshot) = load_snapshot(paths) else { return Ok(None) };
+    if !snapshot.closed_by_us {
+        clear_snapshot(paths);
+        return Ok(None);
+    }
+    let Some(endpoint) = first_loopback_endpoint(&snapshot.server) else {
+        clear_snapshot(paths);
+        return Ok(None);
+    };
+    if let Some((enable, _)) = reg::read() {
+        if enable == 1 {
+            clear_snapshot(paths);
+            return Ok(None);
+        }
+    }
+    if !endpoint_is_alive(&endpoint) {
+        return Ok(None);
+    }
+    reg::enable(Some(&snapshot.server))?;
+    clear_snapshot(paths);
+    Ok(Some(endpoint))
+}
+
+/// Is the service actively carrying traffic through its TUN right now?
+fn is_actively_taking_over(paths: &AppPaths) -> bool {
+    let running = service::query(SERVICE_NAME).map(|state| state.is_running()).unwrap_or(false);
+    if !running {
+        return false;
+    }
+    let Some(text) = std::fs::read_to_string(paths.status_file()).ok() else {
+        return false;
+    };
+    let Some(status) = StatusSnapshot::from_json(&text).ok() else {
+        return false;
+    };
+    let service_ok = status.service.eq_ignore_ascii_case("running");
+    service_ok && status.health && status.adapter
+}
+
+/// One gated check. Never closes the user's system proxy before TUN is actually carrying traffic;
+/// restores the proxy automatically when takeover stops or is cancelled and the original endpoint is alive.
 fn check_once(app: &AppHandle, paths: &AppPaths) {
+    if !is_actively_taking_over(paths) {
+        match restore_if_alive(paths) {
+            Ok(Some(endpoint)) => {
+                if let Err(err) = app.emit("system-proxy-restored", ClearedProxy { endpoint }) {
+                    eprintln!("LocalEgress GUI: could not announce the restored proxy: {err}");
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!("LocalEgress GUI: could not restore the system proxy: {err}");
+            }
+        }
+        return;
+    }
+
     // Gate a: the setting is on. An unreadable config falls back to on, matching the default.
     let enabled = std::fs::read_to_string(paths.config_file())
         .ok()
@@ -317,20 +454,14 @@ fn check_once(app: &AppHandle, paths: &AppPaths) {
         return;
     }
 
-    // Gate b: the service is Running. The cleanup only acts while the TUN is taking over; a stopped or
-    // transitional service must not have its machine state touched.
-    let running = service::query(SERVICE_NAME).map(|state| state.is_running()).unwrap_or(false);
-    if !running {
-        return;
-    }
-
-    // Gate c: ProxyEnable is on and ProxyServer is loopback-only.
+    // Gate b: ProxyEnable is on and ProxyServer is loopback-only.
     let Some((enable, server)) = reg::read() else { return };
     if enable != 1 {
         return;
     }
     let Some(endpoint) = first_loopback_endpoint(&server) else { return };
 
+    save_snapshot(paths, &server);
     match reg::disable() {
         Ok(()) => {
             if let Err(err) = app.emit("residual-proxy-cleared", ClearedProxy { endpoint }) {
@@ -338,7 +469,7 @@ fn check_once(app: &AppHandle, paths: &AppPaths) {
             }
         }
         Err(err) => {
-            // Leave it for the next tick; do not spam the feedback bar with a transient registry error.
+            clear_snapshot(paths);
             eprintln!("LocalEgress GUI: could not close the residual system proxy: {err}");
         }
     }

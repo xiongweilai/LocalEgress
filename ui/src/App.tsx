@@ -6,6 +6,7 @@ import { ZoneNav } from "./components/ZoneNav";
 import type { ZoneId } from "./components/ZoneNav";
 import { TitleBar } from "./components/TitleBar";
 import { AmbientCanvas } from "./components/AmbientCanvas";
+import { Spinner } from "./components/Primitives";
 import { formatStamp, presetLabel, recoveryOutcome } from "./lib/derive";
 import { useI18n } from "./lib/i18n";
 import type { Translate } from "./lib/i18n";
@@ -89,6 +90,10 @@ export default function App() {
   /** True while `switch_upstream` is pending: the card shows a spinner and refuses a second click. */
   const [switchBusy, setSwitchBusy] = useState(false);
   const [takeoverBusyState, setTakeoverBusyState] = useState(false);
+  /** True while tray Quit is running its 3-second proxy-restore exit animation. */
+  const [exiting, setExiting] = useState(false);
+  const [exitSeconds, setExitSeconds] = useState(3);
+  const [exitRestored, setExitRestored] = useState<string | null | undefined>(undefined);
 
   const snapshotReader = useCallback(() => ipc.readSnapshot(), [epoch]);
   const { value: snapshot, error: snapshotError } = usePolled(snapshotReader, 1500);
@@ -137,16 +142,33 @@ export default function App() {
   const qualityReader = useCallback(() => ipc.readQuality(), [epoch]);
   const { value: quality, error: qualityError } = usePolled(qualityReader, 15000);
 
-  // The watchdog closes a leftover loopback system proxy on the GUI side; announce it on the shared bar.
+  // The watchdog closes a leftover loopback system proxy only when TUN is active, and restores it when
+  // takeover stops or is cancelled; announce both on the shared feedback bar.
   useEffect(() => {
-    let unlisten: UnlistenFn | undefined;
+    const unlisteners: UnlistenFn[] = [];
+    let countdown: number | undefined;
     void listen<{ endpoint: string }>("residual-proxy-cleared", (event) => {
       setFeedback({ tone: "ok", text: t("proxy.cleared", { endpoint: event.payload.endpoint }) });
-    }).then((fn) => {
-      unlisten = fn;
-    });
+    }).then((fn) => unlisteners.push(fn));
+    void listen<{ endpoint: string }>("system-proxy-restored", (event) => {
+      setFeedback({ tone: "ok", text: t("proxy.restored", { endpoint: event.payload.endpoint }) });
+    }).then((fn) => unlisteners.push(fn));
+    void listen<{ delayMs: number }>("app-exiting", (event) => {
+      const secs = Math.max(1, Math.ceil((event.payload?.delayMs ?? 3000) / 1000));
+      setExitSeconds(secs);
+      setExitRestored(undefined);
+      setExiting(true);
+      if (countdown !== undefined) window.clearInterval(countdown);
+      countdown = window.setInterval(() => {
+        setExitSeconds((prev) => (prev > 1 ? prev - 1 : 0));
+      }, 1000);
+    }).then((fn) => unlisteners.push(fn));
+    void listen<{ restoredEndpoint: string | null }>("app-exiting-status", (event) => {
+      setExitRestored(event.payload?.restoredEndpoint ?? null);
+    }).then((fn) => unlisteners.push(fn));
     return () => {
-      unlisten?.();
+      if (countdown !== undefined) window.clearInterval(countdown);
+      for (const fn of unlisteners) fn();
     };
   }, [t]);
 
@@ -583,6 +605,28 @@ export default function App() {
           ) : null}
         </div>
       </main>
+      {exiting ? (
+        <div
+          className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-sheet/90 backdrop-blur-sm"
+          role="status"
+          aria-live="polite"
+        >
+          <div className="flex flex-col items-center gap-3 rounded-2xl border border-ink/10 bg-white px-8 py-6 text-center shadow-sm">
+            <Spinner size={22} />
+            <div className="text-[14px] font-medium text-ink">{t("exit.title")}</div>
+            <div className="text-[12px] text-muted">
+              {exitRestored === undefined
+                ? t("exit.checking")
+                : exitRestored
+                  ? t("exit.restored", { endpoint: exitRestored })
+                  : t("exit.none")}
+            </div>
+            <div className="text-[11px] tabular-nums text-faint">
+              {t("exit.countdown", { s: exitSeconds })}
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

@@ -160,18 +160,40 @@ fn show_main(app: &tauri::AppHandle) {
     }
 }
 
-/// Really exit: the window and the tray ring go away and the process ends.
+static EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Really exit: show the window with a 3-second loading animation, restore the user's loopback system proxy
+/// if it is still alive and LocalEgress was the one that disabled it, then destroy the tray/window and exit.
 ///
-/// Closing the window only hides it, so "Quit" cannot reuse that path — it has to destroy both and then leave
-/// the event loop. The service is untouched: it keeps running, exactly as the tray tooltip says when hiding.
+/// The service itself is untouched unless the user cancels takeover explicitly.
 fn quit(app: &tauri::AppHandle) {
-    if let Some(tray) = app.tray_by_id("main") {
-        let _ = tray.set_visible(false);
+    use tauri::Emitter;
+    if EXITING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
     }
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.destroy();
-    }
-    app.exit(0);
+    show_main(app);
+    let _ = app.emit("app-exiting", serde_json::json!({ "delayMs": 3000 }));
+    let handle = app.clone();
+    let paths = app.state::<AppState>().paths.clone();
+    std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        let restored = sys_proxy::restore_if_alive(&paths).ok().flatten();
+        let _ = handle.emit("app-exiting-status", serde_json::json!({ "restoredEndpoint": restored }));
+        let target = std::time::Duration::from_secs(3);
+        if let Some(remaining) = target.checked_sub(started.elapsed()) {
+            std::thread::sleep(remaining);
+        }
+        let finish = handle.clone();
+        let _ = handle.run_on_main_thread(move || {
+            if let Some(tray) = finish.tray_by_id("main") {
+                let _ = tray.set_visible(false);
+            }
+            if let Some(window) = finish.get_webview_window("main") {
+                let _ = window.destroy();
+            }
+            finish.exit(0);
+        });
+    });
 }
 
 fn main() {
