@@ -112,6 +112,12 @@ impl AppPaths {
         self.data_dir().join("proxy-backup.json")
     }
 
+    /// v5.1: the prior state of `DisableSmartNameResolution`, written before a takeover suppresses SMHNR and
+    /// consumed by the symmetric restore on release / stop.
+    pub fn smhnr_backup_file(&self) -> PathBuf {
+        self.data_dir().join("smhnr-backup.json")
+    }
+
     pub fn controller_file(&self) -> PathBuf {
         self.data_dir().join("controller.json")
     }

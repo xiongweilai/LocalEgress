@@ -128,9 +128,9 @@
 
 | 键 | 值 | 依据 |
 | --- | --- | --- |
-| `tun.gateway-v6` | `fd99:1234::1/64`（`FORK_TUN_GATEWAY_V6`） | fork 的 `TunConfig.gateway_v6`：设置即启用 TUN IPv6；`oxi-tun::all_traffic_routes(gateway_v6.is_some())` 安装 v6 两半默认路由 |
-| `tun.route-address` | `[0.0.0.0/0, "::/0"]`（`FORK_ROUTE_ADDRESS`） | `::/0` 使 IPv6 进入 TUN；IPv4 默认必须并列，否则 `routes()` 会关掉 `route_all` 只剩 v6 路由、IPv4 接管反而丢失 |
-| `dns.fake-ip-range6` | `fd99:1234::1/64` | 与 G1 读到的 fork 假段一致（v4 在前 v6 在后的稳定标签 `100.99.0.0/16,fd99:1234::/64`） |
+| `tun.gateway-v6` | `fd99:1234::1/64`（`FORK_TUN_GATEWAY_V6`），**仅 `ipv6: true`** | fork 的 `TunConfig.gateway_v6`：设置即启用 TUN IPv6；`oxi-tun::all_traffic_routes(gateway_v6.is_some())` 安装 v6 两半默认路由。v5.1 B4：顶层 `ipv6: false` 时**不再写**这一行 |
+| `tun.route-address` | `[0.0.0.0/0, "::/0"]`（`ipv6: true`）／`[0.0.0.0/0]`（`ipv6: false`，`FORK_ROUTE_ADDRESS_V4`） | `::/0` 使 IPv6 进入 TUN；IPv4 默认必须并列，否则 `routes()` 会关掉 `route_all` 只剩 v6 路由、IPv4 接管反而丢失。v5.1 B4：`ipv6: false` 时带 `::/0` 会把 AAAA 全部吞进隧道，而本机若无可用 IPv6，核心对 `[2409:…]:443` 出站必然 `os error 10022`（11 分钟 1488 条），国内双栈站点全部 8 秒超时 |
+| `dns.fake-ip-range6` | `fd99:1234::1/64`，**仅 `ipv6: true`** | 与 G1 读到的 fork 假段一致（v4 在前 v6 在后的稳定标签 `100.99.0.0/16,fd99:1234::/64`）。`ipv6: false` 时不写，`GEOIP/GEOSITE` 之外 p7 读到的池就只有 `100.99.0.0/16` |
 
 `check()` 的 `0.0.0.0` 毒路由不变量仅对 `route-address:` 这一行豁免：该键是 fork 的声明式 TUN 路由集，不是系统 `route add` 条目；其余行仍严格禁止 `0.0.0.0`。`p2` 探针代码一行未改（`ipv6_verdict` 保持原口径），切回 mihomo 后 p2 仍是已知 leak，不靠改探针凑绿。上游/系统不支持 v6 时 p2 的 echo 源不可达 → `untested` + `no-echo-source`，不假 pass。
 

@@ -95,7 +95,7 @@ pub fn transition(from: TakeoverState, event: TakeoverEvent) -> Option<TakeoverS
 }
 
 /// Published in `status.json` under `takeover`. The window never computes this itself.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct TakeoverStatus {
     /// `standby` | `entering` | `taken-over` | `releasing`.
@@ -116,9 +116,30 @@ pub struct TakeoverStatus {
     pub requested_by: String,
 }
 
+impl Default for TakeoverStatus {
+    /// v5.1: the first beat of a fresh service is **standby**, spelled out.
+    ///
+    /// The derived default left `phase` empty, so the very first `status.json` a window reads carried
+    /// `"phase": ""` — neither standby nor taken-over, and the stop path's "not standby → set standby" test
+    /// read it as "already fine" and kept the empty string. Every consumer now has one word to trust.
+    fn default() -> Self {
+        Self {
+            phase: TakeoverState::Standby.as_str().to_string(),
+            intent: String::new(),
+            since: String::new(),
+            reason: String::new(),
+            steps: Vec::new(),
+            elapsed_ms: 0,
+            verify: String::new(),
+            verify_at: String::new(),
+            timeout_ms: TAKEOVER_TIMEOUT_MS,
+            requested_by: String::new(),
+        }
+    }
+}
+
 impl TakeoverStatus {
-    pub fn state(&self) -> Option<TakeoverState> {
-        TakeoverState::parse(&self.phase)
+    pub fn state(&self) -> Option<TakeoverState> {        TakeoverState::parse(&self.phase)
     }
 
     pub fn taken_over(&self) -> bool {
@@ -273,6 +294,12 @@ mod tests {
         let s = le_core_status_without_takeover();
         assert_eq!(s.takeover, TakeoverStatus::default());
         assert_eq!(s.live, LiveData::default());
+        // v5.1: the first beat is standby in words, not an empty string the window has to interpret.
+        assert_eq!(s.takeover.phase, "standby");
+        assert_eq!(s.takeover.state(), Some(TakeoverState::Standby));
+        assert_eq!(s.takeover.timeout_ms, TAKEOVER_TIMEOUT_MS, "the 30 s window is stated from the first beat");
+        assert!(!s.takeover.taken_over());
+        assert!(!s.takeover.intent_mismatch());
     }
 
     fn le_core_status_without_takeover() -> crate::status::StatusSnapshot {

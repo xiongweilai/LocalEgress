@@ -325,7 +325,7 @@ pub fn render(input: &RenderInput<'_>) -> Rendered {
     };
     out.push_str("  nameserver-policy:\n");
     out.push_str(&format!("    \"{}\":\n", yaml_escape(DOMESTIC_POLICY_KEY)));
-    for entry in domestic {
+    for entry in &domestic {
         out.push_str(&format!("      - \"{}\"\n", yaml_escape(entry)));
     }
     for domain in &compat_domains {
@@ -422,13 +422,26 @@ pub fn render(input: &RenderInput<'_>) -> Rendered {
     for cidr in L1_DIRECT_CIDRS {
         out.push_str(&format!("  - IP-CIDR,{cidr},DIRECT,no-resolve\n"));
     }
-    // ---- Layer 2 ---------------------------------------------------------
-    out.push_str(&format!("  - {QUIC_REJECT}\n"));
+    // v5.1: the domestic resolvers themselves must leave DIRECT, whatever `respect-rules` decides. An
+    // IP-literal dial has no domain for `GEOSITE`, and `GEOIP,CN` cannot answer on an install that has no
+    // `country.mmdb` (v5.1 field: 355 `MMDB not available` inside one 11-minute window), so the lookup fell
+    // through to `MATCH,PROXY` and a mainland query left through Singapore and timed out.
+    for entry in &domestic {
+        if entry.parse::<Ipv4Addr>().is_ok() {
+            out.push_str(&format!("  - IP-CIDR,{entry}/32,DIRECT,no-resolve\n"));
+        }
+    }
     // ---- User rules ------------------------------------------------------
-    // 2.1.0 ordering: L1 -> L2 -> custom -> L3. After the protection layers, so a user rule can never
+    // 2.1.0 ordering: L1 -> custom -> L2 -> L3. After the protection layers, so a user rule can never
     // pull the tunnel's own traffic out of `DIRECT`; before the preset's geo ordering, so a per-process
     // `PROXY` beats `GEOSITE,cn` / `GEOIP,CN` — which is the whole point of the Connections menu.
     append_custom_rules(&mut out, cfg, &mut warnings);
+    // ---- Layer 2 ---------------------------------------------------------
+    // v5.1: the QUIC reject moved **below** the user's own rules. Above them it also caught the apps the user
+    // had just pinned `DIRECT`: `PROCESS-NAME,Doubao.exe,DIRECT` rendered at slot 11 while the UDP/443 reject
+    // sat at slot 8, so Doubao's QUIC was dropped before its own rule was ever reached (v5.1 field: messages
+    // would not send even once DNS was sane).
+    out.push_str(&format!("  - {QUIC_REJECT}\n"));
     // ---- Layer 3 ---------------------------------------------------------
     if cfg.rules.preset == RulesPreset::Direct {
         out.push_str("  - MATCH,DIRECT\n");
@@ -773,6 +786,10 @@ pub fn check(yaml: &str) -> Vec<String> {
     // `respect-rules` can never route a DoH dial DIRECT; a plaintext resolver is allowed only under the one
     // key the renderer itself classifies as domestic, because keeping those names off the overseas DoH is the
     // whole point of that block.
+    //
+    // Every plaintext literal there is also collected: the rule block has to pin it `DIRECT`, or the query
+    // itself follows the tail and leaves through the proxy (see the pins in `render`).
+    let mut domestic_literals: Vec<String> = Vec::new();
     if let Some(at) = lines.iter().position(|line| line.trim() == "nameserver-policy:") {
         let mut under_domestic_key = false;
         for line in &lines[at + 1..] {
@@ -797,6 +814,9 @@ pub fn check(yaml: &str) -> Vec<String> {
                 violations.push(format!(
                     "policy resolver {entry} is plaintext outside the domestic block; overseas names must use DoH"
                 ));
+            }
+            if under_domestic_key && entry.parse::<Ipv4Addr>().is_ok() {
+                domestic_literals.push(entry.to_string());
             }
         }
     }
@@ -866,6 +886,55 @@ pub fn check(yaml: &str) -> Vec<String> {
     if let (Some(cn), Some(last_match)) = (geosite, rules.iter().rposition(|line| line.contains("- MATCH,"))) {
         if cn > last_match {
             violations.push("GEOSITE,cn must come before MATCH".to_string());
+        }
+    }
+
+    // v5.1: the QUIC reject sits **below** every per-process `DIRECT`. Above them it dropped the UDP/443 of an
+    // app the user had just pinned direct (`PROCESS-NAME,Doubao.exe,DIRECT`), which reads as "the app cannot
+    // send anything" and blames the wrong layer.
+    if let Some(quic_at) = quic {
+        let last_direct_process = rules.iter().rposition(|line| {
+            let rule = line.trim_start().trim_start_matches("- ");
+            rule.starts_with("PROCESS-NAME,") && rule.ends_with(",DIRECT")
+        });
+        if last_direct_process.is_some_and(|at| at > quic_at) {
+            violations.push(
+                "the QUIC reject must come after every PROCESS-NAME …,DIRECT rule".to_string(),
+            );
+        }
+    }
+
+    // v5.1: every plaintext domestic resolver is pinned `DIRECT`, before the geo rules. The pin is what keeps
+    // a mainland lookup off the proxy when `GEOIP,CN` cannot answer (no `country.mmdb` in the install).
+    for literal in &domestic_literals {
+        let pinned = format!("- IP-CIDR,{literal}/32,DIRECT,no-resolve");
+        match rules.iter().position(|line| line.trim_start() == pinned) {
+            None => violations.push(format!(
+                "domestic resolver {literal} is not pinned DIRECT; its query would follow the proxy tail"
+            )),
+            Some(at) => {
+                if geosite.is_some_and(|cn| at > cn) {
+                    violations.push(format!(
+                        "the DIRECT pin for domestic resolver {literal} must come before GEOSITE,cn"
+                    ));
+                }
+            }
+        }
+    }
+
+    // v5.1: no IPv6 on the tunnel while `ipv6` is off. A `::/0` route plus a v6 fake-ip pool on a host with no
+    // usable IPv6 swallowed every AAAA answer, the core dialled `[2409:…]:443`, and the interface bind failed
+    // `os error 10022` — eight seconds per domestic site ("google fine, baidu dead").
+    let ipv6_on = lines.iter().any(|line| line.trim() == "ipv6: true");
+    if !ipv6_on {
+        for (needle, what) in [
+            ("::/0", "tun route-address ::/0"),
+            ("gateway-v6:", "tun.gateway-v6"),
+            ("fake-ip-range6:", "dns.fake-ip-range6"),
+        ] {
+            if let Some(line) = lines.iter().find(|line| line.contains(needle)) {
+                violations.push(format!("{what} must not appear while ipv6 is off: {}", line.trim()));
+            }
         }
     }
 
@@ -1298,7 +1367,7 @@ mod tests {
         let geoip =
             rules.iter().position(|rule| rule == "GEOIP,CN,DIRECT,no-resolve").expect("geoip");
 
-        assert!(quic < custom, "a custom rule must come after the QUIC reject: {rules:?}");
+        assert!(custom < quic, "a custom rule must come before the QUIC reject: {rules:?}");
         assert!(custom < geosite, "a custom PROXY must precede GEOSITE,cn: {rules:?}");
         assert!(custom < geoip, "a custom PROXY must precede GEOIP,CN: {rules:?}");
         assert_eq!(rules.last().map(String::as_str), Some("MATCH,PROXY"));
@@ -1330,8 +1399,90 @@ mod tests {
         assert_eq!(rules.last().map(String::as_str), Some("MATCH,PROXY"));
     }
 
-    /// A preset is a rule list, never a mihomo mode.
-    ///
+    /// v5.1: the two domestic resolvers are pinned `DIRECT` before the geo rules, so a mainland lookup cannot
+    /// follow `MATCH,PROXY` when `GEOIP,CN` has no database to answer with.
+    #[test]
+    fn the_domestic_resolvers_are_pinned_direct_before_the_geo_rules() {
+        let mut cfg = sample_cfg();
+        cfg.rules.preset = RulesPreset::CnDirect;
+        cfg.dns.direct_dns = vec!["223.5.5.5".to_string(), "119.29.29.29".to_string()];
+        let rendered = render_with(&cfg, None);
+        let rules = rule_lines(&rendered);
+        let geosite = rules.iter().position(|rule| rule == "GEOSITE,cn,DIRECT").expect("geosite");
+        for literal in ["223.5.5.5", "119.29.29.29"] {
+            let pin = format!("IP-CIDR,{literal}/32,DIRECT,no-resolve");
+            let at = rules
+                .iter()
+                .position(|rule| rule == &pin)
+                .unwrap_or_else(|| panic!("{pin} is missing: {rules:?}"));
+            assert!(at < geosite, "{pin} must precede GEOSITE,cn: {rules:?}");
+        }
+        // A file that lost a pin is refused: the query would leave through the proxy tail.
+        let broken = rendered.yaml.replace("  - IP-CIDR,223.5.5.5/32,DIRECT,no-resolve\n", "");
+        let violations = check(&broken);
+        assert!(
+            violations.iter().any(|v| v.contains("223.5.5.5") && v.contains("pinned DIRECT")),
+            "{violations:?}"
+        );
+    }
+
+    /// v5.1: an app the user pinned `DIRECT` keeps its QUIC. The reject still sits above the proxy pins, so a
+    /// proxied QUIC flow still stalls into a TCP fallback instead of being carried as UDP.
+    #[test]
+    fn the_quic_reject_no_longer_precedes_a_users_direct_app() {
+        let mut cfg = sample_cfg();
+        cfg.rules.preset = RulesPreset::CnDirect;
+        cfg.rules.custom = vec![json!({"type": "process", "value": "Doubao.exe", "action": "DIRECT"})];
+        let rendered = render_with(&cfg, None);
+        let rules = rule_lines(&rendered);
+        let doubao =
+            rules.iter().position(|rule| rule == "PROCESS-NAME,Doubao.exe,DIRECT").expect("doubao");
+        let quic = rules.iter().position(|rule| rule == QUIC_REJECT).expect("quic reject");
+        let pin = rules
+            .iter()
+            .position(|rule| rule == "DOMAIN-SUFFIX,google.com,PROXY")
+            .expect("pinned google");
+        assert!(doubao < quic, "the direct app must come before the QUIC reject: {rules:?}");
+        assert!(quic < pin, "the QUIC reject must stay above the proxy pins: {rules:?}");
+        assert!(check(&rendered.yaml).is_empty(), "{:?}", check(&rendered.yaml));
+    }
+
+    /// v5.1: a `::/0` route, a v6 gateway or a v6 fake-ip pool on an `ipv6: false` file is refused. That trio is
+    /// what turned every AAAA answer into an eight-second blackhole on a host with no usable IPv6.
+    #[test]
+    fn an_ipv6_route_or_pool_is_refused_while_ipv6_is_off() {
+        let cfg = sample_cfg();
+        let clean = render_with(&cfg, None).yaml;
+        assert!(check(&clean).is_empty(), "{:?}", check(&clean));
+        assert!(!clean.contains("::/0"), "{clean}");
+        assert!(!clean.contains("gateway-v6"), "{clean}");
+        assert!(!clean.contains("fake-ip-range6"), "{clean}");
+
+        for (needle, injection) in [
+            ("tun route-address ::/0", "  route-address: [0.0.0.0/0, \"::/0\"]\n"),
+            ("tun.gateway-v6", "  gateway-v6: \"fd99:1234::1/64\"\n"),
+            ("dns.fake-ip-range6", "  fake-ip-range6: \"fd99:1234::1/64\"\n"),
+        ] {
+            let broken = clean.replace("tun:\n", &format!("tun:\n{injection}"));
+            let violations = check(&broken);
+            assert!(
+                violations.iter().any(|v| v.contains("must not appear while ipv6 is off")),
+                "{needle} was not refused: {violations:?}"
+            );
+        }
+        // And the same trio is allowed once the user really asks for IPv6.
+        let v6 = clean.replace("ipv6: false", "ipv6: true").replace(
+            "tun:\n",
+            "tun:\n  route-address: [0.0.0.0/0, \"::/0\"]\n  gateway-v6: \"fd99:1234::1/64\"\n",
+        );
+        assert!(
+            !check(&v6).iter().any(|v| v.contains("must not appear while ipv6 is off")),
+            "{:?}",
+            check(&v6)
+        );
+    }
+
+    /// A preset is a rule list, never a mihomo mode.    ///
     /// 2.0.1 patched `mode: global` for the global preset, and mihomo answers that by ignoring `rules:` and following its
     /// built-in `GLOBAL` group — whose default outbound is `DIRECT`. The button read global while every dial
     /// still left through the physical NIC. All three presets therefore render `mode: rule` and differ only
@@ -1613,7 +1764,8 @@ mod tests {
         let mut cfg = sample_cfg();
         cfg.rules.custom = vec![json!({"type": "domain-suffix", "value": "a.example.com", "action": "PROXY"})];
         let yaml = render_with(&cfg, None).yaml;
-        assert!(yaml.contains("  - DOMAIN-SUFFIX,a.example.com,PROXY\n  - DOMAIN-SUFFIX,"), "{yaml}");
+        // v5.1: the neighbour of the last user rule is the QUIC reject now, not the first proxy pin.
+        assert!(yaml.contains("  - DOMAIN-SUFFIX,a.example.com,PROXY\n  - AND,((NETWORK,UDP)"), "{yaml}");
         assert!(!yaml.contains("PROXY  - "), "two rules on one line");
 
         cfg.rules.custom = vec![json!({"type": "ip-cidr", "value": "198.51.100.0/24", "action": "DIRECT"})];

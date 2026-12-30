@@ -16,7 +16,9 @@
 //! * translated: `tun.interface-name` (`Meta`) → `tun.device-id` (`LocalEgress-TUN`, F3);
 //!   `ipv6: true` additionally emits `tun.gateway-v6: "fd99:1234::1/64"` aligned with the
 //!   fork's IPv6 fake-ip pool (F3); `dns.fake-ip-range` moves off `198.18.0.1/16` to
-//!   `100.99.0.1/16` with `dns.fake-ip-range6: "fd99:1234::1/64"` (F3).
+//!   `100.99.0.1/16`, and `dns.fake-ip-range6: "fd99:1234::1/64"` is added **only** while the
+//!   app-level IPv6 is on (v5.1: a v6 pool and a `::/0` route on a host with no usable IPv6 is
+//!   a blackhole — see [`FORK_ROUTE_ADDRESS_V4`]).
 //! * unsupported (kept as explicit warnings, F4): `find-process-mode`,
 //!   `dns.fake-ip-filter-mode`, `proxies[].type: http`.
 //! * fixed in the fork core (F1/F2): `/configs -> tun.enable`, `/traffic`, `/logs`.
@@ -43,6 +45,13 @@ pub const FORK_TUN_DEVICE_ID: &str = "LocalEgress-TUN";
 /// `route add` entries; the poison-route rule in `check()` exempts this one line.
 pub const FORK_ROUTE_ADDRESS: &str = "[0.0.0.0/0, \"::/0\"]";
 
+/// v5.1: the same route set **without** the IPv6 default. This is what an `ipv6: false` config gets.
+///
+/// The unconditional `::/0` of the first cut is the "google fine, baidu dead" bug: on a host with no usable
+/// IPv6 the tunnel swallowed every AAAA answer, the core dialled `[2409:…]:443`, and the interface bind failed
+/// `os error 10022` — 1488 times in one 11-minute window, eight seconds per domestic site.
+pub const FORK_ROUTE_ADDRESS_V4: &str = "[0.0.0.0/0]";
+
 /// Translation outcome. `warnings` is the complete list of things that changed or could not be
 /// expressed; the caller logs each line and puts it in the delivery report.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,7 +71,8 @@ pub fn translate(mihomo_yaml: &str) -> Translated {
     let mut out: Vec<String> = Vec::new();
     let mut section = String::new();
     let mut in_tun = false;
-    let mut ipv6_enabled = false;
+    // v5.1: read up front, so the `dns` and `tun` rewrites below never depend on section order in the input.
+    let ipv6_enabled = lines.iter().any(|line| line.trim() == "ipv6: true");
     let mut tun_device_id_present = false;
     let mut skip_proxy_block = false;
 
@@ -135,11 +145,19 @@ pub fn translate(mihomo_yaml: &str) -> Translated {
         }
 
         if section == "dns" && trimmed.starts_with("fake-ip-range6:") {
-            out.push(format!("  fake-ip-range6: \"{}\"", FORK_FAKE_IP_RANGE6));
-            warnings.push(
-                "F3: translated dns.fake-ip-range6 → fd99:1234::1/64 (ULA, aligned with tun.gateway-v6)"
-                    .to_string(),
-            );
+            if ipv6_enabled {
+                out.push(format!("  fake-ip-range6: \"{}\"", FORK_FAKE_IP_RANGE6));
+                warnings.push(
+                    "F3: translated dns.fake-ip-range6 → fd99:1234::1/64 (ULA, aligned with tun.gateway-v6)"
+                        .to_string(),
+                );
+            } else {
+                warnings.push(
+                    "dropped dns.fake-ip-range6: the app-level ipv6 is off, and a v6 fake-ip pool with no \
+                     usable local IPv6 turns every AAAA answer into a blackhole (v5.1 B4)"
+                        .to_string(),
+                );
+            }
             continue;
         }
 
@@ -150,10 +168,6 @@ pub fn translate(mihomo_yaml: &str) -> Translated {
                     .to_string(),
             );
             continue;
-        }
-
-        if section.is_empty() && trimmed.starts_with("ipv6: true") {
-            ipv6_enabled = true;
         }
 
         // Drop group entries referencing a removed proxy rather than leaving a dangling name that
@@ -176,29 +190,37 @@ pub fn translate(mihomo_yaml: &str) -> Translated {
         out.push(line.to_string());
     }
 
-    // G2: the fork TUN always carries IPv6, even when the app-level `ip.ipv6` is false. Without an
-    // explicit `tun.gateway-v6` the Windows filter policy blocks off-TUN IPv6 and p2 cannot be治;
-    // `route-address ::/0` installs the v6 halves of the default route while the IPv4 default
-    // beside it keeps the IPv4 takeover intact. The gateway is a private ULA /64 in the TUN and is
-    // the same segment G1 reads as the fork's fake-ip6 pool.
+    // G2 (v5.1): the fork TUN carries IPv6 **only** when the app asks for it. The first cut wrote
+    // `gateway-v6` + `route-address ::/0` + `fake-ip-range6` unconditionally, and on a host whose physical NIC
+    // had no IPv6 that combination was a blackhole: AAAA answers entered the tunnel, the core dialled
+    // `[2409:…]:443`, the interface bind failed `os error 10022`, and the app waited out its eight-second
+    // timeout — inside China everything died while the proxied sites stayed fine (v5.1 B4 root-cause receipt).
+    let route_address = if ipv6_enabled { FORK_ROUTE_ADDRESS } else { FORK_ROUTE_ADDRESS_V4 };
     let tun_at = out.iter().rposition(|line| line.trim() == "tun:").unwrap_or(0);
-    if !out.iter().any(|line| line.trim().starts_with("gateway-v6:")) {
+    if ipv6_enabled && !out.iter().any(|line| line.trim().starts_with("gateway-v6:")) {
         out.insert(tun_at + 1, format!("  gateway-v6: \"{}\"", FORK_TUN_GATEWAY_V6));
         warnings.push(format!(
             "G2: added tun.gateway-v6: {FORK_TUN_GATEWAY_V6} (fork TUN IPv6 gateway, aligned with \
-             dns.fake-ip-range6; app-level ipv6={ipv6_enabled} is left as configured)"
+             dns.fake-ip-range6; app-level ipv6=true is why it is here)"
         ));
     }
     if !out.iter().any(|line| line.trim().starts_with("route-address:")) {
         let at = out.iter().rposition(|line| line.trim() == "tun:").unwrap_or(0);
-        out.insert(at + 1, format!("  route-address: {FORK_ROUTE_ADDRESS}"));
-        warnings.push(format!(
-            "G2: added tun.route-address: {FORK_ROUTE_ADDRESS} (::/0 carries IPv6 into the TUN; \
-             0.0.0.0/0 keeps the IPv4 takeover; risk: v6 full-stack may affect LAN/Tailscale routes)"
-        ));
+        out.insert(at + 1, format!("  route-address: {route_address}"));
+        warnings.push(if ipv6_enabled {
+            format!(
+                "G2: added tun.route-address: {route_address} (::/0 carries IPv6 into the TUN; \
+                 0.0.0.0/0 keeps the IPv4 takeover)"
+            )
+        } else {
+            format!(
+                "G2: added tun.route-address: {route_address} (IPv4 only — app-level ipv6 is false, so no v6 \
+                 prefix enters the tunnel)"
+            )
+        });
     }
 
-    if !out.iter().any(|line| line.trim().starts_with("fake-ip-range6:")) {
+    if ipv6_enabled && !out.iter().any(|line| line.trim().starts_with("fake-ip-range6:")) {
         if let Some(at) = out.iter().rposition(|line| line.trim() == "dns:") {
             out.insert(at + 1, format!("  fake-ip-range6: \"{}\"", FORK_FAKE_IP_RANGE6));
             warnings.push(
@@ -276,16 +298,44 @@ pub fn check(yaml: &str) -> Vec<String> {
         violations.push(format!("0.0.0.0 must never appear: {}", line.trim()));
     }
     let gateway_v6 = lines.iter().filter(|line| line.trim().starts_with("gateway-v6:")).count();
-    if gateway_v6 != 1 {
-        violations.push(format!("tun.gateway-v6 must appear exactly once, found {gateway_v6}"));
+    // v5.1: the v6 trio is conditional on the app-level `ipv6`. Once it is present without `ipv6: true` the
+    // file is the blackhole config of B4; once it is absent with `ipv6: true` the tunnel silently carries no v6.
+    let ipv6_on = lines.iter().any(|line| line.trim() == "ipv6: true");
+    if ipv6_on {
+        if gateway_v6 != 1 {
+            violations.push(format!("tun.gateway-v6 must appear exactly once, found {gateway_v6}"));
+        }
+    } else if gateway_v6 != 0 {
+        violations.push(format!(
+            "tun.gateway-v6 must not appear while ipv6 is off, found {gateway_v6}"
+        ));
     }
     let route_address = lines.iter().filter(|line| line.trim().starts_with("route-address:")).count();
     if route_address != 1 {
         violations.push(format!("tun.route-address must appear exactly once, found {route_address}"));
     } else if let Some(line) = lines.iter().find(|line| line.trim().starts_with("route-address:")) {
-        if !line.contains("::/0") {
-            violations.push("tun.route-address must contain ::/0 for G2".to_string());
+        let has_v6 = line.contains("::/0");
+        if ipv6_on && !has_v6 {
+            violations.push("tun.route-address must contain ::/0 while ipv6 is on".to_string());
         }
+        if !ipv6_on && has_v6 {
+            violations.push(format!(
+                "tun.route-address must not carry ::/0 while ipv6 is off: {}",
+                line.trim()
+            ));
+        }
+        if !line.contains("0.0.0.0/0") {
+            violations.push("tun.route-address must keep the IPv4 default 0.0.0.0/0".to_string());
+        }
+    }
+    let fake_pool6 = lines.iter().filter(|line| line.trim().starts_with("fake-ip-range6:")).count();
+    if ipv6_on && fake_pool6 != 1 {
+        violations.push(format!("dns.fake-ip-range6 must appear exactly once while ipv6 is on, found {fake_pool6}"));
+    }
+    if !ipv6_on && fake_pool6 != 0 {
+        violations.push(format!(
+            "dns.fake-ip-range6 must not appear while ipv6 is off, found {fake_pool6}"
+        ));
     }
     let controllers: Vec<&&str> =
         lines.iter().filter(|line| line.starts_with("external-controller:")).collect();
@@ -355,9 +405,12 @@ mod tests {
     #[test]
     fn translates_tun_adapter_name_and_strips_unsupported_fields_with_warnings() {
         let mut cfg = LocalEgressConfig::default();
-        cfg.dns.direct_dns = vec!["223.5.5.5".into()];
+        cfg.dns.direct_dns = vec!["223.5.5.5".into(), "119.29.29.29".into()];
         cfg.dns.agent_compat.enabled = true;
         cfg.rules.direct_processes = vec!["xray.exe".into()];
+        // The live rule set names the domestic apps the user pinned by hand; the fixture mirrors it so the v5.1
+        // ordering ("QUIC reject after the user's DIRECT apps") is proven on a real translation.
+        cfg.rules.custom = vec![serde_json::json!({"type": "process", "value": "Doubao.exe", "action": "DIRECT"})];
         let source = rendered(|c| *c = cfg);
         assert!(crate::render::check(&source).is_empty());
 
@@ -370,7 +423,7 @@ mod tests {
         assert!(!translated.yaml.contains("  interface-name: \"Meta\""));
         assert!(!translated.yaml.contains("198.18.0.1/16"));
         assert!(translated.yaml.contains("  fake-ip-range: 100.99.0.1/16"));
-        assert!(translated.yaml.contains("  fake-ip-range6: \"fd99:1234::1/64\""));
+        assert!(!translated.yaml.contains("  fake-ip-range6:"), "v5.1: v4-only means no v6 pool");
         assert!(!translated.yaml.contains("find-process-mode:"));
         assert!(!translated.yaml.contains("fake-ip-filter-mode:"));
         // Four translation/omission warnings, all named explicitly.
@@ -389,34 +442,55 @@ mod tests {
         ] {
             assert!(translated.yaml.contains(marker), "missing {marker}");
         }
+        // v5.1: the domestic resolvers are pinned, and the QUIC reject sits below the user's own DIRECT app.
+        for pin in ["  - IP-CIDR,223.5.5.5/32,DIRECT,no-resolve", "  - IP-CIDR,119.29.29.29/32,DIRECT,no-resolve"] {
+            assert!(translated.yaml.contains(pin), "missing {pin}");
+        }
+        let doubao = translated
+            .yaml
+            .find("PROCESS-NAME,Doubao.exe,DIRECT")
+            .expect("the custom direct app is rendered");
+        let quic = translated.yaml.find(crate::render::QUIC_REJECT).expect("the QUIC reject is rendered");
+        assert!(doubao < quic, "the user's DIRECT app must precede the QUIC reject");
     }
 
     #[test]
-    fn ipv6_true_adds_an_explicit_tun_ipv6_gateway() {
+    fn an_ipv6_file_gets_an_explicit_tun_ipv6_gateway_and_pool() {
         let source = rendered(|cfg| cfg.ip.ipv6 = true);
         let translated = translate(&source);
         assert!(translated.yaml.contains("ipv6: true"));
         assert!(translated.yaml.contains("  gateway-v6: \"fd99:1234::1/64\""));
+        assert!(translated.yaml.contains("  fake-ip-range6: \"fd99:1234::1/64\""));
+        assert!(translated.yaml.contains("::/0"));
         assert!(translated.warnings.iter().any(|w| w.contains("gateway-v6")));
-        assert!(check(&translated.yaml).is_empty());
+        assert!(check(&translated.yaml).is_empty(), "{:?}", check(&translated.yaml));
     }
 
+    /// v5.1: with the app-level IPv6 off the fork TUN must carry **no** v6 at all. The unconditional trio of
+    /// the first cut was the B4 blackhole: 1488 `os error 10022` dials to `[2409:…]:443` in eleven minutes.
     #[test]
-    fn g2_fork_tunnel_carries_ipv6_even_when_app_ipv6_is_off() {
+    fn a_v4_only_tunnel_gets_no_v6_route_gateway_or_pool() {
         let source = rendered(|_| {});
         assert!(source.contains("ipv6: false"), "the app config really leaves IPv6 off");
         let translated = translate(&source);
-        // G2: TUN v6 does not depend on the app-level network-v6 claim.
         assert!(translated.yaml.contains("ipv6: false"));
-        assert!(translated.yaml.contains(&format!("  gateway-v6: \"{FORK_TUN_GATEWAY_V6}\"")));
-        assert!(translated.yaml.contains(&format!("  route-address: {FORK_ROUTE_ADDRESS}")));
-        assert!(translated.yaml.contains("::/0"), "IPv6 default route is declared");
-        assert!(translated.yaml.contains("0.0.0.0/0"), "IPv4 takeover is not dropped");
-        assert!(translated.yaml.contains("  fake-ip-range6: \"fd99:1234::1/64\""));
-        assert!(translated.warnings.iter().any(|w| w.contains("G2: added tun.gateway-v6")));
-        assert!(translated.warnings.iter().any(|w| w.contains("G2: added tun.route-address")));
+        assert!(!translated.yaml.contains("gateway-v6"), "{}", translated.yaml);
+        assert!(!translated.yaml.contains("::/0"), "{}", translated.yaml);
+        assert!(!translated.yaml.contains("fake-ip-range6"), "{}", translated.yaml);
+        assert!(
+            translated.yaml.contains(&format!("  route-address: {FORK_ROUTE_ADDRESS_V4}")),
+            "{}",
+            translated.yaml
+        );
+        assert!(translated.yaml.contains("0.0.0.0/0"), "the IPv4 takeover is not dropped");
+        // The warnings still say what was decided, and why.
+        assert!(translated
+            .warnings
+            .iter()
+            .any(|w| w.contains("route-address") && w.contains("IPv4 only")));
+        assert!(translated.warnings.iter().all(|w| !w.contains("G2: added tun.gateway-v6")));
         assert!(check(&translated.yaml).is_empty(), "{:?}", check(&translated.yaml));
-        // G1 reads this very segment as the fork's pool, so the two must not drift.
+        // G1 now reads a v4-only pool out of this very segment, so evidence and file agree.
         assert_eq!(
             crate::audit::fake_ip_pool_from_core_yaml(
                 crate::config::CoreKind::ClashRs,
@@ -424,14 +498,17 @@ mod tests {
             )
             .unwrap()
             .label(),
-            "100.99.0.0/16,fd99:1234::/64"
+            "100.99.0.0/16"
         );
-        let tun = translated.yaml.split("tun:\n").nth(1).unwrap().split("\n\n").next().unwrap();
-        println!("G2_TUN_SECTION_BEGIN");
-        for line in tun.lines() {
-            println!("G2_TUN {line}");
-        }
-        println!("G2_TUN_SECTION_END");
+        // A v6 trio smuggled back in is refused by the translator's own invariant pass.
+        let smuggled = translated
+            .yaml
+            .replace("tun:\n", "tun:\n  gateway-v6: \"fd99:1234::1/64\"\n");
+        assert!(check(&smuggled).iter().any(|v| v.contains("gateway-v6 must not appear")));
+        let smuggled_route = translated
+            .yaml
+            .replace(FORK_ROUTE_ADDRESS_V4, FORK_ROUTE_ADDRESS);
+        assert!(check(&smuggled_route).iter().any(|v| v.contains("must not carry ::/0")));
     }
 
     #[test]

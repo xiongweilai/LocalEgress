@@ -251,6 +251,11 @@ impl Supervisor {
         }
         self.publish(&paths, &mut status, &logs);
 
+        // v5.1: a crash or a kill during a takeover leaves the resolver policy in place with nobody left to
+        // undo it. The backup file is the only proof we wrote it, so the first thing a new instance does is put
+        // it back; a boot that then takes over seals it again on purpose.
+        self.restore_parallel_dns(&paths, &logs);
+
         // The file the core is started with is rendered here, not shipped: a stale config from the previous
         // install would otherwise run with rules nobody asked for. A failed render is reported and does not
         // stop the service — the previous file stays, and `status.json` says what went wrong.
@@ -1440,6 +1445,45 @@ impl Supervisor {
         logs.watcher.write_line(&evidence::line(&format!("takeover-{event}"), pairs)).ok();
     }
 
+    /// v5.1: SMHNR off while the tunnel is up.
+    ///
+    /// `DisableSmartNameResolution` is a **system policy**, so this is the only machine-wide write the takeover
+    /// makes: the prior state is persisted first (`data/smhnr-backup.json`) and put back by
+    /// [`Self::restore_parallel_dns`]. A failure is logged and never blocks the takeover — a machine whose
+    /// policy key cannot be written still takes over, it just keeps leaking the parallel lookups.
+    fn suppress_parallel_dns(&self, paths: &AppPaths, logs: &Logs, by: &str) {
+        match le_core::win::dns_policy::suppress(&paths.smhnr_backup_file(), by) {
+            Ok(outcome) => {
+                logs.watcher
+                    .write_line(&evidence::line(
+                        "smhnr",
+                        &[("action", "suppress"), ("result", outcome.word()), ("by", by)],
+                    ))
+                    .ok();
+            }
+            Err(err) => logs.guard(&format!("SMHNR suppression skipped: {err} (takeover continues)")),
+        }
+    }
+
+    /// The symmetric half: put the resolver policy back exactly as it was. Idempotent, so release, rollback,
+    /// stop and the boot sweep can all call it unconditionally.
+    fn restore_parallel_dns(&self, paths: &AppPaths, logs: &Logs) {
+        match le_core::win::dns_policy::restore(&paths.smhnr_backup_file()) {
+            Ok(outcome) => {
+                // `absent` is the common case and not worth a line of its own in the evidence stream.
+                if !matches!(outcome, le_core::win::dns_policy::Restored::Absent) {
+                    logs.watcher
+                        .write_line(&evidence::line(
+                            "smhnr",
+                            &[("action", "restore"), ("result", outcome.word())],
+                        ))
+                        .ok();
+                }
+            }
+            Err(err) => logs.guard(&format!("SMHNR restore failed: {err}")),
+        }
+    }
+
     /// K4: never bypass the strong-kill consent. The gate is the service's own `audit.kill` block — the same
     /// five-element offer and the same cooling / hourly cap / session refusal the window already shows.
     fn takeover_kill_gate(&self, status: &StatusSnapshot) -> Option<String> {
@@ -1531,6 +1575,10 @@ impl Supervisor {
         self.takeover_line(logs, "enter", &[("source", by), ("from", from.as_str())]);
         self.takeover_line(logs, "step", &[("step", "kill-gate"), ("result", "clear")]);
         status.takeover.step("kill-gate: clear");
+        // v5.1: while the tunnel is up, Windows must stop asking the physical NIC's resolvers in parallel with
+        // the TUN's. The prior state is persisted first and the restore is symmetric (release, rollback, stop,
+        // and the boot sweep below). A failure is a log line, never a blocked takeover.
+        self.suppress_parallel_dns(paths, logs, by);
         self.publish(paths, status, logs);
 
         let budget = Instant::now() + Duration::from_millis(TAKEOVER_TIMEOUT_MS);
@@ -1689,6 +1737,8 @@ impl Supervisor {
         status.takeover.elapsed_ms = started.elapsed().as_millis() as u64;
         status.takeover.reason.clear();
         status.takeover.step("recheck: asked");
+        // v5.1: the resolver policy goes back exactly as it was, before anything else is announced as done.
+        self.restore_parallel_dns(paths, logs);
         audit.request_recheck("takeover-release", &logs.watcher);
         self.takeover_line(
             logs,
@@ -1724,6 +1774,8 @@ impl Supervisor {
         status.takeover.verify_at = stamp.clone();
         status.takeover.elapsed_ms = started.elapsed().as_millis() as u64;
         status.takeover.step(format!("rollback: {reason}"));
+        // A rollback lands on standby like a release does, so the resolver policy goes back with it.
+        self.restore_parallel_dns(paths, logs);
         takeover_io::save_intent(paths, "release", by, &stamp);
         self.takeover_line(logs, "step", &[("step", "rollback"), ("reason", reason)]);
         self.takeover_line(
@@ -3194,12 +3246,14 @@ impl Supervisor {
         // The snapshot must stop claiming a tunnel: `adapter` and `phase` are exactly the two fields the
         // window reads to draw "已接管", and a stopped service that keeps them is a lie the screen believes.
         status.adapter = false;
-        if status.takeover.state().is_some_and(|state| state != TakeoverState::Standby) {
+        if status.takeover.phase != TakeoverState::Standby.as_str() {
             let stamp = local_stamp();
             status.takeover.set_state(TakeoverState::Standby, &stamp);
             status.takeover.reason.clear();
             status.takeover.step("stop: standby");
         }
+        // v5.1: a stopped service must not leave a resolver policy behind that it wrote during a takeover.
+        self.restore_parallel_dns(&paths, logs);
         status.live.clear_for_standby();
         self.publish(&paths, status, logs);
 
