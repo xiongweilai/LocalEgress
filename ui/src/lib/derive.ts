@@ -792,6 +792,116 @@ export function takeoverEvidenceOk(status: StatusSnapshot | null | undefined): b
   );
 }
 
+// ---- v5.1: the 30 s confirmation window that follows a takeover landing ----
+//
+// The window is the one thing that makes a takeover reversible by the person who just took the machine
+// over: a tunnel that lands and cannot be looked at is a tunnel that eats the network silently. The state
+// is tiny and pure so every sentence below is testable with a fake clock instead of a real 30-second wait.
+
+/** How long the banner waits for the user before it releases the takeover by itself. */
+export const TAKEOVER_CONFIRM_SECONDS = 30;
+
+export interface TakeoverConfirm {
+  /** `Date.now()` at the moment `taken-over` was first observed. */
+  since: number;
+  /** The user pressed 保留接管 — the window is spent and nothing will release on its own. */
+  kept: boolean;
+}
+
+export function beginConfirm(now: number): TakeoverConfirm {
+  return { since: now, kept: false };
+}
+
+/**
+ * True only on the poll where the phase **becomes** `taken-over`.
+ *
+ * An empty/absent previous phase is the first observation of a session: a machine that was already taken
+ * over before the window opened must never start a countdown nobody asked for, so that case is `false`.
+ */
+export function takeoverJustLanded(
+  previous: string | null | undefined,
+  next: string | null | undefined,
+): boolean {
+  if (previous === null || previous === undefined || previous === "") return false;
+  return (next ?? "") === "taken-over" && previous !== "taken-over";
+}
+
+/** Whole seconds left, never negative, never above the ceiling. */
+export function confirmRemaining(window: TakeoverConfirm, now: number): number {
+  const left = TAKEOVER_CONFIRM_SECONDS - Math.floor((now - window.since) / 1000);
+  return left > 0 ? Math.min(TAKEOVER_CONFIRM_SECONDS, left) : 0;
+}
+
+export type ConfirmVerdict = "running" | "kept" | "expired" | "cancelled";
+
+/**
+ * What the banner should do on this tick:
+ *
+ * - `kept`: the user owns the takeover; no timer is left running;
+ * - `cancelled`: the machine is no longer `taken-over` (a hand release, a tray Quit, or an enter that never
+ *   verified) — the auto-release must not fire on top of a release that already happened;
+ * - `expired`: thirty seconds passed with no confirmation. The caller fires **one** release and clears the
+ *   window, so the same verdict cannot release twice.
+ */
+export function confirmVerdict(
+  window: TakeoverConfirm,
+  phase: string | null | undefined,
+  now: number,
+): ConfirmVerdict {
+  if (window.kept) return "kept";
+  if ((phase ?? "") !== "taken-over") return "cancelled";
+  return confirmRemaining(window, now) === 0 ? "expired" : "running";
+}
+
+/**
+ * v5.1: the short next step under a check-table row that is not `ok`.
+ *
+ * The table used to state a fault and stop there ("检测到另一张 TUN 在抢" and nothing else), which is a dead
+ * end for anyone who does not already know which product owns the other tunnel. One sentence, one place to
+ * go. `""` means the row needs no advice: an `ok` row, or a leak row that already carries its repair card.
+ */
+export function checkNextStep(id: string, state: string, t: Translate): string {
+  if (state === "ok") return "";
+  switch (id) {
+    case "rival-tun":
+      return t("ck.next.rival");
+    case "service":
+      return t("ck.next.service");
+    case "controller":
+      return t("ck.next.controller");
+    case "core":
+      return t("ck.next.core");
+    case "tun":
+      return t("ck.next.tun");
+    case "agent-compat":
+      return t("ck.next.compat");
+    default:
+      return "";
+  }
+}
+
+/**
+ * v5.1: the same courtesy inside the audit table. A `foreign-fake-ip` leak is named as what it is (another
+ * tunnel's pool is resolving for us) because no Local-side switch can fix it; a plain `untested` row says
+ * how to get a reading instead of leaving a blank.
+ */
+export function probeNextStep(
+  id: ProbeId,
+  verdict: Verdict | null,
+  evidence: string,
+  t: Translate,
+): string {
+  if (!verdict || verdict === "pass") return "";
+  if (verdict === "leak") {
+    if (evidence.includes("reason=foreign-fake-ip")) return t("ck.next.foreignFake");
+    if (id === "p7") return t("ck.next.p7Leak");
+    return "";
+  }
+  if (verdict === "untested") return isSentinelProbe(id) ? "" : t("ck.next.untested");
+  return "";
+}
+
+
 /** Seconds since `HH:MM:SS` (or a full `YYYY-MM-DD HH:MM:SS` stamp) on the same machine clock. `NaN` when absent or unparsable. */
 function secondsSinceStamp(stamp: string, now: Date): number {
   // The service writes `local_stamp()` = `YYYY-MM-DD HH:MM:SS`; older status files carry the bare clock time.

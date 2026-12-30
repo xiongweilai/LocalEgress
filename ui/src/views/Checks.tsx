@@ -11,6 +11,7 @@ import type {
 } from "../lib/ipc";
 import {
   auditStandby,
+  checkNextStep,
   compatDomainList,
   formatMillis,
   formatStamp,
@@ -246,6 +247,8 @@ export function Checks({
           // faults — the row keeps its place, its detail and its tone only when the machine really failed.
           const tone = standbyTone(check.id, check.state, standby);
           const standbyRow = standby && tone !== check.state;
+          // A standby row that the design expects is not a fault, so it gets no advice.
+          const nextStep = standbyRow ? "" : checkNextStep(check.id, check.state, t);
           return (
           <div key={check.id}>
             <div className="reveal flex items-center gap-3 px-2 py-1.5 text-[12.5px]">
@@ -300,6 +303,10 @@ export function Checks({
                   ? t("ck.standbyPatchHint")
                   : t(cannotCarryV6 ? "ck.standbyV6NoPatchTitle" : "ck.standbyNoPatchTitle")}
               </div>
+            ) : null}
+            {/* v5.1: a fault is never a dead end — one short next step under the row, same indent as the detail. */}
+            {nextStep ? (
+              <div className="pb-1.5 pl-[108px] text-[11px] leading-snug text-faint">{nextStep}</div>
             ) : null}
           </div>
           );

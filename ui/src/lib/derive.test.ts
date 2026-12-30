@@ -28,6 +28,13 @@ import {
   auditStandby,
   statusZoneState,
   standbyTone,
+  beginConfirm,
+  checkNextStep,
+  confirmRemaining,
+  confirmVerdict,
+  probeNextStep,
+  takeoverJustLanded,
+  TAKEOVER_CONFIRM_SECONDS,
   standbyPatch,
   standbyPatchCannotCarryV6,
   knownLeakOf,
@@ -929,4 +936,94 @@ test("M1-M5 standby never shows old numbers, freshness is honest, curve gaps sta
   ]);
   assert.equal(fullStampSegments.length, 1);
   assert.equal(fullStampSegments[0].length, 2);
+});
+
+// ---------------------------------------------------------------------------
+// v5.1 — the 30 s confirmation window, and the "not a dead end" hints
+// ---------------------------------------------------------------------------
+
+test("the confirm window arms only on a transition into taken-over, never on a machine that already was", () => {
+  // The very first poll of a session has no previous phase: a takeover that was already live before the
+  // window opened must not start a countdown nobody asked for.
+  assert.equal(takeoverJustLanded("", "taken-over"), false);
+  assert.equal(takeoverJustLanded(undefined, "taken-over"), false);
+  assert.equal(takeoverJustLanded(null, "taken-over"), false);
+  // The one real arm: standby → entering → taken-over, polled while the window is open.
+  assert.equal(takeoverJustLanded("standby", "entering"), false);
+  assert.equal(takeoverJustLanded("entering", "taken-over"), true);
+  // Re-polling a live takeover is not a new landing, and leaving it is not one either.
+  assert.equal(takeoverJustLanded("taken-over", "taken-over"), false);
+  // A release that failed and fell back to `taken-over` *is* a live tunnel again with nobody having looked
+  // at it, so the window re-arms: the protection belongs to the machine, not to the click.
+  assert.equal(takeoverJustLanded("releasing", "taken-over"), true);
+  assert.equal(takeoverJustLanded("taken-over", "releasing"), false);
+
+  const at = 1_700_000_000_000;
+  const window = beginConfirm(at);
+  assert.equal(confirmRemaining(window, at), TAKEOVER_CONFIRM_SECONDS);
+  assert.equal(confirmRemaining(window, at + 1_000), 29);
+  assert.equal(confirmRemaining(window, at + 29_999), 1);
+  assert.equal(confirmRemaining(window, at + 30_000), 0);
+  assert.equal(confirmRemaining(window, at + 300_000), 0, "never negative");
+  assert.equal(confirmVerdict(window, "taken-over", at + 30_000), "expired");
+  assert.equal(confirmVerdict(window, "taken-over", at + 29_000), "running");
+});
+
+test("the window releases exactly once at 30 s, and a hand release, a tray quit or 保留 never double-fire", () => {
+  // A tiny loop that mirrors App: expired → clear the window and fire; cancelled → clear and do nothing.
+  const run = (phaseAt: (now: number) => string, until: number) => {
+    let window: ReturnType<typeof beginConfirm> | null = beginConfirm(0);
+    let releases = 0;
+    const seen: string[] = [];
+    for (let now = 0; now <= until; now += 1_000) {
+      if (!window) break;
+      const verdict = confirmVerdict(window, phaseAt(now), now);
+      seen.push(verdict);
+      if (verdict === "expired") {
+        window = null;
+        releases += 1;
+      } else if (verdict === "cancelled") {
+        window = null;
+      }
+    }
+    return { releases, seen };
+  };
+
+  const plain = run(() => "taken-over", 60_000);
+  assert.equal(plain.releases, 1, "one release, at the 30 s mark");
+  assert.deepEqual(plain.seen.slice(0, 2), ["running", "running"]);
+  assert.equal(plain.seen.at(-1), "expired");
+
+  // 保留: the user took responsibility, so a long-lived window never expires.
+  const kept = { ...beginConfirm(0), kept: true };
+  assert.equal(confirmVerdict(kept, "taken-over", 999_999_999), "kept");
+  assert.equal(confirmRemaining(kept, 999_999_999), 0);
+
+  // Hand release / tray quit at 10 s: phase leaves taken-over, the timer is cancelled, nothing fires.
+  const manual = run((now) => (now < 10_000 ? "taken-over" : "releasing"), 60_000);
+  assert.equal(manual.releases, 0);
+  assert.equal(manual.seen.at(-1), "cancelled");
+
+  // An enter that never verified reads standby: cancelled as well, never a release on a machine we never held.
+  const never = run((now) => (now < 5_000 ? "taken-over" : "standby"), 60_000);
+  assert.equal(never.releases, 0);
+});
+
+test("a fault row carries one human next step, and an ok row carries none", () => {
+  const t = ((key: string) => key) as unknown as Translate;
+
+  assert.equal(checkNextStep("rival-tun", "bad", t), "ck.next.rival");
+  assert.equal(checkNextStep("tun", "bad", t), "ck.next.tun");
+  assert.equal(checkNextStep("service", "bad", t), "ck.next.service");
+  assert.equal(checkNextStep("core", "bad", t), "ck.next.core");
+  assert.equal(checkNextStep("controller", "bad", t), "ck.next.controller");
+  assert.equal(checkNextStep("tun", "ok", t), "", "a passing row gets no advice");
+  assert.equal(checkNextStep("hotspot", "warn", t), "", "rows without a next step stay quiet");
+
+  assert.equal(probeNextStep("p7", "leak", "sample=claude.ai=198.18.0.13;reason=foreign-fake-ip", t), "ck.next.foreignFake");
+  assert.equal(probeNextStep("p7", "leak", "sample=claude.ai=100.99.0.13;reason=fake-ip-answered", t), "ck.next.p7Leak");
+  assert.equal(probeNextStep("p1", "untested", "", t), "ck.next.untested");
+  assert.equal(probeNextStep("p3", "untested", "", t), "", "the sentinel explains itself elsewhere");
+  assert.equal(probeNextStep("p5", "pass", "", t), "");
+  assert.equal(probeNextStep("p2", "leak", "reason=exit-ip", t), "", "a plain leak keeps its repair card");
 });

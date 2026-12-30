@@ -6,6 +6,7 @@ import {
   formatMillis,
   formatStamp,
   knownLeakOf,
+  probeNextStep,
   sentinelUntested,
   verdictTone,
 } from "../lib/derive";
@@ -94,6 +95,9 @@ export function Checklist({
           {rows.map((row) => {
             const probe = probes.get(row.id);
             const known = probe && probe.verdict === "leak" ? knownLeakOf(audit, probe) : null;
+            // v5.1: an `untested` or `foreign-fake-ip` row says what to do next; a plain leak keeps its
+            // repair card as the handbook, so no second sentence competes with it.
+            const nextStep = probeNextStep(row.id, row.verdict, row.evidence, t);
             return (
               <div
                 key={row.id}
@@ -133,6 +137,9 @@ export function Checklist({
                     onRecheck={onRecheck}
                     busy={busy}
                   />
+                ) : null}
+                {nextStep ? (
+                  <div className="w-full pl-[162px] text-[11px] leading-snug text-faint">{nextStep}</div>
                 ) : null}
               </div>
             );

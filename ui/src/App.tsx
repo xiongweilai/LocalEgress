@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { ConfirmDialog } from "./components/Confirm";
 import type { ConfirmRequest } from "./components/Confirm";
@@ -7,7 +7,16 @@ import type { ZoneId } from "./components/ZoneNav";
 import { TitleBar } from "./components/TitleBar";
 import { AmbientCanvas } from "./components/AmbientCanvas";
 import { Spinner } from "./components/Primitives";
-import { formatStamp, presetLabel, recoveryOutcome } from "./lib/derive";
+import { TakeoverConfirmBar } from "./components/TakeoverConfirmBar";
+import {
+  beginConfirm,
+  confirmVerdict,
+  formatStamp,
+  presetLabel,
+  recoveryOutcome,
+  takeoverJustLanded,
+  type TakeoverConfirm,
+} from "./lib/derive";
 import { useI18n } from "./lib/i18n";
 import type { Translate } from "./lib/i18n";
 import { usePolled } from "./lib/usePolled";
@@ -101,6 +110,15 @@ export default function App() {
   const [exitStage, setExitStage] = useState<"checking" | "releasing" | "released" | "release-timeout" | "done">(
     "checking",
   );
+  /**
+   * v5.1: the 30-second confirmation window that starts the moment a takeover first reads `taken-over`.
+   * `null` means no window is open; `kept` is the user taking responsibility and stops the clock for good.
+   */
+  const [confirmWindow, setConfirmWindow] = useState<TakeoverConfirm | null>(null);
+  /** The clock the banner reads. Ticked while a window is open, so the countdown is real, not cosmetic. */
+  const [confirmNow, setConfirmNow] = useState(() => Date.now());
+  /** The phase seen on the previous poll: only a *transition into* `taken-over` may arm a countdown. */
+  const phaseSeen = useRef<string>("");
 
   const snapshotReader = useCallback(() => ipc.readSnapshot(), [epoch]);
   const { value: snapshot, error: snapshotError } = usePolled(snapshotReader, 1500);
@@ -161,6 +179,8 @@ export default function App() {
       setFeedback({ tone: "ok", text: t("proxy.restored", { endpoint: event.payload.endpoint }) });
     }).then((fn) => unlisteners.push(fn));
     void listen<{ delayMs: number }>("app-exiting", (event) => {
+      // A quit releases the tunnel on its own: the confirmation window must not fire a second release.
+      setConfirmWindow(null);
       const secs = Math.max(1, Math.ceil((event.payload?.delayMs ?? 3000) / 1000));
       setExitSeconds(secs);
       setExitRestored(undefined);
@@ -232,8 +252,67 @@ export default function App() {
     }
   }, []);
 
-  /** L: one repair card, one action, one re-check — never a "fix everything" switch (L5). */
-  const onRepairAction = useCallback(async (action: RepairAction) => {
+  /**
+   * v5.1 — the release the 30 s window fires when nobody confirmed.
+   *
+   * Deliberately the same request the 释放接管 button sends: the service owns terminate + adapter removal +
+   * DNS flush + proxy restore, so an automatic release is not a second, thinner path.
+   */
+  const onConfirmTimeout = useCallback(async () => {
+    setTakeoverBusyState(true);
+    try {
+      await ipc.requestTakeover("release");
+      setFeedback({ tone: "warn", text: t("confirm.expired") });
+      setEpoch((value) => value + 1);
+      window.setTimeout(() => setEpoch((value) => value + 1), 3000);
+    } catch (err) {
+      setFeedback({ tone: "bad", text: ipc.errorText(err) });
+    } finally {
+      setTakeoverBusyState(false);
+    }
+  }, [t]);
+
+  const onKeepTakeover = useCallback(() => {
+    setConfirmWindow(null);
+    setFeedback({ tone: "ok", text: t("confirm.kept") });
+  }, [t]);
+
+  const onReleaseTakeover = useCallback(() => {
+    // Clearing first is the symmetry rule: the timer must not fire on top of a release the user just asked for.
+    setConfirmWindow(null);
+    void onTakeover("release");
+  }, [onTakeover]);
+
+  // Arm on the transition only. A window that opens on an already-taken-over machine must never start a
+  // countdown nobody asked for, and leaving `taken-over` (hand release, tray Quit) cancels whatever is open.
+  const phaseNow = snapshot?.status.takeover?.phase ?? "";
+  useEffect(() => {
+    if (takeoverJustLanded(phaseSeen.current, phaseNow)) {
+      const at = Date.now();
+      setConfirmNow(at);
+      setConfirmWindow(beginConfirm(at));
+    } else if (phaseNow !== "taken-over") {
+      setConfirmWindow(null);
+    }
+    phaseSeen.current = phaseNow;
+  }, [phaseNow]);
+
+  useEffect(() => {
+    if (!confirmWindow || confirmWindow.kept) return;
+    const timer = window.setInterval(() => setConfirmNow(Date.now()), 500);
+    return () => window.clearInterval(timer);
+  }, [confirmWindow]);
+
+  const confirmState = confirmWindow ? confirmVerdict(confirmWindow, phaseNow, confirmNow) : null;
+
+  // Fire exactly once: the window is cleared before the request goes out, so the next render cannot re-fire.
+  useEffect(() => {
+    if (confirmState !== "expired") return;
+    setConfirmWindow(null);
+    void onConfirmTimeout();
+  }, [confirmState, onConfirmTimeout]);
+
+  /** L: one repair card, one action, one re-check — never a "fix everything" switch (L5). */  const onRepairAction = useCallback(async (action: RepairAction) => {
     if (action === "open-relay") {
       setDiagnosticsOpen(false);
       setZone("relay");
@@ -513,6 +592,15 @@ export default function App() {
       />
       {confirm ? (
         <ConfirmDialog request={confirm} busy={switchBusy} onCancel={() => setConfirm(null)} />
+      ) : null}
+      {confirmWindow && confirmState === "running" ? (
+        <TakeoverConfirmBar
+          window={confirmWindow}
+          now={confirmNow}
+          busy={takeoverBusyState}
+          onKeep={onKeepTakeover}
+          onRelease={onReleaseTakeover}
+        />
       ) : null}
       <main className="relative z-[1] min-h-0 flex-1 overflow-y-auto">
         <div className="px-9 py-7">
