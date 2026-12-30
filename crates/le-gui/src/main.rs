@@ -162,10 +162,41 @@ fn show_main(app: &tauri::AppHandle) {
 
 static EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Really exit: show the window with a 3-second loading animation, restore the user's loopback system proxy
-/// if it is still alive and LocalEgress was the one that disabled it, then destroy the tray/window and exit.
+/// How long a quitting window waits for the service to report `standby`. The animation is 3 s, so this is a
+/// ceiling on a slow release rather than a second wait stacked on top of it.
+const EXIT_RELEASE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The takeover phase the service last published, or `None` when `status.json` is absent or unreadable.
+fn takeover_phase(paths: &le_core::AppPaths) -> Option<le_core::takeover::TakeoverState> {
+    let text = std::fs::read_to_string(paths.status_file()).ok()?;
+    let status = le_core::status::StatusSnapshot::from_json(&text).ok()?;
+    status.takeover.state()
+}
+
+/// Poll `status.json` until the service reports `standby`, bounded by `budget`. True only on a real release:
+/// a window that cannot see the answer must say so instead of pretending the tunnel is gone.
+fn wait_for_release(paths: &le_core::AppPaths, budget: std::time::Duration) -> bool {
+    let started = std::time::Instant::now();
+    loop {
+        if matches!(takeover_phase(paths), Some(le_core::takeover::TakeoverState::Standby)) {
+            return true;
+        }
+        if started.elapsed() >= budget {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// Really exit: show the window with a 3-second loading animation, hand the tunnel back, restore the user's
+/// loopback system proxy if it is still alive and LocalEgress was the one that disabled it, then destroy the
+/// tray/window and exit.
 ///
-/// The service itself is untouched unless the user cancels takeover explicitly.
+/// v5.1 P0: quitting **is** a request to leave the machine clean. 5.0 exited with the service still carrying
+/// a tunnel, so the Wintun node outlived the window and the machine was left with a default route nothing
+/// served — "only the internet, no LAN". A real Quit now writes the same one-shot release the button writes,
+/// waits (bounded) for `standby`, and only then restores the proxy and exits. Closing the window still only
+/// hides it; nothing here runs unless the user picked Quit.
 fn quit(app: &tauri::AppHandle) {
     use tauri::Emitter;
     if EXITING.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -177,8 +208,23 @@ fn quit(app: &tauri::AppHandle) {
     let paths = app.state::<AppState>().paths.clone();
     std::thread::spawn(move || {
         let started = std::time::Instant::now();
+        // Only a live tunnel needs handing back; on standby the service has nothing to release and asking
+        // would only add a release step to the history for nothing.
+        if matches!(
+            takeover_phase(&paths),
+            Some(le_core::takeover::TakeoverState::TakenOver | le_core::takeover::TakeoverState::Entering)
+        ) {
+            let _ = handle.emit("app-exiting-status", serde_json::json!({ "stage": "releasing" }));
+            let released = commands::request_release_for_exit(&paths).is_ok()
+                && wait_for_release(&paths, EXIT_RELEASE_TIMEOUT);
+            let stage = if released { "released" } else { "release-timeout" };
+            let _ = handle.emit("app-exiting-status", serde_json::json!({ "stage": stage }));
+        }
         let restored = sys_proxy::restore_if_alive(&paths).ok().flatten();
-        let _ = handle.emit("app-exiting-status", serde_json::json!({ "restoredEndpoint": restored }));
+        let _ = handle.emit(
+            "app-exiting-status",
+            serde_json::json!({ "stage": "done", "restoredEndpoint": restored }),
+        );
         let target = std::time::Duration::from_secs(3);
         if let Some(remaining) = target.checked_sub(started.elapsed()) {
             std::thread::sleep(remaining);

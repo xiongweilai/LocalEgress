@@ -94,6 +94,13 @@ export default function App() {
   const [exiting, setExiting] = useState(false);
   const [exitSeconds, setExitSeconds] = useState(3);
   const [exitRestored, setExitRestored] = useState<string | null | undefined>(undefined);
+  /**
+   * v5.1: quitting also hands the tunnel back, so the overlay has more to say than "restoring a proxy":
+   * `releasing` → `released` → `done`, or `release-timeout` when the service never reported standby.
+   */
+  const [exitStage, setExitStage] = useState<"checking" | "releasing" | "released" | "release-timeout" | "done">(
+    "checking",
+  );
 
   const snapshotReader = useCallback(() => ipc.readSnapshot(), [epoch]);
   const { value: snapshot, error: snapshotError } = usePolled(snapshotReader, 1500);
@@ -157,14 +164,17 @@ export default function App() {
       const secs = Math.max(1, Math.ceil((event.payload?.delayMs ?? 3000) / 1000));
       setExitSeconds(secs);
       setExitRestored(undefined);
+      setExitStage("checking");
       setExiting(true);
       if (countdown !== undefined) window.clearInterval(countdown);
       countdown = window.setInterval(() => {
         setExitSeconds((prev) => (prev > 1 ? prev - 1 : 0));
       }, 1000);
     }).then((fn) => unlisteners.push(fn));
-    void listen<{ restoredEndpoint: string | null }>("app-exiting-status", (event) => {
-      setExitRestored(event.payload?.restoredEndpoint ?? null);
+    void listen<{ stage?: string; restoredEndpoint: string | null }>("app-exiting-status", (event) => {
+      const stage = event.payload?.stage;
+      if (stage) setExitStage(stage as typeof exitStage);
+      if (stage === "done" || !stage) setExitRestored(event.payload?.restoredEndpoint ?? null);
     }).then((fn) => unlisteners.push(fn));
     return () => {
       if (countdown !== undefined) window.clearInterval(countdown);
@@ -615,11 +625,17 @@ export default function App() {
             <Spinner size={22} />
             <div className="text-[14px] font-medium text-ink">{t("exit.title")}</div>
             <div className="text-[12px] text-muted">
-              {exitRestored === undefined
-                ? t("exit.checking")
-                : exitRestored
-                  ? t("exit.restored", { endpoint: exitRestored })
-                  : t("exit.none")}
+              {exitStage === "releasing"
+                ? t("exit.releasing")
+                : exitStage === "released"
+                  ? t("exit.released")
+                  : exitStage === "release-timeout"
+                    ? t("exit.releaseTimeout")
+                    : exitRestored === undefined
+                      ? t("exit.checking")
+                      : exitRestored
+                        ? t("exit.restored", { endpoint: exitRestored })
+                        : t("exit.none")}
             </div>
             <div className="text-[11px] tabular-nums text-faint">
               {t("exit.countdown", { s: exitSeconds })}

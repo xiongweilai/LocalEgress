@@ -287,7 +287,7 @@ impl Supervisor {
         };
         if startup == Startup::Stop {
             logs.guard("stopped while waiting for the upstream; no TUN was created");
-            return self.stop(paths, &mut lease, None, &mut status, &logs, &mut ledger);
+            return self.stop(paths, &settings, active_core, &mut lease, None, &mut status, &logs, &mut ledger);
         }
         audit.set_fingerprint(&audit_runner::fingerprint(&status));
 
@@ -870,7 +870,7 @@ impl Supervisor {
         }
 
         hotspot.shutdown(&mut status, &logs);
-        self.stop(paths, &mut lease, core, &mut status, &logs, &mut ledger)
+        self.stop(paths, &settings, active_core, &mut lease, core, &mut status, &logs, &mut ledger)
     }
 
     /// j4.8 (K2/K6): decide whether a strong-kill may be offered, and publish the offer for the window.
@@ -1679,6 +1679,10 @@ impl Supervisor {
         };
         status.takeover.step(format!("clear: {clear_word}"));
         self.takeover_line(logs, "step", &[("step", "clear"), ("result", clear_word)]);
+        // v5.1 P0: the tunnel is gone but the resolver cache still holds the fake-ip answers it produced.
+        // Bounded and non-fatal; the step line is evidence that a release really covered the cache.
+        flush_dns_cache(logs);
+        status.takeover.step("dns: flushed");
         let done = local_stamp();
         status.takeover.set_state(TakeoverState::Standby, &done);
         status.takeover.intent = "release".to_string();
@@ -3131,6 +3135,8 @@ impl Supervisor {
     fn stop(
         &self,
         paths: AppPaths,
+        settings: &LocalEgressConfig,
+        active_core: CoreKind,
         lease: &mut Lease,
         core: Option<CoreProcess>,
         status: &mut StatusSnapshot,
@@ -3167,6 +3173,34 @@ impl Supervisor {
         status.controller = false;
         status.service = "stopped".to_string();
         status.lease_phase = LeasePhase::Releasing.as_str().to_string();
+        // v5.1 P0: stopping is the last moment that can leave the machine clean. Killing the core drops its
+        // Wintun instance but **not** the PnP node it registered, so 5.0 stopped with a live
+        // `LocalEgress-TUN` node and a default route nobody carried — "only the internet, no LAN". Release
+        // cleared the adapter and stop did not; now both do, through the same ownership-checked heal, which
+        // refuses every foreign name (`Meta` included) before it touches anything.
+        let cleared = tun_heal::remove_stale_adapter_detailed(&expected_tun_adapter_name_for(settings, active_core));
+        let clear_word = match cleared.0 {
+            tun_heal::HealOutcome::Removed => "removed",
+            tun_heal::HealOutcome::NotOurs => "none",
+            tun_heal::HealOutcome::Failed(_) => "failed",
+        };
+        logs.guard(&format!("stop: adapter clear: {clear_word}"));
+        logs.watcher
+            .write_line(&evidence::line("stop", &[("phase", "clean"), ("adapter", clear_word)]))
+            .ok();
+        // A cached answer outlives the tunnel: without this the first lookup after a stop still reads a
+        // fake-ip that nothing answers for any more. Bounded, and a failure never blocks the stop.
+        flush_dns_cache(logs);
+        // The snapshot must stop claiming a tunnel: `adapter` and `phase` are exactly the two fields the
+        // window reads to draw "已接管", and a stopped service that keeps them is a lie the screen believes.
+        status.adapter = false;
+        if status.takeover.state().is_some_and(|state| state != TakeoverState::Standby) {
+            let stamp = local_stamp();
+            status.takeover.set_state(TakeoverState::Standby, &stamp);
+            status.takeover.reason.clear();
+            status.takeover.step("stop: standby");
+        }
+        status.live.clear_for_standby();
         self.publish(&paths, status, logs);
 
         if let Err(err) = lease.release() {
@@ -3863,6 +3897,62 @@ fn expected_tun_adapter_name_for(settings: &LocalEgressConfig, core: CoreKind) -
     le_core::config::tun_device_name(core, &settings.tun)
 }
 
+/// How long `ipconfig /flushdns` may take before it is abandoned. A stop is the last thing a user waits on;
+/// a hung child must cost a log line, never the exit.
+const DNS_FLUSH_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// Clear the resolver cache once, bounded and non-fatal (v5.1 P0).
+///
+/// The tunnel's fake-ip answers live in the Windows cache and outlive the adapter: after a stop or a release
+/// the next lookup still reads an address nothing answers for. `ipconfig /flushdns` is the same call the
+/// window already makes for a hot-reload; here it belongs to the **end** of a tunnel, which is why it moved
+/// into the service instead of staying a button.
+#[cfg(windows)]
+fn flush_dns_cache(logs: &Logs) {
+    let mut child = match std::process::Command::new("ipconfig")
+        .arg("/flushdns")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) => {
+            logs.guard(&format!("dns flush skipped: could not start ipconfig ({err})"));
+            return;
+        }
+    };
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let code = status.code().map_or_else(|| "signal".to_string(), |code| code.to_string());
+                logs.guard(&format!("dns cache flushed (ipconfig /flushdns exit {code})"));
+                return;
+            }
+            Ok(None) if started.elapsed() < DNS_FLUSH_TIMEOUT => std::thread::sleep(Duration::from_millis(25)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                logs.guard(&format!(
+                    "dns flush timed out after {} ms; child stopped",
+                    DNS_FLUSH_TIMEOUT.as_millis()
+                ));
+                return;
+            }
+            Err(err) => {
+                logs.guard(&format!("dns flush wait failed: {err}"));
+                return;
+            }
+        }
+    }
+}
+
+/// No resolver cache to clear off Windows; the call stays in the code path so the log still explains itself.
+#[cfg(not(windows))]
+fn flush_dns_cache(logs: &Logs) {
+    logs.guard("dns flush skipped: only implemented on Windows");
+}
+
 /// One `verify` evidence line, with the core and the expected adapter name ahead of the detail pairs so
 /// every reader can see which adapter this core was actually checked against.
 fn verify_evidence_line(
@@ -4060,6 +4150,33 @@ mod tests {
             "the config field is the mihomo-era name; one core-aware value only"
         );
         assert!(heal.contains("let name = tun_name;"), "baseline and name must read one value");
+    }
+
+    /// P0 (v5.1): a stop used to kill the core and nothing else, so the Wintun **node** outlived the process
+    /// and the machine kept a default route nobody carried (`adapter=true`, `phase=taken-over` in a stopped
+    /// snapshot). The body is asserted rather than executed: the real reminder shells out to `pnputil`.
+    #[test]
+    fn a_stop_clears_the_adapter_flushes_the_cache_and_stops_claiming_a_tunnel() {
+        let source = include_str!("supervisor.rs").replace("\r\n", "\n");
+        let stop = source
+            .split("    fn stop(\n")
+            .nth(1)
+            .and_then(|rest| rest.split("RunOutcome::Stopped").next())
+            .expect("the stop body is in this file");
+        assert!(
+            stop.contains("core: CoreKind,"),
+            "stop must know which core's tunnel name to clear, not the boot-time copy"
+        );
+        assert!(
+            stop.contains("tun_heal::remove_stale_adapter_detailed(&expected_tun_adapter_name_for(settings, active_core))"),
+            "the adapter node must be cleared by the same ownership-checked heal release uses"
+        );
+        assert!(stop.contains("flush_dns_cache(logs);"), "the fake-ip answers must not outlive the tunnel");
+        assert!(stop.contains("status.adapter = false;"), "a stopped snapshot may not claim an adapter");
+        assert!(
+            stop.contains("TakeoverState::Standby"),
+            "a stopped snapshot may not keep saying `taken-over`"
+        );
     }
 
     fn lab(tag: &str) -> PathBuf {

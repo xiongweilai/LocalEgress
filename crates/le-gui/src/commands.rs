@@ -868,6 +868,17 @@ pub fn request_takeover(app: AppHandle, state: State<'_, AppState>, intent: Stri
     Ok(result)
 }
 
+/// v5.1 P0: the tray's Quit must leave the machine clean, and the only actor allowed to clear the tunnel is
+/// the service. This writes the same one-shot release file the button writes, without an AppHandle (the
+/// caller is a background thread), so a window that is exiting can still ask for a real release.
+pub fn request_release_for_exit(paths: &AppPaths) -> Result<RecoveryDto, String> {
+    write_request(
+        paths,
+        "takeover-request.json",
+        serde_json::json!({ "intent": "release" }),
+    )
+}
+
 fn write_request(paths: &AppPaths, name: &str, body: serde_json::Value) -> Result<RecoveryDto, String> {
     let path = paths.data_dir().join(name);
     let requested_at = fsx::local_stamp();
