@@ -12,12 +12,15 @@ export function TakeoverControl({
   onTakeover,
   busy,
   emphasis = false,
+  bare = false,
 }: {
   status: StatusSnapshot | null | undefined;
   onTakeover: (intent: "takeover" | "release") => void;
   busy: boolean;
   /** 总览 hero 用大按钮；补位中心保持原来的小控件。 */
   emphasis?: boolean;
+  /** The hero already states the phase in its headline, so it asks for the button only. */
+  bare?: boolean;
 }) {
   const { t } = useI18n();
   const phase = status?.takeover?.phase ?? "standby";
@@ -44,15 +47,17 @@ export function TakeoverControl({
             ? t("k.release")
             : t("k.takeover")}
       </GhostButton>
-      <Tag tone={phase === "taken-over" ? "ok" : inFlight ? "warn" : "neutral"}>
-        {phase === "taken-over"
-          ? t("k.takeoverDone")
-          : phase === "entering"
-            ? t("k.enterProgress")
-            : phase === "releasing"
-              ? t("k.releaseProgress")
-              : t("k.standby")}
-      </Tag>
+      {bare ? null : (
+        <Tag tone={phase === "taken-over" ? "ok" : inFlight ? "warn" : "neutral"}>
+          {phase === "taken-over"
+            ? t("k.takeoverDone")
+            : phase === "entering"
+              ? t("k.enterProgress")
+              : phase === "releasing"
+                ? t("k.releaseProgress")
+                : t("k.standby")}
+        </Tag>
+      )}
       {mismatch ? <Tag tone="warn">{mismatch}</Tag> : null}
       {status?.takeover?.reason && !mismatch ? (
         <span className="text-faint">{t("k.reason")}: {status.takeover.reason}</span>

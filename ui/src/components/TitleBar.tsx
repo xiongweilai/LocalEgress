@@ -49,61 +49,69 @@ export function TitleBar({
     <header
       data-tauri-drag-region
       onMouseDown={dragWindow}
-      className="flex h-[52px] w-full shrink-0 select-none items-center justify-between pl-4 pr-1.5"
+      className="flex h-[58px] w-full shrink-0 select-none items-center px-4"
     >
-      <div className="flex min-w-0 items-center gap-2.5">
-        <FluidOrb tone={orbTone} busy={orbBusy} />
-        <div className="flex min-w-0 flex-col leading-tight">
-          <div className="flex items-center gap-2">
-            <span className="truncate text-[13px] font-semibold tracking-[0.01em]">LocalEgress</span>
-            <span className="text-[10.5px] tabular-nums text-faint">
+      {/* The sheet's topbar is one white pill inside the 1120 shell, not a full-width strip. */}
+      <div
+        data-tauri-drag-region
+        className="mx-auto flex w-full max-w-[1120px] items-center justify-between gap-3 rounded-full border border-line bg-panel py-1.5 pl-3 pr-1.5"
+        style={{ boxShadow: "var(--shadow)" }}
+      >
+        <div className="flex min-w-0 items-center gap-3">
+          <FluidOrb tone={orbTone} busy={orbBusy} />
+          <div className="flex min-w-0 items-baseline gap-2">
+            <span className="truncate text-[14px] font-bold tracking-[-0.01em]">LocalEgress</span>
+            <span
+              className="shrink-0 rounded-full border border-line px-2 py-[2px] text-[11px] font-semibold tabular-nums text-muted"
+              style={{ background: "var(--row-hover)" }}
+            >
               {version ? `v${version}` : t("nav.versionMissing")}
             </span>
+            {subtitle ? (
+              <span className="hidden truncate text-[11px] tabular-nums text-faint sm:inline">{subtitle}</span>
+            ) : null}
           </div>
-          {subtitle ? (
-            <span className="truncate text-[11px] tabular-nums text-faint">{subtitle}</span>
-          ) : null}
         </div>
-      </div>
 
-      <div className="pointer-events-auto flex items-center gap-1.5">
-        <div
-          className="inline-flex items-center gap-0.5 rounded-full p-[3px]"
-          style={{ background: "var(--card)", boxShadow: "var(--shadow)" }}
-        >
-          {THEME_OPTIONS.map((option) => {
-            const active = option.id === theme;
-            return (
-              <button
-                key={option.id}
-                type="button"
-                aria-pressed={active}
-                onClick={() => setTheme(option.id)}
-                className={[
-                  "h-[26px] rounded-full px-3 text-[12px] transition-colors duration-150 ease-out",
-                  active ? "seg-active font-semibold" : "text-muted hover:text-ink",
-                ].join(" ")}
-              >
-                {t(option.labelKey)}
-              </button>
-            );
-          })}
+        <div className="pointer-events-auto flex shrink-0 items-center gap-1.5">
+          <div
+            className="inline-flex items-center gap-[2px] rounded-full border border-line p-[3px]"
+            style={{ background: "var(--row-hover)" }}
+          >
+            {THEME_OPTIONS.map((option) => {
+              const active = option.id === theme;
+              return (
+                <button
+                  key={option.id}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setTheme(option.id)}
+                  className={[
+                    "h-[26px] rounded-full px-3 text-[12px] transition-colors duration-150 ease-out",
+                    active ? "seg-active font-semibold" : "text-muted hover:text-ink",
+                  ].join(" ")}
+                >
+                  {t(option.labelKey)}
+                </button>
+              );
+            })}
+          </div>
+          <IconButton title={t("titlebar.minimize")} onClick={() => void hideWindow()}>
+            <svg width="13" height="13" viewBox="0 0 13 13" fill="none" aria-hidden>
+              <path d="M2.5 6.5h8" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+            </svg>
+          </IconButton>
+          <IconButton title={t("titlebar.close")} onClick={() => void hideWindow()}>
+            <svg width="13" height="13" viewBox="0 0 13 13" fill="none" aria-hidden>
+              <path
+                d="M3.4 3.4l6.2 6.2m0-6.2L3.4 9.6"
+                stroke="currentColor"
+                strokeWidth="1.2"
+                strokeLinecap="round"
+              />
+            </svg>
+          </IconButton>
         </div>
-        <IconButton title={t("titlebar.minimize")} onClick={() => void hideWindow()}>
-          <svg width="13" height="13" viewBox="0 0 13 13" fill="none" aria-hidden>
-            <path d="M2.5 6.5h8" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
-          </svg>
-        </IconButton>
-        <IconButton title={t("titlebar.close")} onClick={() => void hideWindow()}>
-          <svg width="13" height="13" viewBox="0 0 13 13" fill="none" aria-hidden>
-            <path
-              d="M3.4 3.4l6.2 6.2m0-6.2L3.4 9.6"
-              stroke="currentColor"
-              strokeWidth="1.2"
-              strokeLinecap="round"
-            />
-          </svg>
-        </IconButton>
       </div>
     </header>
   );

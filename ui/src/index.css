@@ -7,13 +7,13 @@
   /* v6.0 B3 — Cosmin solid palette. Every surface is opaque; nothing relies on a blurred backdrop. */
   --bg: #f6f5f2;
   --bg-2: #eceae4;
-  --ink: #14181f;
-  --body: #3a414d;
-  --muted: #5c6573;
-  --faint: #8a8a93;
+  --ink: #111317;
+  --body: #464c56;
+  --muted: #6c727d;
+  --faint: #98a0ac;
   --card: #ffffff;
   --shadow: 0 1px 2px rgba(17, 19, 23, 0.04), 0 10px 26px -16px rgba(17, 19, 23, 0.12);
-  --shadow-hover: 0 1px 2px rgba(17, 19, 23, 0.05), 0 16px 34px -18px rgba(17, 19, 23, 0.18);
+  --shadow-hover: 0 2px 6px rgba(17, 19, 23, 0.06), 0 18px 34px -18px rgba(17, 19, 23, 0.16);
   --ok: #12b886;
   --blue: #1a73e8;
   --warn: #f59f00;
@@ -33,17 +33,17 @@
 html[data-theme="dark"] {
   --bg: #111317;
   --bg-2: #171a21;
-  --ink: #f2f4f8;
-  --body: #c3c9d4;
-  --muted: #98a2b3;
-  --faint: #7f8798;
+  --ink: #f3f5f8;
+  --body: #c5ccd6;
+  --muted: #8b93a1;
+  --faint: #636b79;
   --card: #1a1e26;
-  --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 12px 28px -18px rgba(0, 0, 0, 0.6);
-  --shadow-hover: 0 1px 2px rgba(0, 0, 0, 0.45), 0 18px 36px -18px rgba(0, 0, 0, 0.7);
-  --ok: #12b886;
+  --shadow: 0 2px 6px rgba(0, 0, 0, 0.35), 0 12px 28px -14px rgba(0, 0, 0, 0.55);
+  --shadow-hover: 0 4px 10px rgba(0, 0, 0, 0.45), 0 20px 38px -16px rgba(0, 0, 0, 0.65);
+  --ok: #20c997;
   --blue: #4dabf7;
-  --warn: #f59f00;
-  --bad: #e5484d;
+  --warn: #fcc419;
+  --bad: #ff6b6b;
   --clay: #eb7e56;
   --clay-hover: #f08f6b;
   --nav-bg: #1a1e26;
@@ -176,8 +176,9 @@ html[data-theme="dark"] .toggle-on {
     @apply text-[11px] font-normal tracking-[0.04em] text-faint;
   }
 
+  /* The sheet's badge: 3 × 9 px pill, 11 px semibold, one soft semantic wash. */
   .pill {
-    @apply inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-1.5 py-0.5 text-[11px] leading-none;
+    @apply inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-[9px] py-[3px] text-[11px] font-semibold leading-none;
   }
 
   .pill-xs {
@@ -264,14 +265,14 @@ html[data-theme="dark"] .toggle-on {
     }
   }
 
-  /* Solid card: one hairline border, one soft shadow, no backdrop blur (v6.0 B3). */
+  /* Solid card: one hairline border, one soft shadow, no backdrop blur (v6.0 B4 sheet values). */
   .card {
     background: var(--card);
     border: 1px solid var(--stroke);
-    border-radius: 18px;
+    border-radius: 26px;
     box-shadow: var(--shadow);
-    padding: 22px;
-    transition: box-shadow 0.34s ease, transform 0.34s cubic-bezier(0.22, 1, 0.36, 1);
+    padding: 20px 22px;
+    transition: box-shadow 0.28s ease, transform 0.28s cubic-bezier(0.16, 1, 0.3, 1);
   }
   .card:hover {
     box-shadow: var(--shadow-hover);
@@ -279,14 +280,14 @@ html[data-theme="dark"] .toggle-on {
 
   /* Clay primary: the one committing action for ordinary flows. */
   .btn-primary {
-    @apply inline-flex h-9 items-center gap-1.5 rounded-[11px] px-4 text-[12.5px] font-semibold text-onclay;
+    @apply inline-flex h-9 items-center gap-1.5 rounded-full px-[18px] text-[13px] font-semibold text-onclay;
     background: var(--clay);
-    box-shadow: 0 4px 14px rgba(217, 119, 87, 0.28);
-    transition: transform 0.34s cubic-bezier(0.22, 1, 0.36, 1), background 0.15s ease, box-shadow 0.34s ease;
+    box-shadow: 0 10px 24px -10px rgba(217, 107, 67, 0.72);
+    transition: transform 0.18s cubic-bezier(0.34, 1.56, 0.64, 1), background 0.15s ease, box-shadow 0.22s ease;
   }
   .btn-primary:hover:not(:disabled) {
-    transform: translateY(-2px);
-    background: var(--clay-hover);
+    transform: translateY(-1px);
+    background: #c85c35;
   }
   .btn-primary:disabled {
     cursor: default;
@@ -295,13 +296,13 @@ html[data-theme="dark"] .toggle-on {
 
   /* Clay ghost: soft clay wash with clay text. */
   .btn-ghost {
-    @apply inline-flex h-[34px] items-center gap-1.5 rounded-[10px] px-3.5 text-[12.5px];
+    @apply inline-flex h-[34px] items-center gap-1.5 rounded-full px-3.5 text-[12px];
     background: var(--clay-soft);
     color: var(--clay);
-    transition: transform 0.34s cubic-bezier(0.22, 1, 0.36, 1), background 0.15s ease;
+    transition: transform 0.18s cubic-bezier(0.34, 1.56, 0.64, 1), background 0.15s ease;
   }
   .btn-ghost:hover:not(:disabled) {
-    transform: translateY(-2px);
+    transform: translateY(-1px);
     background: rgba(217, 119, 87, 0.2);
   }
   .btn-ghost:disabled {

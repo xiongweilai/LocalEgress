@@ -1,17 +1,19 @@
 /* ============================================================================
- * v6.0 B3 visual base — Cosmin Capitanu solid surfaces (no glass, no orbs)
+ * v6.0 B4 visual base — Cosmin Capitanu solid editorial surfaces (no glass)
  * ----------------------------------------------------------------------------
- * B3 replaced the glassmorphism layer with solid, light-catching surfaces: a warm canvas, white cards
- * that sit on it with one hairline border and one soft drop shadow, and motion that comes from the three
- * components (FluidOrb / IndeterminateBar / ProgressStage) instead of from blurred backdrops.
+ * B3 removed the glass layer. B4 ports the *finished* design sheet
+ * (`localegress_v6_0_cosmin_capitanu.html`) value for value: the 10/14/20/26 corner ramp,
+ * the wider muted/faint ramp, the 1120 px shell, the white pill segmented control with a
+ * clay-active glow, the blue shuttle track (`#dce8ff` / `#1a73e8`) and the full-width
+ * shimmer stage. Nothing here is translucent, so the app looks identical over a wallpaper,
+ * a remote desktop or a screenshot.
  *
  * Rules this file keeps on purpose:
- *   1. No `backdrop-filter` anywhere. Every surface is an opaque colour, so the app looks the same over
- *      a wallpaper, a remote desktop or a screenshot.
- *   2. Class names from B1/B2 (`.atlas-glass`, `.atlas-topbar`, `.atlas-seg`) survive as *solid* surfaces,
- *      so no view markup had to be rewritten twice for the same design.
- *   3. Body text stays >= 4.5:1: #14181F on #F6F5F2 is 13.9:1, the muted #5C6573 is 5.6:1; on the night
- *      canvas #F2F4F8 on #111317 is 15.4:1 and #98A2B3 is 6.6:1.
+ *   1. No `backdrop-filter` anywhere. Every surface is an opaque colour.
+ *   2. Class names from B1/B2 (`.atlas-glass`, `.atlas-topbar`, `.atlas-seg`) survive as *solid*
+ *      surfaces, so no view markup has to be rewritten twice for the same design.
+ *   3. Contrast stays >= 4.5:1 for body text: #111317 on #F6F5F2 is 15.9:1, muted #6C727D is 5.0:1;
+ *      on the night canvas #F3F5F8 on #111317 is 15.6:1 and #8B93A1 is 6.4:1.
  * ========================================================================== */
 
 :root {
@@ -22,35 +24,39 @@
   --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
   --ease-inout: cubic-bezier(0.65, 0, 0.35, 1);
 
-  /* --- geometry ----------------------------------------------------------------------- */
-  --atlas-r-sm: 8px;
-  --atlas-r-md: 12px;
-  --atlas-r-lg: 18px;
-  --atlas-r-xl: 22px;
+  /* --- geometry: the sheet's 10 / 14 / 20 / 26 ramp ------------------------------------ */
+  --atlas-r-sm: 10px;
+  --atlas-r-md: 14px;
+  --atlas-r-lg: 20px;
+  --atlas-r-xl: 26px;
   --atlas-r-pill: 9999px;
 
-  /* --- canvas & solid surfaces (cosmin warm white) ------------------------------------ */
-  --bg: #f6f5f2;
-  --bg-2: #eceae4;
-  --surface: #ffffff;
-  --surface-2: #f7f6f3;
-  --atlas-canvas: #f6f5f2;
+  /* --- aliases onto the palette that lives in index.css (window + Tailwind read those) --- */
+  --surface: var(--card);
+  --surface-2: var(--row-hover);
+  --atlas-canvas: var(--bg);
   --atlas-canvas-rgb: 246 245 242;
-  --atlas-text: #14181f;
-  --atlas-text-muted: #5c6573;
-  --atlas-line: rgba(17, 19, 23, 0.08);
+  --atlas-text: var(--ink);
+  --atlas-text-muted: var(--muted);
+  --atlas-line: var(--stroke);
   --atlas-line-strong: rgba(17, 19, 23, 0.14);
-  --atlas-shadow: 0 1px 2px rgba(17, 19, 23, 0.04), 0 10px 26px -16px rgba(17, 19, 23, 0.12);
-  --atlas-shadow-hi: 0 1px 2px rgba(17, 19, 23, 0.05), 0 16px 34px -18px rgba(17, 19, 23, 0.18);
-  --track-bg: #e6e3dc;
+  --atlas-shadow: var(--shadow);
+  --atlas-shadow-hi: var(--shadow-hover);
+
+  /* --- semantic washes (badges, alert cards, health tiles) ----------------------------- */
+  --clay-soft: rgba(217, 107, 67, 0.12);
+  --mint-soft: rgba(18, 184, 134, 0.12);
+  --amber-soft: rgba(245, 159, 0, 0.14);
+  --rose-soft: rgba(229, 72, 77, 0.12);
+  --blue-soft: rgba(26, 115, 232, 0.14);
+
+  /* --- progress: the sheet's shuttle blue is the default, tones override it ------------ */
+  --stage-bg: #ececeb;
+  --track-bg: #dce8ff;
+  --track-fill: #1a73e8;
 
   /* --- accents ------------------------------------------------------------------------ */
-  --clay: #d96b43;
-  --clay-hover: #eb7e56;
-  --mint: #12b886;
-  --amber: #f59f00;
-  --rose: #e5484d;
-  --shuttle: #1a73e8;
+  --shuttle: var(--blue);
   --shuttle-light: #4dabf7;
 
   /* --- fluid orb ramps ---------------------------------------------------------------- */
@@ -66,146 +72,116 @@
 }
 
 html[data-theme="dark"] {
-  /* cosmin night canvas #111317 */
-  --bg: #111317;
-  --bg-2: #171a21;
-  --surface: #1a1e26;
-  --surface-2: #20252f;
-  --atlas-canvas: #111317;
   --atlas-canvas-rgb: 17 19 23;
-  --atlas-text: #f2f4f8;
-  --atlas-text-muted: #98a2b3;
-  --atlas-line: rgba(255, 255, 255, 0.08);
   --atlas-line-strong: rgba(255, 255, 255, 0.14);
-  --atlas-shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 12px 28px -18px rgba(0, 0, 0, 0.6);
-  --atlas-shadow-hi: 0 1px 2px rgba(0, 0, 0, 0.45), 0 18px 36px -18px rgba(0, 0, 0, 0.7);
-  --track-bg: #262b34;
 
-  --clay: #eb7e56;
-  --clay-hover: #f08f6b;
-  --mint: #12b886;
-  --amber: #f59f00;
-  --rose: #e5484d;
-  --shuttle: #4dabf7;
-  --shuttle-light: #4dabf7;
+  --clay-soft: rgba(235, 126, 86, 0.16);
+  --mint-soft: rgba(32, 201, 151, 0.16);
+  --amber-soft: rgba(252, 196, 25, 0.15);
+  --rose-soft: rgba(255, 107, 107, 0.16);
+  --blue-soft: rgba(77, 171, 247, 0.16);
+
+  --stage-bg: #20252f;
+  --track-bg: rgba(77, 171, 247, 0.22);
+  --track-fill: #4dabf7;
 }
 
 /* ============================== 1. the solid card ================================= */
 /* Kept under the old name so every view written in B1/B2 keeps its layout contract. */
 .atlas-glass {
   position: relative;
-  background: var(--surface);
-  border: 1px solid var(--atlas-line);
+  background: var(--card);
+  border: 1px solid var(--stroke);
   border-radius: var(--atlas-r-xl);
-  box-shadow: var(--atlas-shadow);
+  box-shadow: var(--shadow);
   transition:
-    box-shadow 0.34s var(--ease-arch),
-    border-color 0.34s var(--ease-arch),
-    transform 0.34s var(--ease-arch);
+    transform 0.28s var(--ease-snap),
+    box-shadow 0.28s var(--ease-snap),
+    border-color 0.25s var(--ease-snap);
 }
 .atlas-glass:hover {
-  border-color: var(--atlas-line-strong);
-  box-shadow: var(--atlas-shadow-hi);
+  transform: translateY(-2px);
+  box-shadow: var(--shadow-hover);
 }
 
-/*
- * The 5.x `.card` was frosted. It now speaks the same solid material so untouched views inherit the new
- * look without per-view markup. `.card` lives in Tailwind's `@layer components`; unlayered rules win.
- */
-.card {
-  background: var(--surface);
-  border: 1px solid var(--atlas-line);
-  border-radius: var(--atlas-r-lg);
-  box-shadow: var(--atlas-shadow);
-}
-.card:hover {
-  border-color: var(--atlas-line-strong);
-  box-shadow: var(--atlas-shadow-hi);
-}
-
-/* ============================== 2. topbar ========================================= */
+/* ============================== 2. topbar / nav rows ============================== */
+/* The sheet puts chrome *inside* the 1120 shell as two pill rows, not as full-width bars. */
 .atlas-topbar {
   position: relative;
   z-index: 2;
   margin: 0;
-  background: var(--surface);
-  border-bottom: 1px solid var(--atlas-line);
-  box-shadow: 0 1px 0 rgba(17, 19, 23, 0.02);
-}
-html[data-theme="dark"] .atlas-topbar {
-  box-shadow: 0 1px 0 rgba(0, 0, 0, 0.5);
+  background: transparent;
+  border: 0;
 }
 
-/* ============================== 3. sliding segmented control ======================= */
+/* ============================== 3. segmented control ============================== */
 .atlas-seg {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
-  padding: 3px;
+  gap: 4px;
+  padding: 5px;
   border-radius: var(--atlas-r-pill);
-  background: var(--bg-2);
-  border: 1px solid var(--atlas-line);
-  box-shadow: inset 0 1px 2px rgba(17, 19, 23, 0.04);
+  background: var(--card);
+  border: 1px solid var(--stroke);
+  box-shadow: var(--shadow);
 }
 .atlas-seg-btn {
   position: relative;
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 30px;
-  padding: 0 14px;
+  height: auto;
+  padding: 7px 16px;
   border-radius: var(--atlas-r-pill);
   white-space: nowrap;
-  font-size: 12.5px;
-  color: var(--atlas-text-muted);
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--body);
   transition:
-    color 0.25s var(--ease-snap),
-    background 0.3s var(--ease-arch),
-    transform 0.3s var(--ease-spring),
-    box-shadow 0.3s var(--ease-arch);
+    color 0.22s var(--ease-snap),
+    background 0.22s var(--ease-snap),
+    transform 0.18s var(--ease-spring),
+    box-shadow 0.22s var(--ease-snap);
 }
 .atlas-seg-btn:hover {
-  color: var(--atlas-text);
-  background: rgba(17, 19, 23, 0.05);
-}
-html[data-theme="dark"] .atlas-seg-btn:hover {
-  background: rgba(255, 255, 255, 0.07);
+  color: var(--ink);
 }
 /* The active pill is the one solid accent in the control. */
 .atlas-seg-btn.is-on,
 .atlas-seg-btn[aria-current="page"] {
   color: #ffffff;
   background: var(--clay);
-  box-shadow: 0 6px 16px -8px rgba(217, 107, 67, 0.7);
-  transform: translateY(-1px);
+  box-shadow: 0 6px 18px -6px rgba(217, 107, 67, 0.55);
 }
 html[data-theme="dark"] .atlas-seg-btn.is-on,
 html[data-theme="dark"] .atlas-seg-btn[aria-current="page"] {
-  background: var(--clay);
+  /* White on the night clay (#eb7e56) is only 2.7:1, so the pill keeps dark ink there. */
   color: #17120f;
-  box-shadow: 0 6px 16px -8px rgba(235, 126, 86, 0.6);
 }
 .atlas-seg-btn:focus-visible {
   outline: none;
-  box-shadow: 0 0 0 2px var(--surface), 0 0 0 3.5px rgba(217, 107, 67, 0.5);
+  box-shadow: 0 0 0 2px var(--card), 0 0 0 3.5px rgba(217, 107, 67, 0.5);
+}
+/* Compact variant: the inner segment pills (link / repair / system sub-tabs). */
+.atlas-seg.is-compact {
+  padding: 3px;
+  box-shadow: none;
+  background: var(--row-hover);
+}
+.atlas-seg.is-compact .atlas-seg-btn {
+  padding: 5px 12px;
+  font-size: 12px;
 }
 
 /* ============================== 4. ring spinner (legacy, kept for boot) ============ */
 .atlas-spinner {
   display: inline-block;
-  width: var(--atlas-spinner-size, 16px);
-  height: var(--atlas-spinner-size, 16px);
+  width: var(--atlas-spinner-size, 14px);
+  height: var(--atlas-spinner-size, 14px);
   border-radius: 50%;
-  background: conic-gradient(
-    from 0deg,
-    rgba(217, 107, 67, 0) 0deg,
-    rgba(217, 107, 67, 0.18) 120deg,
-    var(--clay) 320deg,
-    rgba(217, 107, 67, 0.9) 360deg
-  );
-  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 2.5px));
-  mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 2.5px));
-  animation: atlasSpin calc(0.9s / var(--speed)) linear infinite;
+  border: 2px solid rgba(15, 23, 42, 0.15);
+  border-top-color: var(--clay);
+  animation: atlasSpin calc(0.75s / var(--speed)) linear infinite;
   flex: 0 0 auto;
 }
 
@@ -231,7 +207,7 @@ html[data-theme="dark"] .atlas-skeleton {
 /* ============================== 6. completion stroke ============================== */
 .atlas-check path {
   fill: none;
-  stroke: var(--mint);
+  stroke: var(--ok);
   stroke-width: 2;
   stroke-linecap: round;
   stroke-linejoin: round;
@@ -242,7 +218,7 @@ html[data-theme="dark"] .atlas-skeleton {
 
 /* ============================== 7. view enter ===================================== */
 .atlas-view-enter {
-  animation: atlasViewEnter calc(0.42s / var(--speed)) var(--ease-arch) both;
+  animation: atlasViewEnter calc(0.28s / var(--speed)) var(--ease-arch) both;
 }
 
 /* ============================== 8. committing action ============================== */
@@ -252,31 +228,32 @@ html[data-theme="dark"] .atlas-skeleton {
   border-radius: var(--atlas-r-pill);
   background: var(--clay);
   color: #fff;
-  font-size: 13.5px;
+  font-size: 14px;
   font-weight: 600;
   letter-spacing: 0.01em;
-  box-shadow: 0 10px 24px -12px rgba(217, 107, 67, 0.7);
+  box-shadow: 0 10px 24px -10px rgba(217, 107, 67, 0.72);
   transition:
-    transform 0.18s var(--ease-snap),
-    box-shadow 0.18s var(--ease-snap),
-    background 0.18s var(--ease-snap);
+    transform 0.18s var(--ease-spring),
+    box-shadow 0.22s var(--ease-snap),
+    background 0.2s var(--ease-snap);
 }
 .btn-ghost.atlas-cta:hover:not(:disabled) {
   transform: translateY(-1px);
-  background: var(--clay-hover);
-  box-shadow: 0 14px 30px -12px rgba(217, 107, 67, 0.75);
+  background: #c85c35;
 }
 .btn-ghost.atlas-cta:disabled {
-  opacity: 0.5;
+  opacity: 0.55;
   box-shadow: none;
 }
 .btn-ghost.atlas-cta:focus-visible {
   outline: none;
-  box-shadow: 0 0 0 3px var(--atlas-canvas), 0 0 0 5px var(--clay);
+  box-shadow: 0 0 0 3px var(--bg), 0 0 0 5px var(--clay);
 }
 html[data-theme="dark"] .btn-ghost.atlas-cta {
-  background: var(--clay);
-  color: #17120f;
+  /* The dark primary keeps the palette from index.css (grey text on near-black). */
+  background: #232329;
+  color: #f4f4f5;
+  box-shadow: none;
 }
 
 /* ============================== 9. status beacon ================================== */
@@ -289,7 +266,7 @@ html[data-theme="dark"] .btn-ghost.atlas-cta {
   align-items: center;
   justify-content: center;
   border-radius: 9999px;
-  color: var(--atlas-text-muted);
+  color: var(--muted);
 }
 .atlas-beacon::before {
   content: "";
@@ -317,11 +294,13 @@ html[data-theme="dark"] .btn-ghost.atlas-cta {
   align-items: center;
   justify-content: center;
   gap: 8px;
-  border-radius: var(--atlas-r-lg);
-  border: 1px dashed var(--atlas-line-strong);
-  background: var(--surface-2);
+  border-radius: var(--atlas-r-md);
+  border: 1px dashed var(--stroke);
+  background: var(--row-hover);
   padding: 18px;
   text-align: center;
+  color: var(--muted);
+  font-size: 13px;
 }
 .atlas-empty > .atlas-skeleton {
   width: 128px;
@@ -329,22 +308,68 @@ html[data-theme="dark"] .btn-ghost.atlas-cta {
 }
 
 /* ============================== 11. advice card ================================== */
-/* The only card on the page allowed to shout: a rose hairline, no glow, no panel. */
+/* The only card on the page allowed to shout: a rose wash, no glow, no left bar. */
 .atlas-advice {
-  border-color: rgba(229, 72, 77, 0.32) !important;
-  box-shadow:
-    inset 3px 0 0 var(--rose),
-    var(--atlas-shadow);
+  background: var(--rose-soft) !important;
+  border-color: rgba(229, 72, 77, 0.3) !important;
+  box-shadow: none !important;
+}
+html[data-theme="dark"] .atlas-advice {
+  border-color: rgba(255, 107, 107, 0.3) !important;
 }
 
-/* ============================== 12. FluidOrb ====================================== */
+/* ============================== 11b. live status dot ============================== */
+.dot-pulse {
+  animation: dotPulse calc(2s / var(--speed)) ease-in-out infinite;
+}
+
+/* ============================== 12. hero card ====================================== */
+/* The one card allowed a soft corner light: a 240 px radial wash, kept inside the card, not a floating orb. */
+.atlas-hero {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  min-height: 244px;
+  padding: 26px 28px;
+  overflow: hidden;
+}
+.atlas-hero::after {
+  content: "";
+  position: absolute;
+  right: -70px;
+  bottom: -90px;
+  width: 240px;
+  height: 240px;
+  border-radius: 50%;
+  background: radial-gradient(circle, var(--hero-glow, rgba(18, 184, 134, 0.22)) 0%, transparent 70%);
+  pointer-events: none;
+}
+.atlas-hero > * {
+  position: relative;
+  z-index: 1;
+}
+
+/* ============================== 12b. FluidOrb ====================================== */
 .fluid-orb {
   position: relative;
   display: inline-flex;
   width: 32px;
   height: 32px;
   flex: 0 0 auto;
-  transition: transform 0.4s var(--ease-spring);
+  filter: drop-shadow(0 4px 10px rgba(18, 184, 134, 0.28));
+  transition:
+    filter 0.35s var(--ease-arch),
+    transform 0.28s var(--ease-spring);
+}
+.fluid-orb:hover {
+  transform: scale(1.08);
+}
+.fluid-orb[data-tone="bad"] {
+  filter: drop-shadow(0 4px 10px rgba(229, 72, 77, 0.32));
+}
+.fluid-orb[data-tone="idle"] {
+  filter: drop-shadow(0 3px 8px rgba(17, 19, 23, 0.16));
 }
 .fluid-orb svg {
   width: 100%;
@@ -354,10 +379,10 @@ html[data-theme="dark"] .btn-ghost.atlas-cta {
 .fluid-orb .fo-a,
 .fluid-orb .fo-b {
   transform-origin: 16px 16px;
-  animation: foSpinA calc(7.5s / var(--speed)) var(--ease-inout) infinite;
+  animation: foSpinA calc(7.5s / var(--speed)) linear infinite;
 }
 .fluid-orb .fo-b {
-  animation: foSpinB calc(9.5s / var(--speed)) var(--ease-inout) infinite;
+  animation: foSpinB calc(9.5s / var(--speed)) linear infinite;
 }
 .fluid-orb.is-busy {
   transform: scale(1.06);
@@ -367,7 +392,6 @@ html[data-theme="dark"] .btn-ghost.atlas-cta {
 }
 .fluid-orb.is-busy .fo-b {
   animation-duration: calc(1.7s / var(--speed));
-  animation-direction: reverse;
 }
 .fluid-orb[data-tone="safe"] {
   --fo-a: var(--orb-safe-a);
@@ -386,6 +410,7 @@ html[data-theme="dark"] .btn-ghost.atlas-cta {
 }
 
 /* ============================== 13. IndeterminateBar (Material 3) ================= */
+/* Exact sheet geometry: two segments positioned by left/right, 2.1 s, secondary delayed 1.05 s. */
 .atlas-m3 {
   position: relative;
   overflow: hidden;
@@ -398,89 +423,123 @@ html[data-theme="dark"] .btn-ghost.atlas-cta {
 .atlas-m3::after {
   content: "";
   position: absolute;
-  inset: 0 auto 0 0;
+  top: 0;
+  bottom: 0;
+  left: 0;
   border-radius: var(--atlas-r-pill);
-  transform-origin: left center;
+  background: var(--track-fill);
+  will-change: left, right;
 }
-/* primary segment: the slower lead */
 .atlas-m3::before {
-  width: 40%;
-  background: var(--m3-primary, var(--clay));
-  animation: m3Primary calc(2s / var(--speed)) cubic-bezier(0.65, 0, 0.35, 1) infinite;
+  animation: m3Primary calc(2.1s / var(--speed)) cubic-bezier(0.65, 0.815, 0.735, 0.395) infinite;
 }
-/* secondary segment: the faster tail that overtakes it */
 .atlas-m3::after {
-  width: 26%;
-  background: var(--m3-secondary, var(--clay-hover));
-  animation: m3Secondary calc(2s / var(--speed)) cubic-bezier(0.65, 0, 0.35, 1) infinite;
+  animation: m3Secondary calc(2.1s / var(--speed)) cubic-bezier(0.165, 0.84, 0.44, 1)
+    calc(1.05s / var(--speed)) infinite;
 }
 .atlas-m3[data-tone="mint"] {
-  --m3-primary: var(--mint);
-  --m3-secondary: #4ee6b5;
+  --track-bg: var(--mint-soft);
+  --track-fill: var(--ok);
 }
 .atlas-m3[data-tone="clay"] {
-  --m3-primary: var(--clay);
-  --m3-secondary: var(--clay-hover);
+  --track-bg: var(--clay-soft);
+  --track-fill: var(--clay);
 }
 .atlas-m3[data-tone="rose"] {
-  --m3-primary: var(--rose);
-  --m3-secondary: #ff9e9e;
+  --track-bg: var(--rose-soft);
+  --track-fill: var(--bad);
 }
 
 /* ============================== 14. ProgressStage ================================= */
+/* Full width inside the shell, exactly like the sheet: title / one grey line / 340 px bar. */
 .atlas-stage {
   display: flex;
+  width: 100%;
   flex-direction: column;
   align-items: center;
-  gap: 10px;
-  min-width: 260px;
-  max-width: 420px;
-  padding: 18px 22px 20px;
+  padding: 20px 24px 18px;
   border-radius: var(--atlas-r-lg);
-  border: 1px solid var(--atlas-line);
-  background: #ececeb;
-  box-shadow: var(--atlas-shadow);
+  border: 1px solid var(--stroke);
+  background: var(--stage-bg);
   text-align: center;
-}
-html[data-theme="dark"] .atlas-stage {
-  background: var(--surface-2);
+  animation: slideDown calc(0.26s / var(--speed)) var(--ease-arch) both;
 }
 .atlas-stage-title {
-  font-size: 13.5px;
+  display: inline-block;
+  font-size: 16px;
   font-weight: 600;
-  letter-spacing: 0.01em;
+  letter-spacing: -0.01em;
   background-image: linear-gradient(
-    100deg,
-    var(--atlas-text) 0%,
-    var(--atlas-text) 38%,
-    var(--clay) 50%,
-    var(--atlas-text) 62%,
-    var(--atlas-text) 100%
+    90deg,
+    var(--muted) 0%,
+    var(--ink) 38%,
+    #12b886 52%,
+    var(--ink) 66%,
+    var(--muted) 100%
   );
-  background-size: 260% 100%;
+  background-size: 240% 100%;
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
-  animation: shimmerSweep calc(2.4s / var(--speed)) linear infinite;
+  animation: shimmerSweep calc(2.1s / var(--speed)) linear infinite;
 }
-html[data-theme="dark"] .atlas-stage-title {
+.atlas-stage[data-tone="rose"] .atlas-stage-title {
   background-image: linear-gradient(
-    100deg,
-    var(--atlas-text) 0%,
-    var(--atlas-text) 38%,
-    var(--clay-hover) 50%,
-    var(--atlas-text) 62%,
-    var(--atlas-text) 100%
+    90deg,
+    var(--muted) 0%,
+    var(--ink) 38%,
+    #e5484d 52%,
+    var(--ink) 66%,
+    var(--muted) 100%
+  );
+}
+.atlas-stage[data-tone="clay"] .atlas-stage-title {
+  background-image: linear-gradient(
+    90deg,
+    var(--muted) 0%,
+    var(--ink) 38%,
+    #d96b43 52%,
+    var(--ink) 66%,
+    var(--muted) 100%
+  );
+}
+html[data-theme="dark"] .atlas-stage[data-tone="clay"] .atlas-stage-title {
+  background-image: linear-gradient(
+    90deg,
+    var(--muted) 0%,
+    var(--ink) 38%,
+    #eb7e56 52%,
+    var(--ink) 66%,
+    var(--muted) 100%
   );
 }
 .atlas-stage-sub {
-  font-size: 11.5px;
+  margin-top: 4px;
+  font-size: 12px;
   line-height: 1.5;
-  color: var(--atlas-text-muted);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
 .atlas-stage-bar {
   width: 100%;
-  margin-top: 2px;
+  max-width: 340px;
+  margin: 14px auto 0;
+}
+/* The tray-quit overlay keeps its own box: a raised white card, not a full-width band. */
+.atlas-stage.is-boxed {
+  width: auto;
+  min-width: 300px;
+  max-width: 92vw;
+  padding: 28px 36px;
+  border-radius: var(--atlas-r-xl);
+  background: var(--card);
+  box-shadow: var(--shadow-hover);
+}
+.atlas-stage.is-boxed .atlas-stage-note {
+  margin-top: 12px;
+  font-size: 11.5px;
+  color: var(--faint);
+  font-variant-numeric: tabular-nums;
 }
 
 /* ============================== keyframes ========================================= */
@@ -502,7 +561,7 @@ html[data-theme="dark"] .atlas-stage-title {
 @keyframes atlasViewEnter {
   from {
     opacity: 0;
-    transform: translateY(6px) scale(0.996);
+    transform: translateY(8px);
   }
   to {
     opacity: 1;
@@ -520,12 +579,32 @@ html[data-theme="dark"] .atlas-stage-title {
     opacity: 0.3;
   }
 }
+@keyframes dotPulse {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+  50% {
+    transform: scale(1.18);
+    opacity: 0.75;
+  }
+}
+@keyframes slideDown {  from {
+    opacity: 0;
+    transform: translateY(-8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
 @keyframes foSpinA {
   0% {
     transform: rotate(0deg) scale(1);
   }
   50% {
-    transform: rotate(180deg) scale(1.06);
+    transform: rotate(180deg) scale(1.045);
   }
   100% {
     transform: rotate(360deg) scale(1);
@@ -533,40 +612,40 @@ html[data-theme="dark"] .atlas-stage-title {
 }
 @keyframes foSpinB {
   0% {
-    transform: rotate(0deg) scale(1.04);
-  }
-  50% {
-    transform: rotate(-160deg) scale(0.96);
+    transform: rotate(0deg) scale(0.96);
   }
   100% {
-    transform: rotate(-360deg) scale(1.04);
+    transform: rotate(-160deg) scale(1.04);
   }
 }
 @keyframes m3Primary {
   0% {
-    left: -40%;
+    left: -35%;
+    right: 100%;
   }
   60%,
   100% {
     left: 100%;
+    right: -90%;
   }
 }
 @keyframes m3Secondary {
-  0%,
-  15% {
-    left: -26%;
+  0% {
+    left: -200%;
+    right: 100%;
   }
-  85%,
+  60%,
   100% {
-    left: 100%;
+    left: 107%;
+    right: -8%;
   }
 }
 @keyframes shimmerSweep {
   from {
-    background-position: 130% 0;
+    background-position: 120% 0;
   }
   to {
-    background-position: -130% 0;
+    background-position: -120% 0;
   }
 }
 
@@ -578,7 +657,7 @@ html[data-theme="dark"] .atlas-stage-title {
   .atlas-seg,
   .atlas-topbar,
   .atlas-stage {
-    background: var(--surface) !important;
+    background: var(--card) !important;
     backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
   }
@@ -591,6 +670,8 @@ html[data-theme="dark"] .atlas-stage-title {
   .atlas-beacon::before,
   .atlas-check path,
   .atlas-view-enter,
+  .atlas-stage,
+  .dot-pulse,
   .fluid-orb .fo-a,
   .fluid-orb .fo-b,
   .atlas-m3::before,
@@ -607,12 +688,13 @@ html[data-theme="dark"] .atlas-stage-title {
   }
   .atlas-stage-title {
     background: none;
-    color: var(--atlas-text);
+    color: var(--ink);
     -webkit-text-fill-color: currentColor;
   }
   .atlas-glass:hover,
   .atlas-seg-btn,
   .atlas-seg-btn.is-on,
+  .fluid-orb:hover,
   .fluid-orb.is-busy {
     transform: none !important;
   }

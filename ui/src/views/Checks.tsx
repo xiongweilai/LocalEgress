@@ -20,7 +20,7 @@ import {
 } from "../lib/derive";
 import { useI18n } from "../lib/i18n";
 import type { MessageKey, Translate } from "../lib/i18n";
-import { Dot, GhostButton, SectionLabel } from "../components/Primitives";
+import { Dot, GhostButton } from "../components/Primitives";
 import { ResolveCheck } from "../components/ResolveCheck";
 
 const LABEL_KEY: Record<string, MessageKey> = {
@@ -174,20 +174,25 @@ export function Checks({
   };
 
   return (
-    <div className="mx-auto max-w-[920px]">
+    <div className="w-full">
 
 
-      <section className="card mb-5">
-        <div className="flex items-baseline justify-between">
-          <SectionLabel>{t("ck.section")}</SectionLabel>
-          <span className="text-[11px] tabular-nums text-faint">
-            {t("ck.healthy", {
-              ok: checks.filter((item) => item.state === "ok").length,
-              total: checks.length,
-            })}
-          </span>
+      <section className="atlas-glass mb-4">
+        <div className="mb-3 flex items-end justify-between gap-3">
+          <div>
+            <div className="text-[15px] font-semibold text-ink">{t("ck.section")}</div>
+            <div className="mt-0.5 text-[12px] tabular-nums text-muted">
+              {t("ck.healthy", {
+                ok: checks.filter((item) => item.state === "ok").length,
+                total: checks.length,
+              })}
+            </div>
+          </div>
         </div>
-        <div className="mt-1 grid gap-x-7 gap-y-1 sm:grid-cols-2">
+        <div
+          className="grid gap-3"
+          style={{ gridTemplateColumns: "repeat(auto-fill, minmax(240px, 1fr))" }}
+        >
         {checks.map((check) => {
           // T2.2: while the audit stands by, "no controller / no core / no TUN" are what the design says, not
           // faults — the row keeps its place, its detail and its tone only when the machine really failed.
@@ -196,13 +201,20 @@ export function Checks({
           // A standby row that the design expects is not a fault, so it gets no advice.
           const nextStep = standbyRow ? "" : checkNextStep(check.id, check.state, t);
           return (
-          <div key={check.id}>
-            <div className="reveal flex items-center gap-3 px-2 py-1.5 text-[12.5px]">
-              <Dot tone={tone} size={6} />
-              <span className="w-[92px] shrink-0 text-ink">
+          <div
+            key={check.id}
+            className={`rounded-[14px] border px-4 py-[14px] ${
+              tone === "bad"
+                ? "border-[rgba(229,72,77,0.36)] bg-[var(--rose-soft)]"
+                : "border-line bg-[var(--row-hover)]"
+            }`}
+          >
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-[12.5px]">
+              <Dot tone={tone} size={7} />
+              <span className="text-[12.5px] font-semibold text-ink">
                 {LABEL_KEY[check.id] ? t(LABEL_KEY[check.id]) : check.label}
               </span>
-              <span className="truncate text-muted" title={check.detail}>
+              <span className="min-w-0 flex-1 truncate text-[11.5px] text-muted" title={check.detail}>
                 {standbyRow ? t("ck.standbyRow") : detailFor(check, t) || "—"}
               </span>
               {check.id === "agent-compat" && check.state === "warn" ? (
@@ -241,10 +253,10 @@ export function Checks({
               ) : null}
             </div>
             {check.id === "tun" && recoveryNote ? (
-              <div className="pb-1.5 pl-[108px] text-[11.5px] leading-snug text-muted">{recoveryNote}</div>
+              <div className="pb-1 pl-[18px] text-[11.5px] leading-snug text-muted">{recoveryNote}</div>
             ) : null}
             {check.id === "tun" && standby ? (
-              <div className="pb-1.5 pl-[108px] text-[11px] leading-snug text-faint">
+              <div className="pb-1 pl-[18px] text-[11px] leading-snug text-faint">
                 {standbyItem
                   ? t("ck.standbyPatchHint")
                   : t(cannotCarryV6 ? "ck.standbyV6NoPatchTitle" : "ck.standbyNoPatchTitle")}
@@ -252,13 +264,13 @@ export function Checks({
             ) : null}
             {/* v5.1: a fault is never a dead end — one short next step under the row, same indent as the detail. */}
             {nextStep ? (
-              <div className="pb-1.5 pl-[108px] text-[11px] leading-snug text-faint">{nextStep}</div>
+              <div className="pb-1 pl-[18px] text-[11px] leading-snug text-faint">{nextStep}</div>
             ) : null}
           </div>
           );
         })}
         {checks.some((item) => item.id === "agent-compat") ? (
-          <div className="pl-[108px]">
+          <div className="pl-[18px]">
             <ResolveCheck
               domains={compatDomainList(config?.agentCompatDomains)}
               onOpenSettings={onOpenSettings}
@@ -272,7 +284,7 @@ export function Checks({
         </div>
       </section>
 
-      <section className="card mb-5">
+      <section className="atlas-glass mb-4">
         <div className="flex flex-wrap items-center gap-1 whitespace-nowrap">
         <GhostButton onClick={() => void runActive()} disabled={running} title={t("ck.runTitle")}>
           {running ? t("ck.running") : t("ck.runActive")}
@@ -291,7 +303,7 @@ export function Checks({
       </section>
 
       {active ? (
-        <section className="card mb-5">
+        <section className="atlas-glass mb-4">
           <div className="mb-1 flex items-center gap-2 px-2 text-[11px] tabular-nums text-faint">
             <span>{active.at}</span>
             <span>{t("ck.active")}</span>

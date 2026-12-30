@@ -198,8 +198,8 @@ export function Connections({
   const menuGuarded = menu ? isProtected(menu.process) : false;
 
   return (
-    <div className="mx-auto max-w-[920px]">
-      <section className="card mb-5">
+    <div className="w-full">
+      <section className="atlas-glass mb-4">
         <div className="flex flex-wrap items-center gap-6">
           <div className="flex items-baseline gap-2">
             <span className="metric-big">{data?.active ?? 0}</span>
@@ -220,7 +220,7 @@ export function Connections({
         <div className="mb-4 text-[11.5px] text-faint">{error}</div>
       ) : null}
 
-      <section className="card mb-5">
+      <section className="atlas-glass mb-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <Segmented
             value={tab}
@@ -235,7 +235,7 @@ export function Connections({
 
         {tab === "process" ? (
           <>
-            <div className="mt-2 grid grid-cols-[1fr_88px_88px_64px_76px] gap-3 border-b border-line px-2 pb-2 text-[11px] tracking-[0.04em] text-faint">
+            <div className="mt-2 grid grid-cols-[1fr_88px_88px_64px_76px] gap-3 border-b border-line px-3 pb-2.5 text-[11px] font-semibold text-muted">
               <span>{t("conn.colProcess")}</span>
               <span className="text-right">↓</span>
               <span className="text-right">↑</span>
@@ -247,7 +247,7 @@ export function Connections({
                 key={item.process}
                 onContextMenu={openMenu(item.process)}
                 className={[
-                  "reveal grid grid-cols-[1fr_88px_88px_64px_76px] items-center gap-3 px-2 py-1.5 text-[12.5px]",
+                  "reveal grid grid-cols-[1fr_88px_88px_64px_76px] items-center gap-3 border-b border-line px-3 py-[11px] text-[12.5px] last:border-b-0",
                   pending === basename(item.process) ? "opacity-60" : "",
                 ].join(" ")}
               >
@@ -294,7 +294,7 @@ export function Connections({
           </>
         ) : (
           <>
-            <div className="mt-2 grid grid-cols-[128px_1fr_104px_92px_80px_72px] gap-3 border-b border-line px-2 pb-2 text-[11px] tracking-[0.04em] text-faint">
+            <div className="mt-2 grid grid-cols-[128px_1fr_104px_92px_80px_72px] gap-3 border-b border-line px-3 pb-2.5 text-[11px] font-semibold text-muted">
               <span>{t("conn.colProcess")}</span>
               <span>{t("conn.colTarget")}</span>
               <span>{t("conn.colRule")}</span>
@@ -307,7 +307,7 @@ export function Connections({
                 <div
                   key={`${item.process}:${item.destination}:${index}`}
                   onContextMenu={openMenu(item.process)}
-                  className="reveal grid grid-cols-[128px_1fr_104px_92px_80px_72px] items-center gap-3 px-2 py-1.5 text-[12.5px]"
+                  className="reveal grid grid-cols-[128px_1fr_104px_92px_80px_72px] items-center gap-3 border-b border-line px-3 py-[11px] text-[12.5px] last:border-b-0"
                   title={`${item.destination} · ${item.outbound}`}
                 >
                   <span className="flex min-w-0 items-center gap-1">

@@ -35,8 +35,7 @@ export function ZoneNav({
   return (
     <div
       data-layout="zones"
-      className="atlas-topbar relative z-[2] shrink-0 px-6 py-2.5"
-      data-tauri-drag-region
+      className="relative z-[2] mx-auto w-full max-w-[1120px] shrink-0 px-4 pb-3 pt-0.5"
     >
       <div className="atlas-seg" role="tablist" aria-label={t("zone.nav.overview")}>
         {ZONES.map((zone) => {

@@ -42,9 +42,9 @@ export function LinkZone({
   const { t } = useI18n();
 
   return (
-    <div className="mx-auto max-w-[980px]">
+    <div className="w-full">
       <div className="mb-4 flex flex-wrap items-center gap-3">
-        <div className="atlas-seg" role="tablist">
+        <div className="atlas-seg is-compact" role="tablist">
           <button
             type="button"
             role="tab"

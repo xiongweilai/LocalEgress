@@ -3,9 +3,12 @@ import type { ReactNode } from "react";
 export function Dot({
   tone,
   size = 7,
+  pulse = false,
 }: {
   tone: "ok" | "warn" | "bad" | "idle" | "unknown";
   size?: number;
+  /** A slow breath, used only for the one live state on the overview hero. */
+  pulse?: boolean;
 }) {
   const color =
     tone === "ok"
@@ -18,7 +21,7 @@ export function Dot({
   return (
     <span
       aria-hidden
-      className={`inline-block shrink-0 rounded-full ${color}`}
+      className={`inline-block shrink-0 rounded-full ${color} ${pulse ? "dot-pulse" : ""}`}
       style={{ width: size, height: size }}
     />
   );
@@ -165,14 +168,14 @@ export function Tag({
 }) {
   const style =
     tone === "bad"
-      ? "bg-[rgba(239,68,68,.12)] text-bad"
+      ? "bg-[var(--rose-soft)] text-bad"
       : tone === "warn"
-        ? "bg-[rgba(245,158,11,.13)] text-warn"
+        ? "bg-[var(--amber-soft)] text-warn"
         : tone === "ok"
-          ? "bg-[rgba(16,185,129,.12)] text-ok"
+          ? "bg-[var(--mint-soft)] text-ok"
           : tone === "info"
-            ? "bg-[rgba(59,130,246,.12)] text-info"
-            : "bg-hover text-muted";
+            ? "bg-[var(--blue-soft)] text-info"
+            : "bg-hover text-body";
   return (
     <span className={`pill ${style}`} title={title}>
       {children}
@@ -319,7 +322,7 @@ export function SearchBox({
   placeholder: string;
 }) {
   return (
-    <div className="flex h-8 min-w-0 items-center gap-2">
+    <div className="flex h-9 min-w-0 items-center gap-2 rounded-full border border-line bg-[var(--row-hover)] px-3.5 transition-colors duration-150 ease-out focus-within:border-[var(--clay)]">
       <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden className="shrink-0 text-faint">
         <circle cx="5.2" cy="5.2" r="3.6" stroke="currentColor" strokeWidth="1.1" />
         <path d="M8 8l2.6 2.6" stroke="currentColor" strokeWidth="1.1" strokeLinecap="round" />
@@ -328,7 +331,7 @@ export function SearchBox({
         value={value}
         onChange={(event) => onChange(event.target.value)}
         placeholder={placeholder}
-        className="h-8 w-full min-w-0 border-0 border-b border-transparent bg-transparent text-[12.5px] text-ink outline-none transition-colors duration-150 ease-out placeholder:text-faint focus:border-[var(--stroke)]"
+        className="h-full w-full min-w-0 border-0 bg-transparent text-[13px] text-ink outline-none placeholder:text-faint"
       />
     </div>
   );

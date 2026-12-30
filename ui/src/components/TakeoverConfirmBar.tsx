@@ -12,6 +12,9 @@ import { GhostButton, PrimaryButton } from "./Primitives";
  *
  * It owns no timer: `App` ticks the clock and decides with `confirmVerdict`, so a manual release, a tray
  * Quit or an expiry can never race into two releases.
+ *
+ * v6.0 B4: the sheet's shape — a solid white card with one clay hairline, a 34 px clay timer ring on the
+ * left, the sentence in two lines, and the amber countdown strip kept underneath.
  */
 export function TakeoverConfirmBar({
   window,
@@ -33,18 +36,25 @@ export function TakeoverConfirmBar({
       role="status"
       aria-live="polite"
       data-confirm="takeover"
-      className="relative z-[2] mx-9 mt-3 overflow-hidden rounded-[14px] px-4 py-2.5"
+      className="relative z-[2] mx-auto mt-3 w-full max-w-[1120px] overflow-hidden rounded-[20px] px-[18px] py-3"
       style={{
-        // v6.0 B3: a solid bar, not a wash. White surface + single clay hairline, readable on any canvas.
+        // A solid card, not a wash: white surface + single clay hairline, readable on any canvas.
         background: "var(--card)",
-        border: "1px solid rgba(217, 107, 67, 0.42)",
-        boxShadow: "var(--shadow)",
+        border: "1px solid rgba(217, 107, 67, 0.38)",
+        boxShadow: "0 12px 30px -16px rgba(217, 107, 67, 0.45)",
       }}
     >
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-        <span className="text-[13px] font-medium tabular-nums text-ink">{left}s</span>
-        <span className="min-w-[240px] flex-1 text-[12px] leading-snug text-muted">
-          {t("confirm.takeover", { s: left })}
+        <span
+          className="grid h-[34px] w-[34px] shrink-0 place-items-center rounded-full text-[12px] font-bold tabular-nums"
+          style={{ background: "var(--clay-soft)", color: "var(--clay)" }}
+          aria-hidden
+        >
+          {left}s
+        </span>
+        <span className="min-w-[240px] flex-1">
+          <span className="block text-[13px] font-semibold text-ink">{t("confirm.title")}</span>
+          <span className="mt-0.5 block text-[12px] leading-snug text-muted">{t("confirm.note", { s: left })}</span>
         </span>
         <PrimaryButton onClick={onKeep} disabled={busy} title={t("confirm.keepTitle")}>
           {t("confirm.keep")}
@@ -53,10 +63,10 @@ export function TakeoverConfirmBar({
           {busy ? t("k.releaseProgress") : t("confirm.release")}
         </GhostButton>
       </div>
-      {/* The countdown itself is the progress: the amber bar empties as the 30 s runs out. */}
+      {/* The countdown itself is the progress: the amber strip empties as the 30 s runs out. */}
       <div
-        className="relative mt-2 h-1 overflow-hidden rounded-full"
-        style={{ background: "var(--track-bg)" }}
+        className="relative mt-2.5 h-1 overflow-hidden rounded-full"
+        style={{ background: "var(--amber-soft)" }}
         role="progressbar"
         aria-valuemin={0}
         aria-valuemax={TAKEOVER_CONFIRM_SECONDS}

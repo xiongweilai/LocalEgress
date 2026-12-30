@@ -61,8 +61,8 @@ export function RepairZone({
   const [advanced, setAdvanced] = useState(false);
 
   return (
-    <div className="mx-auto max-w-[980px]">
-      <div className="mb-4 atlas-seg" role="tablist">
+    <div className="w-full">
+      <div className="mb-4 atlas-seg is-compact" role="tablist">
         {(
           [
             { id: "checklist", label: "zone.nav.checklist" },

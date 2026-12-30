@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import type { AdaptersDto, CheckDto, ConfigDto, ConnectionsDto, SnapshotDto } from "../lib/ipc";
 import type { RepairAction } from "../lib/repair";
 import { repairCardFor } from "../lib/repair";
@@ -13,21 +14,19 @@ import { useI18n } from "../lib/i18n";
 import { Dot, GhostButton, Tag } from "../components/Primitives";
 import { TakeoverControl } from "../components/TakeoverControl";
 import { LiveOverview } from "../components/LiveOverview";
-import { ProgressStage } from "../components/ProgressStage";
 
 /**
- * v6.0 总览 — a Bento dashboard, not a wall of framed rows.
+ * v6.0 总览 — the sheet's two-column Bento, drawn from status.json.
  *
- *   row 1  60% hero (state dot + plain-language headline + one big action + a light re-check) and 40%
- *           two compact cards: exit address & region, and who currently owns the network.
- *   row 2  three light metrics: upstream, live connections & rate, system proxy.
- *   row 3  advice, only when there is something real to do — the card comes from `repairCardFor`, so a
- *           lookup answered by *another* tunnel (`reason=foreign-fake-ip`) points at that tunnel instead of
- *           offering the compatibility switch, which could not have caused it.
- *   row 4  the traffic curve (`LiveOverview` keeps its own standby/no-data sentence).
+ *   row 1  a 7/12 hero (kicker line, one plain-language headline, one sentence of evidence, the one
+ *          takeover action) and a 5/12 stack of two equal cards: exit & region, and who owns the network.
+ *   row 2  the conditional advice card. It only exists when a probe actually reports a leak — never an
+ *          empty frame, never a green "all clean" line sitting under a red one.
+ *   row 3  three equal metric cards: upstream, live connections & rate, system proxy.
+ *   row 4  the traffic curve, full width.
  *
- * Every number is a projection of status.json; the takeover button is still the single `TakeoverControl`
- * the K1 contract counts, only drawn with `.atlas-cta` when it is the hero action.
+ * Breakpoint is `md`, not `lg`: the shipped window is 920 px wide, so `lg` would fold the Bento into one
+ * column on every machine. Nothing here computes a number; every value is a projection of status.json.
  */
 export function StatusOverview({
   snapshot,
@@ -98,6 +97,19 @@ export function StatusOverview({
                     : t("bento.head.unknown");
 
   const headTone = leaks.length > 0 || serviceDown || zone.key === "down" ? "bad" : takenOver || zone.key === "safe" ? "ok" : "idle";
+  // The hero's corner wash follows the same tone the dot does, so the two can never disagree.
+  const heroGlow =
+    headTone === "ok"
+      ? "rgba(18, 184, 134, 0.24)"
+      : headTone === "bad"
+        ? "rgba(229, 72, 77, 0.26)"
+        : "rgba(43, 127, 255, 0.16)";
+  const kicker =
+    leaks.length > 0 || rival
+      ? t("bento.kicker.leak")
+      : takenOver || zone.key === "safe"
+        ? t("bento.kicker.active")
+        : t("bento.kicker.standby");
 
   const owner = takenOver
     ? t("bento.ownerTun")
@@ -107,6 +119,12 @@ export function StatusOverview({
         ? t("bento.ownerUpstream")
         : t("bento.ownerNone");
 
+  const ownerBadge = takenOver
+    ? { tone: "ok" as const, text: t("bento.badge.own") }
+    : rival
+      ? { tone: "bad" as const, text: t("bento.badge.rival") }
+      : { tone: "neutral" as const, text: t("bento.badge.idle") };
+
   // ---- advice: the first unresolved probe decides the card; a leak always names its own fix.
   const firstLeak = leaks[0];
   const adviceReason =
@@ -115,161 +133,151 @@ export function StatusOverview({
   const showAdvice = leaks.length > 0;
 
   const proxyOn = (status?.proxyEnable ?? 0) > 0;
+  const downRate = live?.ok ? rateOf(live.downBps) : null;
+  const upRate = live?.ok ? rateOf(live.upBps) : null;
 
   return (
-    <div className="mx-auto max-w-[1060px]">
+    <div className="w-full">
       {/* ------------------------------------------------------------- row 1 */}
-      <section className="grid grid-cols-1 gap-3 md:grid-cols-12">
-        <div className="atlas-glass flex flex-col p-6 md:col-span-7">
-          <div className="flex items-center gap-2 text-[11px] tracking-[0.04em] text-faint">
-            <Dot tone={headTone} size={6} />
-            <span>{t("zone.nav.overview")}</span>
-            {status?.time ? <span className="ml-auto tabular-nums">{formatStamp(status.time)}</span> : null}
-          </div>
-
-          <div className="mt-4 flex items-start gap-3">
-            <span className="atlas-beacon mt-1.5" style={{ color: beaconColor(headTone) }}>
-              <i />
-            </span>
-            <div className="min-w-0">
-              <h1 className="text-[22px] font-medium leading-tight tracking-[-0.01em] text-ink">{head}</h1>
-              <p className="mt-1.5 text-[13px] leading-relaxed text-muted">
-                {conclusion?.text ?? t("zone.noCheck")}
-              </p>
+      <section className="grid grid-cols-1 gap-4 md:grid-cols-12">
+        <div
+          className="atlas-glass atlas-hero md:col-span-7"
+          style={{ ["--hero-glow" as string]: heroGlow }}
+        >
+          <div>
+            <div className="mb-4 flex items-center gap-2.5 text-[12px] font-semibold text-muted">
+              <Dot tone={headTone} size={9} pulse={headTone !== "idle"} />
+              <span className="truncate">{kicker}</span>
             </div>
+            <h1 className="m-0 text-[clamp(24px,3vw,31px)] font-bold leading-[1.18] tracking-[-0.028em] text-ink">
+              {head}
+            </h1>
+            <p className="mt-2 max-w-[520px] text-[14px] leading-[1.6] text-body">
+              {conclusion?.text ?? t("zone.noCheck")}
+            </p>
           </div>
 
           {/* 主按钮只有一个：接管 / 释放。K1 的 TakeoverControl 仍是唯一控制源。 */}
-          <div className="mt-5 flex flex-wrap items-center gap-2">
-            <TakeoverControl
-              status={status}
-              onTakeover={onTakeover}
-              busy={takeoverBusy}
-              emphasis
-            />
+          <div className="mt-[22px] flex flex-wrap items-center gap-2.5">
+            <TakeoverControl status={status} onTakeover={onTakeover} busy={takeoverBusy} emphasis bare />
             <button
               type="button"
               onClick={onCheckNow}
               disabled={checking || !present}
               title={t("zone.checkNow")}
-              className="btn-ghost inline-flex h-9 items-center gap-2 px-3.5 text-[12px]"
+              className="inline-flex h-9 items-center gap-2 rounded-full border border-line bg-panel px-[18px] text-[13px] font-semibold text-ink transition-transform duration-150 hover:-translate-y-px hover:shadow-[var(--shadow)] disabled:opacity-50"
             >
-              {checking ? <span className="atlas-spinner" aria-hidden /> : null}
               {checking ? t("zone.checking") : t("zone.checkNow")}
             </button>
             <button
               type="button"
               onClick={onOpenLink}
-              className="reveal text-[11.5px] text-faint underline-offset-2 hover:text-muted hover:underline"
+              className="rounded-full border border-line px-3.5 py-[7px] text-[12px] text-body transition-colors hover:text-ink"
             >
               {t("zone.nav.link")} →
             </button>
           </div>
-
-          {checking ? (
-            <div className="mt-4">
-              <ProgressStage
-                title={t("stage.check")}
-                detail={t("stage.checkDetail")}
-                tone="mint"
-                className="max-w-full"
-              />
-            </div>
-          ) : null}
-
-          <div className="mt-auto pt-4 text-[11px] tabular-nums text-faint">
-            {audit && audit.state.length > 0 ? t("zone.lastCheck") : t("zone.auditOff")}
-            {report?.finishedAt ? ` · ${formatStamp(report.finishedAt)}` : ""}
-            {audit?.expired ? <Tag tone="warn">{t("zone.expired")}</Tag> : null}
-          </div>
         </div>
 
-        <div className="grid gap-3 md:col-span-5">
-          <section className="atlas-glass flex flex-col justify-between p-5">
-            <div className="text-[10.5px] uppercase tracking-[0.08em] text-faint">{t("bento.exit")}</div>
-            <div className="mt-2 truncate font-mono text-[20px] leading-none text-ink" title={report?.exitIp || ""}>
-              {report?.exitIp || "—"}
+        <div className="grid gap-4 md:col-span-5 md:grid-rows-2">
+          <section className="atlas-glass flex min-w-0 flex-col justify-between px-5 py-[18px]">
+            <div className="mb-2.5 flex items-center justify-between gap-2 text-[12px] font-semibold text-muted">
+              <span className="truncate">{`${t("bento.exit")} · ${t("bento.region")}`}</span>
+              {report?.exitCountry ? (
+                <Tag tone="ok">{report.exitCountry}</Tag>
+              ) : (
+                <Tag>{t("bento.badge.idle")}</Tag>
+              )}
             </div>
-            <div className="mt-2 flex items-center gap-2">
-              {report?.exitCountry ? <Tag tone="neutral">{report.exitCountry}</Tag> : null}
-              <span className="text-[11px] text-faint">
-                {report ? `${t("bento.region")} · ${report.finishedAt ? formatStamp(report.finishedAt) : "—"}` : t("bento.exitNone")}
-              </span>
+            <div>
+              <div
+                className="truncate text-[24px] font-bold leading-tight tracking-[-0.02em] tabular-nums text-ink"
+                title={report?.exitIp || ""}
+              >
+                {report?.exitIp || "—"}
+              </div>
+              <div className="mt-1.5 truncate text-[12px] text-muted">
+                {report
+                  ? `${t("bento.region")} · ${report.finishedAt ? formatStamp(report.finishedAt) : "—"}`
+                  : t("bento.exitNone")}
+              </div>
             </div>
           </section>
 
-          <section className="atlas-glass flex flex-col justify-between p-5">
-            <div className="text-[10.5px] uppercase tracking-[0.08em] text-faint">{t("bento.owner")}</div>
-            <div
-              className={`mt-2 text-[15px] font-medium leading-snug ${rival ? "text-warn" : "text-ink"}`}
-              title={rival ? rival.detail : ""}
-            >
-              {owner}
+          <section className="atlas-glass flex min-w-0 flex-col justify-between px-5 py-[18px]">
+            <div className="mb-2.5 flex items-center justify-between gap-2 text-[12px] font-semibold text-muted">
+              <span className="truncate">{t("bento.owner")}</span>
+              <Tag tone={ownerBadge.tone}>{ownerBadge.text}</Tag>
             </div>
-            <div className="mt-2 truncate text-[11px] text-faint" title={egress?.name ?? ""}>
-              {egress ? `${egress.name} · ${egress.ipv4 || "—"}` : t("ov.noEgress")}
+            <div>
+              <div
+                className={`truncate text-[24px] font-bold leading-tight tracking-[-0.02em] ${rival ? "text-warn" : "text-ink"}`}
+                title={rival ? rival.detail : owner}
+              >
+                {owner}
+              </div>
+              <div className="mt-1.5 truncate text-[12px] text-muted" title={egress?.name ?? ""}>
+                {egress ? `${egress.name} · ${egress.ipv4 || "—"}` : t("ov.noEgress")}
+              </div>
             </div>
           </section>
         </div>
       </section>
 
-      {/* ------------------------------------------------------------- row 2 */}
-      <section className="mt-3 grid gap-3 sm:grid-cols-3">
+      {/* --------------------------------------------------- conditional advice */}
+      {showAdvice ? (
+        <section className="atlas-advice mt-4 flex flex-wrap items-center justify-between gap-4 rounded-[20px] border px-5 py-4">
+          <div className="min-w-[220px] flex-1">
+            <div className="mb-[3px] text-[14px] font-semibold text-ink">
+              {advice ? t(advice.title) : conclusion?.text ?? t("zone.noCheck")}
+            </div>
+            <div className="text-[12.5px] text-body">
+              {advice ? t(advice.what) : t("bento.adviceLeak", { n: leaks.length })}
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {advice && advice.action ? (
+              <GhostButton danger onClick={() => onRepairAction(advice.action)}>
+                {t("bento.openRepair")}
+              </GhostButton>
+            ) : null}
+            <GhostButton onClick={onOpenChecklist}>{t("zone.nav.repair")}</GhostButton>
+          </div>
+        </section>
+      ) : null}
+
+      {/* ------------------------------------------------------------- row 3 */}
+      <section className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-3">
         <Metric
           label={t("ov.activeUpstream")}
           value={status?.activeUpstream || "—"}
           note={status?.upstream ? t("ov.answered") : t("ov.unreachable")}
+          trailing={<Dot tone={status?.upstream ? "ok" : "bad"} size={7} />}
         />
         <Metric
           label={t("zone.hub.metric.conn")}
-          value={connections ? String(connections.active) : t("ov.standbyNoController")}
-          note={live?.ok ? `↑ ${rateOf(live.upBps)} · ↓ ${rateOf(live.downBps)}` : t("ov.sampling")}
+          value={
+            downRate && upRate
+              ? `↓ ${downRate} · ↑ ${upRate}`
+              : connections
+                ? String(connections.active)
+                : "—"
+          }
+          note={connections ? t("bento.conns", { n: connections.active }) : t("ov.standbyNoController")}
+          trailing={<Tag>{connections ? String(connections.active) : "0"}</Tag>}
         />
         <Metric
           label={t("zone.hub.metric.proxy")}
           value={proxyOn ? status?.proxyServer || t("zone.hub.proxyOn") : t("zone.hub.proxyOff")}
           note={proxyOn ? status?.proxyServer || "" : status?.outboundInterface || ""}
+          trailing={<Tag tone={proxyOn ? "ok" : "neutral"}>{proxyOn ? t("zone.hub.proxyOn") : t("zone.hub.proxyOff")}</Tag>}
         />
       </section>
-
-      {/* ------------------------------------------------------------- row 3 */}
-      {showAdvice ? (
-        <section className="atlas-glass atlas-advice mt-3 flex flex-wrap items-center gap-3 px-5 py-3.5">
-          <Tag tone="bad">{t("bento.advice")}</Tag>
-          <div className="min-w-[220px] flex-1">
-            <div className="text-[12.5px] text-ink">
-              {advice ? t(advice.title) : conclusion?.text ?? t("zone.noCheck")}
-            </div>
-            <div className="mt-0.5 text-[11.5px] text-muted">
-              {advice ? t(advice.what) : t("bento.adviceLeak", { n: leaks.length })}
-            </div>
-          </div>
-          {advice && advice.action ? (
-            <GhostButton danger onClick={() => onRepairAction(advice.action)}>
-              {t("bento.openRepair")}
-            </GhostButton>
-          ) : null}
-          <GhostButton onClick={onOpenChecklist}>{t("zone.nav.repair")}</GhostButton>
-        </section>
-      ) : serviceDown ? null : (
-        <section className="mt-3 flex items-center gap-2 px-2 text-[11.5px] text-faint">
-          <Dot tone="ok" size={5} />
-          <span>{t("zone.hub.clean")}</span>
-        </section>
-      )}
 
       {/* ------------------------------------------------------------- row 4 */}
       <LiveOverview status={status} report={report} />
     </div>
   );
-}
-
-/** Dot colour by tone, kept in one place so the beacon and the ring never drift. */
-function beaconColor(tone: "ok" | "warn" | "bad" | "idle" | "unknown"): string {
-  if (tone === "ok") return "var(--ok)";
-  if (tone === "bad") return "var(--bad)";
-  if (tone === "warn") return "var(--warn)";
-  return "var(--faint)";
 }
 
 function rateOf(value: number | null | undefined): string {
@@ -284,16 +292,29 @@ function rateOf(value: number | null | undefined): string {
   return `${i > 0 && n < 10 ? n.toFixed(1) : Math.round(n)} ${units[i]}`;
 }
 
-function Metric({ label, value, note }: { label: string; value: string; note: string }) {
+function Metric({
+  label,
+  value,
+  note,
+  trailing,
+}: {
+  label: string;
+  value: string;
+  note: string;
+  trailing?: ReactNode;
+}) {
   return (
-    <div className="atlas-glass min-w-0 px-4 py-3">
-      <div className="truncate text-[10.5px] uppercase tracking-[0.08em] text-faint" title={label}>
-        {label}
+    <div className="atlas-glass min-w-0 px-[18px] py-4">
+      <div className="mb-2.5 flex items-center justify-between gap-2 text-[12px] font-semibold text-muted">
+        <span className="truncate" title={label}>
+          {label}
+        </span>
+        {trailing}
       </div>
-      <div className="mt-1 truncate text-[15px] font-medium tabular-nums text-ink" title={value}>
+      <div className="truncate text-[18px] font-bold leading-tight tracking-[-0.015em] tabular-nums text-ink" title={value}>
         {value}
       </div>
-      <div className="mt-0.5 truncate text-[10.5px] text-faint" title={note}>
+      <div className="mt-1 truncate text-[12px] text-muted" title={note}>
         {note || "—"}
       </div>
     </div>

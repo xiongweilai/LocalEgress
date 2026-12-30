@@ -8,6 +8,7 @@ import { TitleBar } from "./components/TitleBar";
 import { AmbientCanvas } from "./components/AmbientCanvas";
 import { FeedbackBar } from "./components/FeedbackBar";
 import { ProgressStage } from "./components/ProgressStage";
+import type { BarTone } from "./components/IndeterminateBar";
 import { TakeoverConfirmBar } from "./components/TakeoverConfirmBar";
 import {
   beginConfirm,
@@ -584,6 +585,18 @@ export default function App() {
       ? t("app.ipcUnavailable")
       : "";
 
+  /**
+   * The one full-width stage band under the zone nav. Only long, user-initiated jobs raise it, and each job
+   * says where it is working ("DoH · 竞争 TUN · SMHNR") instead of leaving a bare spinner on screen.
+   */
+  const stageLine: { title: string; detail: string; tone: BarTone } | null = checkBusy
+    ? { title: t("stage.check"), detail: t("stage.checkDetail"), tone: "mint" }
+    : busyAction === "reload" || busyAction === "rules" || busyAction === "preset"
+      ? { title: t("stage.rules"), detail: t("stage.rulesDetail"), tone: "default" }
+      : busyAction === "compat"
+        ? { title: t("stage.compat"), detail: t("stage.compatDetail"), tone: "default" }
+        : null;
+
   const actions = {
     feedback,
     busy: busyAction,
@@ -609,6 +622,11 @@ export default function App() {
         <TitleBar subtitle={subtitle} version={version} orbTone={orbTone} orbBusy={orbBusy} />
       </div>
       <ZoneNav active={zone} onSelect={setZone} />
+      {stageLine ? (
+        <div className="mx-auto w-full max-w-[1120px] shrink-0 px-4 pb-3">
+          <ProgressStage title={stageLine.title} detail={stageLine.detail} tone={stageLine.tone} />
+        </div>
+      ) : null}
       {confirm ? (
         <ConfirmDialog request={confirm} busy={switchBusy} onCancel={() => setConfirm(null)} />
       ) : null}
@@ -622,12 +640,12 @@ export default function App() {
         />
       ) : null}
       <main className="relative z-[1] min-h-0 flex-1 overflow-y-auto">
-        <div className="px-9 py-7">
+        <div className="mx-auto w-full max-w-[1120px] px-4 pb-11 pt-[18px]">
           <div key={zone} className="atlas-view-enter">
             {zone === "overview" ? (
               <>
                 {/* 统一动作反馈：总览顶部一条，任何写操作的结论都落在同一处。 */}
-                <div className="mx-auto mb-3 max-w-[980px]">
+                <div className="mb-3">
                   <FeedbackBar feedback={feedback} onDismiss={() => setFeedback(null)} />
                 </div>
                 <StatusOverview
@@ -741,8 +759,9 @@ export default function App() {
           aria-live="polite"
         >
           <ProgressStage
+            boxed
             title={t("exit.title")}
-            detail={`${
+            detail={
               exitStage === "releasing"
                 ? t("exit.releasing")
                 : exitStage === "released"
@@ -754,8 +773,9 @@ export default function App() {
                         ? t("exit.doneRestored", { endpoint: exitRestored })
                         : t("exit.done")
                       : t("exit.checking")
-            } · ${t("exit.countdown", { s: exitSeconds })}`}
-            tone={exitStage === "release-timeout" ? "rose" : "clay"}
+            }
+            note={t("exit.countdown", { s: exitSeconds })}
+            tone={exitStage === "release-timeout" ? "rose" : "mint"}
           />
         </div>
       ) : null}

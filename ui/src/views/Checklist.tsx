@@ -44,7 +44,7 @@ export function Checklist({
   const probes = new Map<ProbeId, ProbeResult>((report?.probes ?? []).map((probe) => [probe.probe, probe]));
 
   return (
-    <div className="mx-auto max-w-[920px]">
+    <div className="w-full">
       <section className="atlas-glass mb-4 px-5 py-4">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <SectionLabel>{t("zone.checklist.title")}</SectionLabel>
@@ -89,7 +89,7 @@ export function Checklist({
           />
         ) : null}
 
-        <div className="mt-3 border-t border-[var(--stroke)] pt-1">
+        <div className="mt-3 space-y-2.5">
           {rows.map((row) => {
             const probe = probes.get(row.id);
             const known = probe && probe.verdict === "leak" ? knownLeakOf(audit, probe) : null;
@@ -101,31 +101,45 @@ export function Checklist({
                 key={row.id}
                 data-probe={row.id}
                 data-verdict={row.verdict ?? "none"}
-                className="reveal flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-[var(--stroke)]/60 py-2 text-[12.5px] last:border-b-0"
+                className="rounded-[14px] border border-line bg-[var(--row-hover)] px-3.5 py-[13px] text-[12.5px]"
               >
-                <Dot tone={row.verdict ? verdictTone(row.verdict) : "idle"} size={6} />
-                <span className="w-[196px] shrink-0 text-ink">{t(`audit.probe.${row.id}` as MessageKey)}</span>
-                {row.sentinel ? <Tag tone="info">{t("zone.checklist.sentinel")}</Tag> : null}
-                <span className="w-[52px] shrink-0 text-[11.5px] text-muted">
-                  {row.verdict ? t(`audit.verdict.${row.verdict}` as MessageKey) : "—"}
-                </span>
-                {/* The plain reading stands in for the raw `k=v` evidence; the machine text stays in the tooltip. */}
-                <span className="min-w-[220px] flex-1 truncate text-muted" title={row.evidence}>
-                  {nextStep || row.evidence || "—"}
-                </span>
-                {probe?.verdict === "leak" ? (
-                  known ? (
-                    <Tag tone="warn" title={row.evidence}>
-                      {t("zone.checklist.firstSeen")} {formatStamp(known.firstSeen)}
-                    </Tag>
-                  ) : (
-                    <Tag tone="bad">{t("audit.newLeak")}</Tag>
-                  )
-                ) : null}
-                <span className="ml-auto shrink-0 tabular-nums text-[11px] text-faint">
-                  {formatMillis(row.millis)}
-                  {row.path !== "none" ? ` · ${t(`audit.path.${row.path}` as MessageKey)}` : ""}
-                </span>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                  <span className="flex min-w-0 flex-1 items-start gap-2.5">
+                    <span className="mt-[5px]">
+                      <Dot tone={row.verdict ? verdictTone(row.verdict) : "idle"} size={7} />
+                    </span>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2 text-[13px] font-semibold text-ink">
+                        <span>{t(`audit.probe.${row.id}` as MessageKey)}</span>
+                        {row.sentinel ? <Tag tone="info">{t("zone.checklist.sentinel")}</Tag> : null}
+                      </div>
+                      {/* The plain reading stands in for the raw `k=v` evidence; the machine text stays in the tooltip. */}
+                      <div className="mt-0.5 truncate text-[12px] text-muted" title={row.evidence}>
+                        {nextStep || row.evidence || "—"}
+                      </div>
+                    </div>
+                  </span>
+                  <span className="flex flex-wrap items-center gap-2">
+                    {row.verdict ? (
+                      <Tag tone={row.verdict === "leak" ? "bad" : row.verdict === "untested" ? "warn" : "ok"}>
+                        {t(`audit.verdict.${row.verdict}` as MessageKey)}
+                      </Tag>
+                    ) : null}
+                    {probe?.verdict === "leak" ? (
+                      known ? (
+                        <Tag tone="warn" title={row.evidence}>
+                          {t("zone.checklist.firstSeen")} {formatStamp(known.firstSeen)}
+                        </Tag>
+                      ) : (
+                        <Tag tone="bad">{t("audit.newLeak")}</Tag>
+                      )
+                    ) : null}
+                    <span className="tabular-nums text-[11px] text-faint">
+                      {formatMillis(row.millis)}
+                      {row.path !== "none" ? ` · ${t(`audit.path.${row.path}` as MessageKey)}` : ""}
+                    </span>
+                  </span>
+                </div>
                 {probe?.verdict === "leak" ? (
                   <RepairCard
                     probe={row.id}
