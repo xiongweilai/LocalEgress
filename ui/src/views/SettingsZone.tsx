@@ -219,7 +219,7 @@ export function SettingsZone({ config, actions }: { config: ConfigDto | null; ac
       </div>
 
       {/* Common: the settings most people touch, kept to one screen. */}
-      <section className="atlas-glass mb-4">
+      <section className="atlas-glass mb-4 p-5">
 
         {recheckNote ? <div className="px-2 pb-2 text-[11.5px] text-ok">{recheckNote}</div> : null}
         <div className="grid gap-5 sm:grid-cols-2">
@@ -284,7 +284,7 @@ export function SettingsZone({ config, actions }: { config: ConfigDto | null; ac
         </div>
       </section>
 
-      <section className="atlas-glass mb-4">
+      <section className="atlas-glass mb-4 p-5">
         <SectionLabel>{t("set.agentCompat")}</SectionLabel>
         <div className="mt-1">
           <Row
@@ -342,7 +342,7 @@ export function SettingsZone({ config, actions }: { config: ConfigDto | null; ac
       </section>
 
       {/* Advanced: rarely touched, collapsed by default to keep the common area one screen. */}
-      <section className="atlas-glass mb-4">
+      <section className="atlas-glass mb-4 p-5">
         <button
           type="button"
           onClick={() => setAdvancedOpen((value) => !value)}

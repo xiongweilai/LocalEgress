@@ -177,7 +177,7 @@ export function Checks({
     <div className="w-full">
 
 
-      <section className="atlas-glass mb-4">
+      <section className="atlas-glass mb-4 p-5">
         <div className="mb-3 flex items-end justify-between gap-3">
           <div>
             <div className="text-[15px] font-semibold text-ink">{t("ck.section")}</div>
@@ -284,7 +284,7 @@ export function Checks({
         </div>
       </section>
 
-      <section className="atlas-glass mb-4">
+      <section className="atlas-glass mb-4 p-5">
         <div className="flex flex-wrap items-center gap-1 whitespace-nowrap">
         <GhostButton onClick={() => void runActive()} disabled={running} title={t("ck.runTitle")}>
           {running ? t("ck.running") : t("ck.runActive")}
@@ -303,7 +303,7 @@ export function Checks({
       </section>
 
       {active ? (
-        <section className="atlas-glass mb-4">
+        <section className="atlas-glass mb-4 p-5">
           <div className="mb-1 flex items-center gap-2 px-2 text-[11px] tabular-nums text-faint">
             <span>{active.at}</span>
             <span>{t("ck.active")}</span>

@@ -199,7 +199,7 @@ export function Connections({
 
   return (
     <div className="w-full">
-      <section className="atlas-glass mb-4">
+      <section className="atlas-glass mb-4 p-5">
         <div className="flex flex-wrap items-center gap-6">
           <div className="flex items-baseline gap-2">
             <span className="metric-big">{data?.active ?? 0}</span>
@@ -220,7 +220,7 @@ export function Connections({
         <div className="mb-4 text-[11.5px] text-faint">{error}</div>
       ) : null}
 
-      <section className="atlas-glass mb-4">
+      <section className="atlas-glass mb-4 p-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <Segmented
             value={tab}

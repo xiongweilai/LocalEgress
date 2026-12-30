@@ -158,7 +158,7 @@ export function Rules({
         </div>
       ) : null}
 
-      <section className="atlas-glass mb-4">
+      <section className="atlas-glass mb-4 p-5">
         <SectionLabel>{t("rules.list")}</SectionLabel>
         <div className="mt-1 grid grid-cols-[104px_1fr_84px_1fr_56px] gap-3 border-b border-line px-3 pb-2.5 text-[11px] font-semibold text-muted">
           <span>{t("rules.colType")}</span>
