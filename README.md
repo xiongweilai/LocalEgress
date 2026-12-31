@@ -1,103 +1,71 @@
 # LocalEgress
 
-Local egress governance layer for Windows. It turns any local SOCKS5/HTTP proxy into a system-wide egress: TUN capture, rule-based routing (domestic direct / global / full direct), system-proxy governance, self-healing, and one-command diagnostics.
+**A Windows host egress and DNS/TUN governance tool**: it turns a local SOCKS5 / HTTP proxy into the machine's egress, checks the current network, tells you about leaks before doing anything, acts only after you approve, and restores the machine on exit. The UI is a solid Bento-style interface (Light / Dark, no glassmorphism) — auditable, honest, and symmetric.
 
-LocalEgress is **not** a proxy client: it does not provide nodes, subscriptions, or protocols. It sits between your existing local proxy app and Windows.
+It is not a proxy client: no nodes, subscriptions, or protocols. Current version **v6.1.2** (Rust + Tauri v2, Windows x64, MIT License).
 
-Version **5.0.0** — Rust + Tauri v2 rewrite of the legacy C# 1.1.7 client (archived on the `legacy-csharp` branch).
+| Light · Overview | Dark · Overview |
+| --- | --- |
+| ![Light overview](docs/images/overview-light.png) | ![Dark overview](docs/images/overview-dark.png) |
+| **Relay center (Check & repair)** | **Strong-kill external TUN · second-step confirmation** |
+| ![Relay center](docs/images/relay-center.png) | ![Strong-kill confirmation](docs/images/kill-consent.png) |
 
-2.3.1 is the first real-machine follow-up: the IPv6 / key-site-region / AI-domain probes measure again behind
-HTTPS (T1), standby no longer paints the old check table red and its recovery entry now *is* the audit's patch
-chain (T2), and a WebRTC leak that has been seen before is labelled with its first sighting instead of reading
-as news (T3). Merge and tags stay frozen until the T-package review and the six-step run pass.
+## Features
 
-5.0.0 closes the state-governance line: one TUN device name per running core, an honest first reading at the
-moment of takeover, a readable sample clock, routing rules reachable and reloadable inside the five zones, and
-the exit-IP probe reported as a claim without a planted placeholder. **IP-leak wording (scheme B)**: in standby
-the audit only *tells* you what it measured and never touches the traffic path; after takeover the same probes
-measure again and the window reports what they actually read. Neither the window, this file nor the release
-notes claims that every leak family is cured — a probe left `untested` stays `untested`, and a leak that survives
-is reported as surviving with its first-sighting time.
+- **Multi-dimensional checks**: the local health check covers 10 items — service, controller, core process, TUN adapter, external TUN, upstream, lease, recovery gate, hotspot compatibility, and agent compatibility. Before takeover, 7 upstream audit probes run — exit address, IPv6, DNS ownership, key-site region, WebRTC, system proxy residue, and AI-domain fake IP. Every item reports only `pass` / `leak` / `untested`; `untested` is never rounded up to a pass.
+- **External TUN detection and no-outage preflight (v6.1.1)**: service autostart and manual takeover share the same read-only preflight. If DNS or the default route still sits on an external fake-IP pool (`198.18.0.0/15`) or another TUN, it does not launch the core or take over the route; it stays on standby and asks you to remove the other TUN first. There is intentionally no "force takeover" switch.
+- **Strong-kill external TUN with second-step confirmation**: when the preflight or audit finds another product's TUN holding the route, the relay center offers a request card. The first click only selects; the second click confirms and executes, and spells out which VPN will disconnect and which adapters are left untouched. It re-checks automatically afterwards and reports the result as-is.
+- **IPv6 guard (v6.1.0)**: the tunnel itself has `ipv6=false`. When the machine has a public IPv6 address, takeover adds a temporary firewall rule (`LocalEgress-Block-IPv6-Temp`) blocking public IPv6 egress (`2000::/3`). Loopback `::1`, link-local `fe80::/10`, LAN ranges, and VPN internal ranges (`fc00::/7`) are unaffected. The rule is removed automatically on exit, rollback, or stop.
+- **Per-process routing**: right-click a process under "Connections & rules" to force proxy, keep direct, reject, or return to the preset. Rules are written in place, hot-reloaded, read back for verification, and the process's existing connections are closed.
+- **Agent compatibility**: under fake-IP mode, AI / agent domains resolve to `198.18.x.x` fake addresses, which agent SSRF guards may reject as private targets. With agent compatibility on, bundled domains (extensible) return real public IPs while traffic still goes through the proxy.
+- **Three presets**: global proxy / direct for China / all direct.
 
-## Highlights
+## Quick start
 
-- **Native Rust core & Windows service**: takes over, splits, and recovers machine traffic according to the selected preset.
-- **Upstream audit before takeover (2.3.0, probes hardened in 2.3.1)**: on start the service waits for the upstream and runs seven probes through the path the traffic will really use — exit address from two sources, IPv6, DNS ownership, key-site region, WebRTC via a real STUN binding, system-proxy residue, and fake-IP answers. Every probe answers `pass` / `leak` / `untested`; when every non-sentinel probe passes the service deliberately stays out of the way (no TUN). DNS ownership (P3) is a **sentinel**: it can only prove a leak, so its `untested` is the expected reading and never drags a pass down. A leak is told first, and only a consented patch item acts — then re-checks its own probe and rolls back if the leak survives. Since 2.3.1 the IPv6 and key-site-region probes ask HTTPS services through the upstream, the fake-IP probe judges on any answer (IPv4 or IPv6), a repeated leak is labelled `known, not patched · first seen <time>`, and in standby the check table reads "audit standby" instead of red faults. See `docs/upstream-audit.md`, `docs/雷霆检查-2.3.0-规格修订注.md` and `docs/雷霆检查-2.3.1-真机复跑清单.md`.
-- **Frameless desktop app (Tauri v2 + TypeScript)**: pure-white minimal UI that keeps its chrome out of sight until hovered, with tray integration.
-- **Simplified Chinese / English UI**: the whole window ships in both languages through a built-in dictionary (`ui/src/lib/i18n.tsx`, no extra dependency). The switch lives in Settings and applies instantly; the choice is stored under `localegress.lang` and defaults to `zh-CN`. Machine data (adapter names, process images, log lines) is never translated.
-- **Verified upstream hot-reload**: saving the upstream form now runs the same pipeline as a preset switch — validate, atomic write, render `config.generated.yaml`, `PUT /configs?force=true`, `GET /configs` read-back, then drop the sockets of the old endpoint. The supervisor re-reads `config/localegress.json`, so `activeUpstream` follows a hot-reload instead of naming the endpoint the service booted with.
-- **Recent upstream history with one-click switching**: used endpoints (deduplicated by protocol + host + port, capped at ten) are remembered in `data\upstream-history.json` with no credentials. Clicking a row opens one confirm card naming the exact endpoint, then a spinner bound to the real command; on success the status, config, listener table and exit IPs are re-read at once.
-- **Proven local-proxy detection**: detection dials each candidate and reports the protocol that answered (SOCKS5 or HTTP) with its measured latency, so an open port is never mistaken for a working proxy.
-- **Per-process rule switching**: right-click a process in Connections to force it through the proxy, keep it direct, reject it, or drop back to the preset. The rule is written in place, rendered between the protection layers and the geo rules, hot-reloaded, read back, and that process's stale connections are closed.
-- **Safety-first governance**: per-session proxy lease journal, recovery-required state instead of silent cleanup, 30-second safe rollback for config changes, and redacted diagnostic bundles.
-- **Observability & control**: live speed meter, exit/direct IP cards, upstream listener inventory, rule conflict detection, and optional loopback REST controller.
-- **Admin autostart**: an optional Task Scheduler task (`LocalEgress-Gui-Autostart`, `ONLOGON`, run level `HIGHEST`) starts the window elevated at logon. Its state is read from the scheduler every time the switch is drawn.
+### 1. Download
 
-## Quick Start
+Get the release from [Releases](https://github.com/xiongweilai/LocalEgress/releases):
 
-### Prerequisites
+- `LocalEgress-v6.1.2-win64.zip`
+- `LocalEgress-v6.1.2-win64.zip.sha256`
 
-- Windows 10 22H2 / Windows 11 23H2+ (x64)
-- Rust toolchain (pinned in `rust-toolchain.toml`)
-- Node.js (for building `ui/`)
-
-### Build from Source
+### 2. Verify SHA256
 
 ```powershell
-cd ui; npm run build
-cd ..
-cargo build --workspace --release
-powershell -ExecutionPolicy Bypass -File scripts\package.ps1
+Get-FileHash .\LocalEgress-v6.1.2-win64.zip -Algorithm SHA256
+Get-Content .\LocalEgress-v6.1.2-win64.zip.sha256
 ```
 
-`npm run build` runs `tsc --noEmit` and then `vite build`. The GUI embeds `ui\dist` at compile time, so changing the front end means rebuilding the GUI crate as well.
+Both hashes must match before continuing. `SHA256SUMS.txt` inside the archive also lists the SHA-256 of every executable.
 
-`scripts\package.ps1` takes `-Version` (default `2.2.3`, the workspace version), renames the three binaries to `LocalEgress.exe`, `LocalEgress.Service.exe` and `LocalEgress.Gui.exe` — Cargo does not allow dots in binary names — and writes them, together with `VERSION` and `SHA256SUMS.txt`, into `dist\release-<version>`. Since the B plan the release also carries `clash-rs\` — the fork core `LocalEgress-Engine.exe`, the untouched A-plan binary `clash-rs-orig.exe` (level-2 rollback), `wintun.dll` and `LICENSE` — copied from `bin\clash-rs\`; their hashes appear in `SHA256SUMS.txt` as `clash-rs/<name>`.
-
-### Switch to the New Build
-
-`scripts\cutover.ps1` previews by default and touches nothing:
+### 3. Install (administrator PowerShell)
 
 ```powershell
-powershell -File scripts\cutover.ps1              # preview what would change
-powershell -File scripts\cutover.ps1 -Apply       # cut over (backs up first)
-powershell -File scripts\cutover.ps1 -Rollback    # roll back to the backup
+Expand-Archive .\LocalEgress-v6.1.2-win64.zip -DestinationPath .
+cd .\LocalEgress-v6.1.2-win64
+powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
 ```
 
-The install root defaults to `%ProgramData%\LocalEgress`; `-InstallRoot` points it elsewhere, `-Release` selects the version directory to install, `-Backup` names an existing backup and `-KeepVersion` leaves the previous version in place. For a B-plan release the script also installs `clash-rs\` to `<InstallRoot>\bin\clash-rs\`, saves whatever was in that folder to `backup\clash-rs\` and restores it on `-Rollback`; an A-plan release without the subfolder leaves `bin\clash-rs` untouched. After a cutover you can verify the installed files against `SHA256SUMS.txt` instead of rebuilding.
+- The service is registered as **Manual (start on demand)**: it starts once during install and does not auto-start at boot or quietly grab the network.
+- The installer does four things only: copy files, register the service, start it once, and create shortcuts. It does not change routing, DNS, or firewall; that only happens when you click "Take over traffic" in the window.
 
-The full lifecycle (start, takeover, stop, recover) can also be exercised without touching the installed copy: point `LOCALEGRESS_ROOT` at a scratch directory and run the service in the foreground with `--console`. That registers no service and writes nothing outside that directory; `--run-for <seconds>` bounds the run.
+### 4. Uninstall (administrator PowerShell)
 
-## Command Line
-
-`LocalEgress.exe` reports on and drives the running installation:
-
-```
-LocalEgress version
-LocalEgress status
-LocalEgress diag [--out <dir>] [--logs <n>] [--dry-run]
-LocalEgress reload [--dry-run] [--expect <field>=<json>]...
-LocalEgress render [--dry-run] [--print] [--out <path>]
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\uninstall.ps1
 ```
 
-`diag` masks the bundle before writing it, and `--dry-run` creates nothing. `reload` confirms the result with `GET /configs` and never restarts the service when the check fails. `render` writes `bin\mihomo\config.generated.yaml`; `--dry-run` prints the masked file instead and `--print` sends it to standard output.
+One symmetric cleanup: stop the service → remove the service registration → delete only the product's own firewall rules (`LocalEgress-*`) → restore the DNS policy backup → remove leftover `LocalEgress-TUN*` device nodes → turn off the system proxy only if it still points to loopback → remove the logon task and shortcuts. **Your configuration and logs are kept by default**; add `-RemoveFiles` to delete the install directory. `-DryRun` previews what it would do.
 
-## Repository Layout
+## Honest boundaries
 
-| Path | Contents | Status |
-| --- | --- | --- |
-| `crates/le-core` | Contract core: configuration, status and lease journal, controller records and client, server-side rule rendering, exit probing, connection table, quality metrics, diagnostic redaction, atomic writes and rotating logs. `win/` wraps the Win32 surface: DACLs, adapters, firewall, listener table, mutexes, processes, routes and service state. | Complete |
-| `crates/le-cli` | `LocalEgress.exe` — `version`, `status`, `diag`, `reload`, `render`, plus bundle assembly and zip output. | Complete |
-| `crates/le-service` | `LocalEgress.Service.exe` — SCM dispatch and control handling, supervisor heartbeat and status persistence, core supervision through a Job Object, hotspot state machine. | Complete |
-| `crates/le-gui` | `LocalEgress.Gui.exe` — the Tauri v2 host: IPC commands for snapshot, config writes, preset switching, probing and diagnostic export, plus tray, single instance and window recall. | Complete |
-| `ui` | React + TypeScript + Tailwind front end, eight views: Overview, Upstream & ports, Connections, Adapters & hotspot, Split routing, Quality, Checks & diagnostics, Settings. The build output is embedded at GUI compile time, so no static files ship next to the binary. | Complete |
-| `scripts` | `package.ps1` builds and assembles `dist\release-<version>`; `cutover.ps1` previews, applies and rolls back an installation. | Complete |
+- **IPv6**: the current tunnel has `ipv6=false`. That is the implementation today, not "IPv6 permanently fixed". Blocking `2000::/3` during takeover is a temporary guard that is restored on exit; this repository does not claim a permanent IPv6 leak fix.
+- **Why administrator rights are needed**: creating or removing the TUN adapter (Wintun), changing the default route and DNS, setting the system proxy, adding or removing firewall rules, and registering a Windows service all require administrator rights. Install, uninstall, and the window itself need an administrator PowerShell.
+- **It is not a proxy**: you bring the upstream (a local SOCKS5 or HTTP proxy); this tool only takes over, checks, and restores the host egress.
+- **No rounding up**: a probe that cannot measure reports `untested`, never "pass"; after a fix it re-checks and says plainly when something is still not fixed.
+- **Strong-kill has consequences**: removing another product's TUN disconnects that VPN. The confirmation dialog spells out which one breaks and which adapters are untouched; only the second confirmation executes.
+- **Platform**: Windows 10 22H2 / Windows 11 23H2+ (x64).
 
-## Two Engineering Invariants
+## License
 
-1. **A `204` is not success.** Every call that writes controller configuration is followed by a `GET` that re-reads the fields that matter. If they disagree, the operation fails and names what was expected and what came back. The kernel accepting a request does not mean the rule set is in effect.
-2. **The secret never leaves its circle.** The controller secret is kept out of logs, error messages and front-end DTOs. Diagnostic bundles are scanned literally at packaging time, so even shapes no pattern would recognise get replaced.
-
-## Where the Contract Lives
-
-The behavioural contract for the environment layer was frozen at the C# release and its text ships with that archive, in `docs/contract-spec.md` on the `legacy-csharp` branch. The 2.3.0 upstream audit has its own contract in this branch: `docs/upstream-audit.md` describes the probes, the three-valued verdict, the states, the patch items and the log lines, and `docs/雷霆检查-2.3.0-施工报告.md` records what was built, what was verified and what is still open. Where the implementation and a document disagree, the code here and the results from real-machine acceptance runs win.
+[MIT License](LICENSE). Third-party notices: `bin/clash-rs/LICENSE` and the clash-rs license note in `docs/`.
