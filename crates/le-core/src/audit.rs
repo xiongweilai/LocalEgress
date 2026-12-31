@@ -421,7 +421,7 @@ pub struct AuditStatus {
     /// T3.2: leaks already seen with the same fingerprint, oldest first. Persisted in `data/known-leaks.json`,
     /// so "first seen" survives restarts; a leak absent from this list is a new finding.
     pub known_leaks: Vec<KnownLeak>,
-    /// j4.8 (2.3.2): the strong-kill offer, its gates, and its outcome. Empty when the audit is off.
+    /// j4.8 (2.3.2 / I1): the strong-kill offer, its gates, and its outcome. Empty when the audit is off.
     pub kill: KillStatus,
 }
 
@@ -479,8 +479,16 @@ impl AuditStatus {
         !carry_v6 && self.patchable_when(true).contains(&"j4.1")
     }
 
-    /// j4.8's trigger set (K2.1): only `p2`/`p5` leaks may start a strong-kill, and only from this round's
-    /// report. `untested`, the sentinel and p1/p4/p6/p7-alone are excluded by construction.
+    /// j4.8's trigger set (K2.1): `p2`/`p5` leaks, plus `p7` when its reason is `foreign-fake-ip`, and only
+    /// from this round's report.
+    ///
+    /// `p7|foreign-fake-ip` was added in 6.0.1 (2026-12-31 field): the machine showed "another app's fake-IP
+    /// pool is answering our lookups" on the overview, yet the strong-kill card had nothing to offer — the
+    /// only leak in the round was p7, which K2.1 excluded by construction. That left the operator with a red
+    /// card, a "fix it" entry, and a grey button. The reason is narrow on purpose: `p7|compat-off` (our own
+    /// core answering with fake IPs because the compat switch is off) is repaired by the compat patch, never
+    /// by removing someone else's adapter, so it stays out of this set.
+    /// `untested`, the sentinel and p1/p4/p6 stay excluded.
     pub fn kill_trigger_leaks(&self) -> Vec<String> {
         let Some(report) = self.last.as_ref() else { return Vec::new() };
         let mut leaks = Vec::new();
@@ -489,6 +497,14 @@ impl AuditStatus {
         }
         if report.leaks_at(ProbeId::P5) {
             leaks.push("p5".to_string());
+        }
+        if report.leaks_at(ProbeId::P7)
+            && report
+                .probe(ProbeId::P7)
+                .map(|probe| probe.reason == "foreign-fake-ip")
+                .unwrap_or(false)
+        {
+            leaks.push("p7".to_string());
         }
         leaks
     }
@@ -529,15 +545,188 @@ pub fn exit_verdict(sources: &[ExitSource]) -> Verdict {
     }
 }
 
-/// True for an address inside mihomo's fake-ip pool `198.18.0.0/15`.
-pub fn is_fake_ip(text: &str) -> bool {
-    match text.trim().parse::<Ipv4Addr>() {
-        Ok(addr) => {
-            let octets = addr.octets();
-            octets[0] == FAKE_IP_FIRST && FAKE_IP_SECOND.contains(&octets[1])
+/// The default mihomo fake-ip pool in the conservative `/15` form P7 has always used.
+/// `FAKE_IP_FIRST`/`FAKE_IP_SECOND` name exactly `198.18.0.0/15`.
+pub const MIHOMO_FAKE_IP_CIDR: &str = "198.18.0.0/15";
+/// `dns.fake-ip-range` as rendered by the mihomo config; used only to detect a config override.
+pub const MIHOMO_DEFAULT_FAKE_IP_RANGE: &str = "198.18.0.1/16";
+
+/// One core's fake-IP pool, derived from that core's own config.
+///
+/// P7 core-aware extension: mihomo and the fork judge their own pools. `100.99.0.0/16` lies inside
+/// `100.64.0.0/10` (CGNAT), so it must never enter a generic detector — a real carrier-grade NAT
+/// address on the mihomo core would then be reported as a fake-IP leak. Callers name the core via
+/// [`fake_ip_pool`] or read the generated config via [`fake_ip_pool_from_core_yaml`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FakeIpPool {
+    /// Normalised `addr/len` strings, for the evidence line.
+    pub cidrs: Vec<String>,
+    v4: Vec<(u32, u8)>,
+    v6: Vec<(u128, u8)>,
+}
+
+impl FakeIpPool {
+    pub fn from_cidrs<I, S>(cidrs: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut pool = Self::default();
+        for cidr in cidrs {
+            if let Some((label, v4, v6)) = parse_cidr(cidr.as_ref()) {
+                pool.cidrs.push(label);
+                if let Some(network) = v4 {
+                    pool.v4.push(network);
+                }
+                if let Some(network) = v6 {
+                    pool.v6.push(network);
+                }
+            }
         }
-        Err(_) => false,
+        pool
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.v4.is_empty() && self.v6.is_empty()
+    }
+
+    /// The pool as one evidence token (`addr/len,addr/len`).
+    pub fn label(&self) -> String {
+        self.cidrs.join(",")
+    }
+
+    /// True when `text` is an IPv4/IPv6 literal (optionally `addr/len`) inside this pool.
+    pub fn contains(&self, text: &str) -> bool {
+        let head = text.trim().split_once('/').map_or(text.trim(), |(head, _)| head.trim());
+        if let Ok(addr) = head.parse::<Ipv4Addr>() {
+            let bits = u32::from(addr);
+            return self.v4.iter().any(|&(net, len)| (bits & v4_mask(len)) == net);
+        }
+        if let Ok(addr) = head.parse::<Ipv6Addr>() {
+            let bits = u128::from(addr);
+            return self.v6.iter().any(|&(net, len)| (bits & v6_mask(len)) == net);
+        }
+        false
+    }
+}
+
+fn v4_mask(len: u8) -> u32 {
+    if len == 0 { 0 } else { u32::MAX << (32 - len.min(32)) }
+}
+
+fn v6_mask(len: u8) -> u128 {
+    if len == 0 { 0 } else { u128::MAX << (128 - len.min(128)) }
+}
+
+/// Parse `addr/len` into a normalised `(label, v4, v6)`. Invalid input is ignored rather than
+/// silently widening the pool.
+fn parse_cidr(text: &str) -> Option<(String, Option<(u32, u8)>, Option<(u128, u8)>)> {
+    let text = text.trim().trim_matches('"').trim();
+    let (head, len) = text.split_once('/')?;
+    let len: u8 = len.trim().parse().ok()?;
+    let head = head.trim();
+    if let Ok(addr) = head.parse::<Ipv4Addr>() {
+        if len > 32 {
+            return None;
+        }
+        let net = u32::from(addr) & v4_mask(len);
+        return Some((format!("{}/{}", Ipv4Addr::from(net), len), Some((net, len)), None));
+    }
+    if let Ok(addr) = head.parse::<Ipv6Addr>() {
+        if len > 128 {
+            return None;
+        }
+        let net = u128::from(addr) & v6_mask(len);
+        return Some((format!("{}/{}", Ipv6Addr::from(net), len), None, Some((net, len))));
+    }
+    None
+}
+
+/// The fake-IP pool of `core`, from that core's own config.
+///
+/// * `Mihomo`: the conservative `198.18.0.0/15`, unless `dns.fake-ip-range` was changed — then
+///   the configured CIDR is the pool. The fork's `100.99.0.0/16` is never added here.
+/// * `ClashRs`: only the fork's own pools, taken from the translation layer's single source of
+///   truth so the detector and the generated config cannot drift apart.
+pub fn fake_ip_pool(core: crate::config::CoreKind, dns_fake_ip_range: &str) -> FakeIpPool {
+    use crate::config::CoreKind;
+    match core {
+        CoreKind::Mihomo => {
+            let configured = dns_fake_ip_range.trim();
+            let pool = if configured.is_empty() || configured == MIHOMO_DEFAULT_FAKE_IP_RANGE {
+                FakeIpPool::from_cidrs([MIHOMO_FAKE_IP_CIDR])
+            } else {
+                FakeIpPool::from_cidrs([configured])
+            };
+            if pool.is_empty() {
+                FakeIpPool::from_cidrs([MIHOMO_FAKE_IP_CIDR])
+            } else {
+                pool
+            }
+        }
+        CoreKind::ClashRs => FakeIpPool::from_cidrs([
+            crate::clashrs::FORK_FAKE_IP_RANGE,
+            crate::clashrs::FORK_FAKE_IP_RANGE6,
+        ]),
+    }
+}
+
+/// Read the fake-IP pool from the `dns:` block of the config a core actually starts with.
+/// `None` means the file has no usable `fake-ip-range`, so the caller can fall back to
+/// [`fake_ip_pool`] instead of inventing a pool.
+pub fn fake_ip_pool_from_core_yaml(core: crate::config::CoreKind, yaml: &str) -> Option<FakeIpPool> {
+    let mut in_dns = false;
+    let mut ranges: Vec<String> = Vec::new();
+    for raw in yaml.lines() {
+        let line = raw.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if !line.starts_with([' ', '\t', '#']) {
+            in_dns = trimmed == "dns:";
+            continue;
+        }
+        if !in_dns {
+            continue;
+        }
+        for key in ["fake-ip-range:", "fake-ip-range6:"] {
+            if let Some(value) = trimmed.strip_prefix(key) {
+                ranges.push(value.trim().trim_matches('"').to_string());
+            }
+        }
+    }
+    // mihomo renders the /16 form but P7 has always watched the conservative /15. Keep that
+    // reading stable when the config is at its default; an explicit override stays as written.
+    if core == crate::config::CoreKind::Mihomo {
+        ranges = ranges
+            .into_iter()
+            .map(|range| {
+                if range == MIHOMO_DEFAULT_FAKE_IP_RANGE {
+                    MIHOMO_FAKE_IP_CIDR.to_string()
+                } else {
+                    range
+                }
+            })
+            .collect();
+    }
+    // G2: keep the evidence label in family order (IPv4, then IPv6) whatever order the generated
+    // config declared the ranges in. Only the presentation is normalised; the pool itself is the same.
+    ranges.sort_by_key(|range| range.contains(':'));
+    let pool = FakeIpPool::from_cidrs(ranges);
+    (!pool.is_empty()).then_some(pool)
+}
+
+/// Default mihomo pool for the legacy entry points below. Adding a second core's pool can never
+/// silently widen this one.
+fn mihomo_default_pool() -> FakeIpPool {
+    FakeIpPool::from_cidrs([MIHOMO_FAKE_IP_CIDR])
+}
+
+/// True for an address inside the **mihomo** core's default fake-ip pool `198.18.0.0/15`.
+///
+/// Legacy convenience entry point for callers that do not know the core. A core-aware probe must
+/// use [`FakeIpPool::contains`] with [`fake_ip_pool`] instead; notably `100.99.x.x` (CGNAT) is
+/// never fake here.
+pub fn is_fake_ip(text: &str) -> bool {
+    mihomo_default_pool().contains(text)
 }
 
 /// One IPv6 literal, with or without a `/len` suffix (`2409:8a50:4a4:4880::/64`) and with surrounding
@@ -628,14 +817,19 @@ pub fn webrtc_verdict(public: &[String], exit_ip: &str) -> Verdict {
     }
 }
 
-/// P7: a fake `198.18.x.x` answer to an AI domain is a leak. The caller names the reason (`compat-off` when
+/// P7: a fake-IP answer to an AI domain is a leak. The caller names the reason (`compat-off` when
 /// the switch is off, `fake-ip-answered` when it is on but did not take effect), because those two need
-/// different words in the window — see J4.4.
+/// different words in the window — see J4.4. Legacy form for the default mihomo core.
 pub fn fake_ip_verdict(resolved: Option<&str>) -> Verdict {
+    fake_ip_verdict_in(resolved, &mihomo_default_pool())
+}
+
+/// Core-aware form: judge `resolved` against `pool`, not against a hardcoded range.
+pub fn fake_ip_verdict_in(resolved: Option<&str>, pool: &FakeIpPool) -> Verdict {
     match resolved {
         None => Verdict::Untested,
         Some(address) => {
-            if is_fake_ip(address) {
+            if pool.contains(address) {
                 Verdict::Leak
             } else {
                 Verdict::Pass
@@ -647,17 +841,59 @@ pub fn fake_ip_verdict(resolved: Option<&str>) -> Verdict {
 /// P7's rule, stated over the two facts the probe actually has (T1.3, 2.3.1).
 ///
 /// * no answer from any sampled domain → `untested` (`resolve-failed`): nothing was measured
-/// * any IPv4 answer inside `198.18.0.0/15` → `leak`: the agent will be handed a fake address
+/// * any answer inside the current core's fake-IP pool → `leak`: the agent will be handed a fake address
 /// * any answer at all, none of them fake → `pass`: a real public address (IPv4 **or** IPv6) is the reading
 ///
 /// 2.3.0 collapsed "answered with IPv6" into "did not resolve", which is the self-contradiction T1.3 names:
 /// evidence showing two real addresses next to `reason=resolve-failed`.
 pub fn p7_verdict(answered: bool, fake: Option<&str>) -> Verdict {
+    p7_verdict_for(answered, fake, &mihomo_default_pool())
+}
+
+/// Core-aware form of [`p7_verdict`]. `fake` is the first suspect answer the probe collected; the
+/// pool decides whether it really is a fake IP for the running core.
+pub fn p7_verdict_for(answered: bool, fake: Option<&str>, pool: &FakeIpPool) -> Verdict {
     if !answered {
         return Verdict::Untested;
     }
     match fake {
-        Some(address) if is_fake_ip(address) => Verdict::Leak,
+        Some(address) if pool.contains(address) => Verdict::Leak,
+        _ => Verdict::Pass,
+    }
+}
+
+/// The first answer that came from **another TUN's** fake-IP pool (v5.1).
+///
+/// `198.18.0.0/15` is mihomo's default pool. Under the fork (pool `100.99.0.0/16`) an answer of
+/// `198.18.0.13` is not ours at all — it belongs to a second Wintun tunnel (SpeedLinkTun / `Meta`) that has
+/// taken the default route and the port-53 hijack. Before this, P7 asked only "is it *my* fake IP", so that
+/// answer read `pass`, and the check table printed a clean table while every AI domain resolved to a dead
+/// address. A foreign fake address is a leak with a different owner, and it must be named.
+pub fn foreign_fake_ip(answer: Option<&str>, pool: &FakeIpPool) -> Option<String> {
+    let address = answer?.trim();
+    if address.is_empty() || pool.contains(address) {
+        return None;
+    }
+    mihomo_default_pool().contains(address).then(|| address.to_string())
+}
+
+/// P7 with the foreign pool taken into account: an answer inside `198.18.0.0/15` that is not the running
+/// core's own pool wins over everything else, because the leak is "another tunnel is resolving for us".
+pub fn p7_verdict_for_with_foreign(
+    answered: bool,
+    fake: Option<&str>,
+    foreign: Option<&str>,
+    pool: &FakeIpPool,
+) -> Verdict {
+    if !answered {
+        return Verdict::Untested;
+    }
+    // Defensive: an address inside *our* pool cannot be foreign, whoever passed it in.
+    if foreign.is_some_and(|address| !address.trim().is_empty() && !pool.contains(address.trim())) {
+        return Verdict::Leak;
+    }
+    match fake {
+        Some(address) if pool.contains(address) => Verdict::Leak,
         _ => Verdict::Pass,
     }
 }
@@ -694,7 +930,8 @@ impl KnownLeak {
     }
 }
 
-/// j4.8 (2.3.2): one TUN device the service looked at while deciding whether to offer a strong-kill.
+/// j4.8 (2.3.2 final, third-round rectification 2026-12-29): one TUN device the service looked at while
+/// deciding whether to offer a strong-kill.
 ///
 /// The classification is deliberately three-valued: `own` goes through the existing heal, `foreign` may be
 /// offered for removal **after the operator nods**, and `unknown` is told but never offered. A shared friendly
@@ -718,8 +955,7 @@ pub struct KillCandidate {
     /// The adapter's `ifIndex`; 0 when the PnP node has no adapter in the IP stack at all.
     pub if_index: u32,
     /// True when this device's adapter carries `0.0.0.0/0`. Only such a device can be the leak's path, and only
-    /// such a device is ever offered (3rd rectification, 2026-12-29: B1 offered nothing because the path device
-    /// was never identified; naming a device that carries no traffic would not stop the leak either).
+    /// such a device is ever offered.
     pub carries_default: bool,
     /// True when the node has no adapter (a residual left behind by a closed product). Such a node can never be
     /// `foreign` on its own, is never offered, and the card spells it out.
@@ -747,7 +983,8 @@ pub struct KillStatus {
     /// The core's `ip.ipv6` at the time of the offer: on a v4-only tunnel the card must say p2 will survive
     /// the kill (K2.3), and the operator decides with that sentence in front of them.
     pub carry_v6: bool,
-    /// `no-leak` | `no-foreign-device` | `upstream-down` | `patching` | `cooling` | `capped` | `silenced`.
+    /// `no-leak` | `no-foreign-device` | `foreign-no-default-route` | `upstream-down` | `patching` | `cooling` |
+    /// `capped` | `silenced` | `restored`.
     pub skip_reason: String,
     pub applied_this_hour: u32,
     pub limit_this_hour: u32,
@@ -779,7 +1016,7 @@ pub struct KillGate {
     /// ones whose removal can cut the leak path.
     pub foreign_devices: usize,
     /// Foreign devices exist but none of them carries the default route: a kill would remove something without
-    /// stopping the leak, so it is not offered (3rd rectification).
+    /// stopping the leak, so it is not offered.
     pub foreign_off_path: usize,
     pub upstream_up: bool,
     pub patching: bool,
@@ -793,11 +1030,9 @@ pub struct KillGate {
 
 /// Decide whether j4.8 may be offered. Order matters for the sentence the operator reads:
 ///
-/// * no trigger leak → nothing to kill for (K2.2: `untested`, the sentinel, and p1/p4/p6/p7-alone never trigger);
-/// * no foreign device on the leak path → nothing to remove. Two different words, because the operator's next move
-///   differs: no foreign device at all means the existing patch items are the answer (K1.5), while a foreign device
-///   that carries no default route means the leak does not run through any TUN this build can name
-///   (`foreign-no-default-route`, 3rd rectification);
+/// * no trigger leak → nothing to kill for (K2.2: `untested`, the sentinel, and p1/p4/p6 never trigger; p7
+///   only when its reason is `foreign-fake-ip`, never `compat-off`);
+/// * no foreign device → nothing to remove (K1.5: tell the leak, offer the existing patch items);
 /// * upstream down → recover the upstream first, a kill cannot fix a vanished upstream (K2.1.4);
 /// * already patching → one thing at a time (M5);
 /// * the operator's own "no" beats every timer (K3.3), then the cooldown, then the hourly cap.
@@ -832,9 +1067,12 @@ pub fn kill_decision(gate: &KillGate) -> KillDecision {
 }
 
 /// The trigger phrase for a set of leaking probes, in the order the card reads them.
+///
+/// 6.0.1: `p7` joined the set because `p7|foreign-fake-ip` now opens the gate on its own; without it the card
+/// would say "trigger: " and name nothing after a foreign fake-IP pool walked it into the offer.
 pub fn kill_trigger_word(leaks: &[String]) -> String {
     let mut parts = Vec::new();
-    for probe in ["p2", "p5"] {
+    for probe in ["p2", "p5", "p7"] {
         if leaks.iter().any(|leak| leak == probe) {
             parts.push(probe);
         }
@@ -845,10 +1083,7 @@ pub fn kill_trigger_word(leaks: &[String]) -> String {
 /// Which device the offer may name, out of everything the classification saw.
 ///
 /// Only a `foreign` device that carries `0.0.0.0/0` can be the leak's path: removing a device the traffic never
-/// crosses would disconnect somebody else's VPN and leave the leak exactly where it was (3rd rectification,
-/// 2026-12-29 — B1's field machine had `Xray Tunnel` / `Tailscale Tunnel` / `Meta Tunnel` and no offer, because the
-/// path device was never separated from the two residual nodes). Among several path devices the stronger evidence
-/// wins, and a named holder outranks a bare route: it says a running core is holding *this* adapter.
+/// crosses would disconnect somebody else's VPN and leave the leak exactly where it was.
 pub fn kill_offer_target(candidates: &[KillCandidate]) -> Option<&KillCandidate> {
     candidates
         .iter()
@@ -1182,6 +1417,98 @@ mod tests {
     }
 
     #[test]
+    fn p7_judges_each_core_by_its_own_pool_and_never_flags_cgnat_on_mihomo() {
+        use crate::config::CoreKind;
+
+        let mihomo = fake_ip_pool(CoreKind::Mihomo, "198.18.0.1/16");
+        let fork = fake_ip_pool(CoreKind::ClashRs, "198.18.0.1/16");
+
+        assert_eq!(mihomo.label(), "198.18.0.0/15");
+        assert_eq!(fork.label(), "100.99.0.0/16,fd99:1234::/64");
+        assert!(mihomo.contains("198.18.0.7"));
+        assert!(mihomo.contains("198.19.255.1"));
+        // 100.64.0.0/10 is CGNAT. A real CGNAT answer on the mihomo core is NOT a fake-IP leak.
+        assert!(!mihomo.contains("100.99.0.7"));
+        assert!(!is_fake_ip("100.99.0.7"));
+
+        assert!(fork.contains("100.99.0.7"));
+        assert!(fork.contains("fd99:1234::abcd"));
+        assert!(!fork.contains("198.18.0.7"));
+
+        // Same reading, two cores, two verdicts.
+        assert_eq!(p7_verdict_for(true, Some("100.99.0.7"), &mihomo), Verdict::Pass);
+        assert_eq!(p7_verdict_for(true, Some("100.99.0.7"), &fork), Verdict::Leak);
+        assert_eq!(p7_verdict_for(true, Some("198.18.0.7"), &fork), Verdict::Pass);
+        assert_eq!(p7_verdict_for(true, Some("fd99:1234::1"), &fork), Verdict::Leak);
+        assert_eq!(fake_ip_verdict_in(Some("100.99.0.7"), &fork), Verdict::Leak);
+        assert_eq!(fake_ip_verdict_in(Some("100.99.0.7"), &mihomo), Verdict::Pass);
+    }
+
+    /// v5.1: the field reading that produced a false green — under the fork, `claude.ai` answered
+    /// `198.18.0.13`, a second tunnel's fake address, and P7 said `pass` because the address was not *ours*.
+    #[test]
+    fn p7_names_another_tunnels_fake_ip_instead_of_passing_it() {
+        use crate::config::CoreKind;
+
+        let mihomo = fake_ip_pool(CoreKind::Mihomo, "198.18.0.1/16");
+        let fork = fake_ip_pool(CoreKind::ClashRs, "198.18.0.1/16");
+
+        // The foreign witness is only foreign when it is outside the running core's own pool.
+        assert_eq!(foreign_fake_ip(Some("198.18.0.13"), &fork), Some("198.18.0.13".to_string()));
+        assert_eq!(foreign_fake_ip(Some("198.18.0.13"), &mihomo), None);
+        assert_eq!(foreign_fake_ip(Some("100.99.0.13"), &fork), None);
+        assert_eq!(foreign_fake_ip(Some("47.129.128.212"), &fork), None);
+        assert_eq!(foreign_fake_ip(None, &fork), None);
+
+        // The verdict: a foreign pool answer is a leak even though it is not our fake IP.
+        assert_eq!(
+            p7_verdict_for_with_foreign(true, None, Some("198.18.0.13"), &fork),
+            Verdict::Leak
+        );
+        assert_eq!(p7_verdict_for_with_foreign(true, None, Some("198.18.0.13"), &mihomo), Verdict::Pass);
+        assert_eq!(
+            p7_verdict_for_with_foreign(true, Some("100.99.0.4"), None, &fork),
+            Verdict::Leak,
+            "our own fake IP still reads `leak` through the old path"
+        );
+        assert_eq!(
+            p7_verdict_for_with_foreign(true, None, None, &fork),
+            Verdict::Pass,
+            "a real public answer is still a pass"
+        );
+        assert_eq!(
+            p7_verdict_for_with_foreign(false, None, Some("198.18.0.13"), &fork),
+            Verdict::Untested,
+            "nothing measured stays untested"
+        );
+    }
+
+    #[test]
+    fn p7_pool_follows_the_generated_core_config() {
+        use crate::config::CoreKind;
+
+        // An explicit mihomo override replaces the default /15.
+        let custom = fake_ip_pool(CoreKind::Mihomo, "10.10.0.1/16");
+        assert!(custom.contains("10.10.5.6"));
+        assert!(!custom.contains("198.18.0.7"));
+
+        let fork_yaml = "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-range: 100.99.0.1/16\n  fake-ip-range6: \"fd99:1234::1/64\"\n";
+        assert_eq!(
+            fake_ip_pool_from_core_yaml(CoreKind::ClashRs, fork_yaml),
+            Some(fake_ip_pool(CoreKind::ClashRs, "198.18.0.1/16"))
+        );
+        // The mihomo rendered /16 stays the conservative /15 reading.
+        let mihomo_yaml = "dns:\n  fake-ip-range: 198.18.0.1/16\n";
+        assert_eq!(
+            fake_ip_pool_from_core_yaml(CoreKind::Mihomo, mihomo_yaml),
+            Some(fake_ip_pool(CoreKind::Mihomo, "198.18.0.1/16"))
+        );
+        assert_eq!(fake_ip_pool_from_core_yaml(CoreKind::ClashRs, "dns:\n  enable: true\n"), None);
+        assert!(FakeIpPool::from_cidrs(["not-a-cidr"]).is_empty());
+        assert!(!fork_yaml.contains("198.18"));
+    }
+
+    #[test]
     fn a_known_leak_is_keyed_by_probe_and_evidence() {
         let first = ProbeResult::leak(ProbeId::P5, "exit-mismatch", "public=1.2.3.4;exit=5.6.7.8", 30, "direct-udp");
         let same = ProbeResult::leak(ProbeId::P5, "exit-mismatch", "public=1.2.3.4;exit=5.6.7.8", 44, "direct-udp");
@@ -1268,7 +1595,49 @@ mod tests {
     }
 
     #[test]
-    fn j4_8_triggers_only_on_a_p2_or_p5_leak_from_this_round() {
+    fn an_absent_audit_block_in_an_old_snapshot_reads_as_inactive() {
+        let status: AuditStatus = serde_json::from_str("{}").expect("default");
+        assert!(!status.is_active());
+        assert_eq!(status.state_enum(), None);
+        assert_eq!(status.tier(), None);
+        assert!(status.patchable().is_empty());
+    }
+
+    #[test]
+    fn a_full_status_round_trips_through_json() {
+        let report = AuditReport {
+            id: 4,
+            trigger: "service-start".to_string(),
+            tier: Some(AuditTier::PassedWithUntested),
+            probes: vec![pass(ProbeId::P1), untested(ProbeId::P3)],
+            exit_ip: "1.2.3.4".to_string(),
+            ..Default::default()
+        };
+        let status = AuditStatus {
+            state: "passed".to_string(),
+            phase: "idle".to_string(),
+            last: Some(report),
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&status).expect("serialize");
+        assert!(text.contains("\"state\":\"passed\""), "{text}");
+        assert!(text.contains("\"tier\":\"passed-with-untested\""), "{text}");
+        assert!(text.contains("\"probe\":\"p3\""), "{text}");
+        let back: AuditStatus = serde_json::from_str(&text).expect("parse");
+        assert_eq!(back, status);
+    }
+
+    #[test]
+    fn first_ip_reads_bare_json_and_prose_bodies() {
+        assert_eq!(first_ip("1.2.3.4"), Some("1.2.3.4".parse().unwrap()));
+        assert_eq!(first_ip("{\"ip\":\"5.6.7.8\"}"), Some("5.6.7.8".parse().unwrap()));
+        assert_eq!(first_ip("current IP: 9.9.9.9 from SG"), Some("9.9.9.9".parse().unwrap()));
+        assert_eq!(first_ip("2409:8a00::1"), Some("2409:8a00::1".parse().unwrap()));
+        assert_eq!(first_ip("nothing here"), None);
+    }
+
+    #[test]
+    fn j4_8_triggers_on_a_p2_p5_or_foreign_fake_ip_leak_from_this_round() {
         let report = |probes: Vec<ProbeResult>| AuditReport {
             tier: Some(AuditTier::LeakFound),
             probes,
@@ -1302,6 +1671,31 @@ mod tests {
             ..Default::default()
         };
         assert!(p5_untested.kill_trigger_leaks().is_empty());
+    }
+
+    #[test]
+    fn a_p7_foreign_fake_ip_leak_opens_the_strong_kill_but_a_compat_off_one_does_not() {
+        // 6.0.1 (2026-12-31 field): the round's only leak was "another app's fake-IP pool answers our
+        // lookups" — the overview said fix it, the card offered nothing. The narrow fix: that exact reason
+        // may trigger j4.8, because the remedy is removing the adapter that owns the pool.
+        let with_reason = |reason: &str| AuditStatus {
+            state: "leak-found".to_string(),
+            last: Some(AuditReport {
+                tier: Some(AuditTier::LeakFound),
+                probes: vec![
+                    ProbeResult::leak(ProbeId::P7, reason, "sample=claude.ai=198.18.0.17", 2, "system"),
+                    pass(ProbeId::P1),
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(with_reason("foreign-fake-ip").kill_trigger_leaks(), vec!["p7"]);
+        assert_eq!(kill_trigger_word(&with_reason("foreign-fake-ip").kill_trigger_leaks()), "p7");
+        // Our own core answering with fake IPs is the compat patch's job, never a device removal.
+        assert!(with_reason("compat-off").kill_trigger_leaks().is_empty());
+        // And the reasonless p7 leak of the older tests stays out too.
+        assert!(with_reason("inconsistent").kill_trigger_leaks().is_empty());
     }
 
     #[test]
@@ -1389,52 +1783,10 @@ mod tests {
 
     #[test]
     fn an_old_snapshot_without_a_kill_block_still_reads() {
-        // Migration (X10): 2.3.1 status files have no `kill` key; the block defaults to "nothing to say".
+        // Migration: 2.3.1/3.0 status files have no `kill` key; the block defaults to "nothing to say".
         let status: AuditStatus = serde_json::from_str(r#"{"state":"leak-found","patchItem":""}"#).expect("parse");
         assert_eq!(status.kill, KillStatus::default());
         assert!(!status.kill.restore);
         assert!(status.kill.candidates.is_empty());
-    }
-
-    #[test]
-    fn an_absent_audit_block_in_an_old_snapshot_reads_as_inactive() {
-        let status: AuditStatus = serde_json::from_str("{}").expect("default");
-        assert!(!status.is_active());
-        assert_eq!(status.state_enum(), None);
-        assert_eq!(status.tier(), None);
-        assert!(status.patchable().is_empty());
-    }
-
-    #[test]
-    fn a_full_status_round_trips_through_json() {
-        let report = AuditReport {
-            id: 4,
-            trigger: "service-start".to_string(),
-            tier: Some(AuditTier::PassedWithUntested),
-            probes: vec![pass(ProbeId::P1), untested(ProbeId::P3)],
-            exit_ip: "1.2.3.4".to_string(),
-            ..Default::default()
-        };
-        let status = AuditStatus {
-            state: "passed".to_string(),
-            phase: "idle".to_string(),
-            last: Some(report),
-            ..Default::default()
-        };
-        let text = serde_json::to_string(&status).expect("serialize");
-        assert!(text.contains("\"state\":\"passed\""), "{text}");
-        assert!(text.contains("\"tier\":\"passed-with-untested\""), "{text}");
-        assert!(text.contains("\"probe\":\"p3\""), "{text}");
-        let back: AuditStatus = serde_json::from_str(&text).expect("parse");
-        assert_eq!(back, status);
-    }
-
-    #[test]
-    fn first_ip_reads_bare_json_and_prose_bodies() {
-        assert_eq!(first_ip("1.2.3.4"), Some("1.2.3.4".parse().unwrap()));
-        assert_eq!(first_ip("{\"ip\":\"5.6.7.8\"}"), Some("5.6.7.8".parse().unwrap()));
-        assert_eq!(first_ip("current IP: 9.9.9.9 from SG"), Some("9.9.9.9".parse().unwrap()));
-        assert_eq!(first_ip("2409:8a00::1"), Some("2409:8a00::1".parse().unwrap()));
-        assert_eq!(first_ip("nothing here"), None);
     }
 }

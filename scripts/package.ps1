@@ -13,8 +13,13 @@
     The release folder also gets a VERSION file and SHA256SUMS.txt, so a switch can be verified after the
     fact without rebuilding anything.
 
+    B plan: `bin\clash-rs\` (fork core `LocalEgress-Engine.exe`, untouched A-plan `clash-rs-orig.exe`,
+    `wintun.dll`, `LICENSE`) is copied verbatim into `clash-rs\` inside the release folder. cutover.ps1
+    installs it to <InstallRoot>\bin\clash-rs\. Their hashes are listed in SHA256SUMS.txt as `clash-rs/<name>`.
+
 .PARAMETER Version
-    Version string for the release folder and its VERSION file. Default 2.3.1 (the workspace version).
+    Version string for the release folder and its VERSION file. When omitted it is read from
+    `[workspace.package] version` in the repo's Cargo.toml, so the manifest stays the single source of truth.
 
 .PARAMETER SkipBuild
     Assemble from the binaries already in target\release (useful when only the manifest changed).
@@ -24,12 +29,20 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = '2.3.2',
+    [string]$Version = '',
     [switch]$SkipBuild
 )
 
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $cargoToml = Get-Content -LiteralPath (Join-Path $repo 'Cargo.toml') -Raw
+    if ($cargoToml -match '(?m)^\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"') {
+        $Version = $Matches[1]
+    } else {
+        throw 'Could not determine workspace version from Cargo.toml; pass -Version explicitly.'
+    }
+}
 $ui = Join-Path $repo 'ui'
 $target = Join-Path $repo 'target\release'
 $out = Join-Path $repo ('dist\release-' + $Version)
@@ -65,6 +78,18 @@ Write-Head 'assemble'
 if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
 New-Item -ItemType Directory -Path $out | Out-Null
 
+# B plan: the fork core ships in the same release, under `clash-rs\`. cutover.ps1 copies that folder to
+# <InstallRoot>\bin\clash-rs\. `clash-rs-orig.exe` is the untouched A-plan binary kept for level-2 rollback.
+$coreMap = @(
+    @{ From = 'LocalEgress-Engine.exe'; Role = 'fork core (B plan)' },
+    @{ From = 'clash-rs-orig.exe';      Role = 'untouched A-plan binary (level-2 rollback)' },
+    @{ From = 'wintun.dll';             Role = 'Wintun 0.14.1 amd64' },
+    @{ From = 'LICENSE';                Role = 'clash-rs Apache-2.0 license' }
+)
+$coreSource = Join-Path $repo 'bin\clash-rs'
+$coreOut = Join-Path $out 'clash-rs'
+New-Item -ItemType Directory -Path $coreOut | Out-Null
+
 $sums = @()
 foreach ($entry in $map) {
     $source = Join-Path $target $entry.From
@@ -75,6 +100,16 @@ foreach ($entry in $map) {
     $hash = (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant()
     $sums += ("{0}  {1}" -f $hash, $entry.To)
     Write-Host ("   {0,-24} {1,12:N0} bytes  {2}" -f $entry.To, $item.Length, $entry.Role)
+}
+foreach ($entry in $coreMap) {
+    $source = Join-Path $coreSource $entry.From
+    if (-not (Test-Path -LiteralPath $source)) { throw "missing core payload: $source" }
+    $destination = Join-Path $coreOut $entry.From
+    Copy-Item -LiteralPath $source -Destination $destination -Force
+    $item = Get-Item -LiteralPath $destination
+    $hash = (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant()
+    $sums += ("{0}  clash-rs/{1}" -f $hash, $entry.From)
+    Write-Host ("   {0,-24} {1,12:N0} bytes  {2}" -f ('clash-rs\' + $entry.From), $item.Length, $entry.Role)
 }
 
 # Nothing else goes in the folder: config, data and logs belong to the install, not the build.

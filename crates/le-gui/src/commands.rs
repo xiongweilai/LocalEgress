@@ -17,6 +17,7 @@ use std::time::SystemTime;
 
 use le_core::fsx::{self, atomic_write};
 use le_core::win::{adapter, listeners, process, route, service};
+use le_core::config::CoreKind;
 use le_core::{version, AppPaths, ControllerClient, LocalEgressConfig, StatusSnapshot};
 use tauri::{AppHandle, Manager, State};
 
@@ -152,6 +153,84 @@ pub fn list_adapters(state: State<'_, AppState>) -> Result<AdaptersDto, String> 
     Ok(AdaptersDto { adapters, default_route, hotspot })
 }
 
+/// H2 核心管理: read the running core's own generated config and status from the service layer.
+/// No controller socket is touched by the GUI — `tun.enable`, the adapter name and the fake-IP pool are
+/// read from the generated YAML the service wrote, so the fingerprint checklist is never guessed.
+#[tauri::command]
+pub fn read_core_info(state: State<'_, AppState>) -> crate::dto::CoreInfoDto {
+    let cfg = std::fs::read_to_string(state.paths.config_file())
+        .ok()
+        .and_then(|text| LocalEgressConfig::from_json(&text).ok())
+        .unwrap_or_default();
+    let status: StatusSnapshot = std::fs::read_to_string(state.paths.status_file())
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    let core = if status.core_kind.trim().is_empty() {
+        cfg.core
+    } else {
+        CoreKind::from_str_lossy(&status.core_kind)
+    };
+    let generated = state.paths.generated_config_for(core);
+    let text = std::fs::read_to_string(&generated).ok();
+    let tun_enable = text.as_deref().map(yaml_tun_enable).unwrap_or(false);
+    let fake_ip_pool = text
+        .as_deref()
+        .and_then(|yaml| le_core::audit::fake_ip_pool_from_core_yaml(core, yaml))
+        .unwrap_or_else(|| le_core::audit::fake_ip_pool(core, &cfg.dns.fake_ip_range))
+        .label();
+    let tun_adapter = match core {
+        CoreKind::Mihomo => cfg.tun.adapter_name.trim().to_string(),
+        CoreKind::ClashRs => le_core::clashrs::FORK_TUN_DEVICE_ID.to_string(),
+    };
+    let expected_process = match core {
+        CoreKind::Mihomo => "mihomo.exe".to_string(),
+        CoreKind::ClashRs => le_core::FORK_CORE_EXE.to_string(),
+    };
+    let process_name = if status.mihomo_pid != 0 {
+        process::process_name(status.mihomo_pid).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let adapter_present = adapter::list()
+        .ok()
+        .map(|table| table.iter().any(|info| info.name == tun_adapter))
+        .unwrap_or(false);
+    crate::dto::CoreInfoDto {
+        core_kind: core.as_str().to_string(),
+        version: version::read(state.paths.root()).unwrap_or_default(),
+        controller_ok: status.controller,
+        tun_enable,
+        tun_adapter,
+        adapter_present,
+        expected_process: expected_process.clone(),
+        process_name,
+        process_running: status.mihomo_pid != 0,
+        fake_ip_pool,
+        config_generated: text.is_some(),
+    }
+}
+
+/// The `tun.enable` value in the generated YAML the service actually started with, not a config flag.
+fn yaml_tun_enable(text: &str) -> bool {
+    let mut in_tun = false;
+    for line in text.lines() {
+        if line.starts_with("tun:") {
+            in_tun = true;
+            continue;
+        }
+        if in_tun && !line.is_empty() && !line.starts_with(char::is_whitespace) {
+            in_tun = false;
+        }
+        if in_tun {
+            if let Some(value) = line.trim().strip_prefix("enable:") {
+                return value.trim().trim_matches('"').eq_ignore_ascii_case("true");
+            }
+        }
+    }
+    false
+}
+
 #[tauri::command]
 pub fn read_config(state: State<'_, AppState>) -> ConfigDto {
     match std::fs::read_to_string(state.paths.config_file()) {
@@ -221,6 +300,20 @@ pub fn read_checks(state: State<'_, AppState>) -> Vec<CheckDto> {
         ("bad", "TUN adapter missing".to_string())
     };
     checks.push(CheckDto::new("tun", "TUN adapter", tun.0, tun.1));
+
+    // v5.1: a second, foreign tunnel being up is the state that printed a clean table while `claude.ai`
+    // answered another product's fake IP (`198.18.0.13`) and nothing loaded. It is reported, never touched —
+    // the removal stays a consent-gated strong-kill offer (X7).
+    match rival_tunnels_detail(paths, &status) {
+        Err(err) => checks.push(CheckDto::new("rival-tun", "Rival TUN", "unknown", err)),
+        Ok(found) => {
+            let (mark, detail) = match found {
+                Some(names) => ("bad", names),
+                None => ("ok", "no rival TUN adapter is up".to_string()),
+            };
+            checks.push(CheckDto::new("rival-tun", "Rival TUN", mark, detail));
+        }
+    }
 
     checks.push(CheckDto::new(
         "upstream",
@@ -318,6 +411,36 @@ fn compat_test_domain(cfg: &LocalEgressConfig) -> String {
     let first = cfg.dns.agent_compat.effective_domains().into_iter().next().unwrap_or("claude.ai");
     let stripped = first.strip_prefix("+.").or_else(|| first.strip_prefix("*.")).unwrap_or(first);
     if stripped.is_empty() { "claude.ai".to_string() } else { stripped.to_string() }
+}
+
+/// The up, foreign tunnels on this machine, as `Meta (ifIndex 32), …` (v5.1).
+///
+/// `ok(None)` means "really none"; `Err` means the adapter table could not be read, which is `unknown` — a
+/// table that cannot be read must never be reported as "no rival". Ours is resolved through
+/// `tun_device_name` for the running core, so the fork's `LocalEgress-TUN` is never mistaken for a rival even
+/// though the config still names the mihomo-era `Meta`.
+fn rival_tunnels_detail(
+    paths: &le_core::AppPaths,
+    status: &StatusSnapshot,
+) -> Result<Option<String>, String> {
+    let cfg = std::fs::read_to_string(paths.config_file())
+        .ok()
+        .and_then(|text| LocalEgressConfig::from_json(&text).ok())
+        .unwrap_or_default();
+    let core = le_core::config::CoreKind::from_str_lossy(&status.core_kind);
+    let ours = le_core::config::tun_device_name(core, &cfg.tun);
+    let table = adapter::list().map_err(|err| err.to_string())?;
+    let rivals = adapter::rival_tunnels(&table, &ours, &adapter::RIVAL_TUNNEL_ALLOWED);
+    if rivals.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(
+        rivals
+            .iter()
+            .map(|info| format!("{} (ifIndex {})", info.name, info.if_index))
+            .collect::<Vec<_>>()
+            .join(", "),
+    ))
 }
 
 /// Start the LocalEgress service from the Overview self-help button.
@@ -683,6 +806,17 @@ pub fn open_root(state: State<'_, AppState>) -> Result<(), String> {
     open_in_explorer(state.paths.root())
 }
 
+/// v6.0.3: hand the operator Windows' own adapter list (`ncpa.cpl`), which is where TCP/IPv6 is switched off.
+///
+/// The IPv6 leak (p2) has no in-app fix while the tunnel is v4-only: offering a takeover there only took over,
+/// re-read the same leak and rolled back, so the button looked dead. This is a `ShellExecuteW` on a system
+/// applet in the user's own session — no argument is parsed by a shell, and nothing on the machine changes
+/// until the operator changes it in Windows.
+#[tauri::command]
+pub fn open_adapter_settings() -> Result<(), String> {
+    open_system_panel("ncpa.cpl")
+}
+
 /// "Check now" (M4). The window only drops the request; the service owns the measurement, so the table can
 /// never show a value the service did not produce.
 #[tauri::command]
@@ -721,8 +855,24 @@ pub fn request_patch(state: State<'_, AppState>, item: String) -> Result<Recover
     )
 }
 
-/// j4.8 (K3): the operator's answer to a strong-kill offer. The window never touches a device itself — it writes
-/// the decision the service offered, and the service does the removal. Three decisions, one file.
+/// Minimal core switch entry (N1). The GUI only drops a request; the service owns stop, heal,
+/// spawn, verify and automatic rollback.
+#[tauri::command]
+pub fn request_core_switch(state: State<'_, AppState>, target: String) -> Result<RecoveryDto, String> {
+    let target = target.trim();
+    if !matches!(target, "mihomo" | "clash-rs") {
+        return Err(format!("unknown core: {target}"));
+    }
+    write_request(
+        &state.paths,
+        "core-switch-request.json",
+        serde_json::json!({ "target": target }),
+    )
+}
+
+/// j4.8 (K3, I1): the operator's answer to a strong-kill offer. The window never touches a device itself — it
+/// writes the decision the service offered, and the service does the removal. Four words, one file:
+/// `approved` / `rejected` / `restore` / `reoffer`.
 #[tauri::command]
 pub fn request_kill(
     state: State<'_, AppState>,
@@ -748,6 +898,39 @@ pub fn request_kill(
             "deviceName": device_name.trim(),
             "note": String::new(),
         }),
+    )
+}
+
+/// K1/K2: the operator's active takeover or release intent. The window only drops a one-shot request;
+/// the service owns heal → spawn → verify (30 s ceiling), strong-kill consent, rollback and re-check.
+#[tauri::command]
+pub fn request_takeover(app: AppHandle, state: State<'_, AppState>, intent: String) -> Result<RecoveryDto, String> {
+    let intent = intent.trim().to_ascii_lowercase();
+    if !matches!(intent.as_str(), "takeover" | "release") {
+        return Err(format!("unknown takeover intent: {intent}"));
+    }
+    let result = write_request(
+        &state.paths,
+        "takeover-request.json",
+        serde_json::json!({ "intent": intent }),
+    )?;
+    if intent == "release" {
+        if let Ok(Some(endpoint)) = crate::sys_proxy::restore_if_alive(&state.paths) {
+            use tauri::Emitter;
+            let _ = app.emit("system-proxy-restored", crate::sys_proxy::ClearedProxy { endpoint });
+        }
+    }
+    Ok(result)
+}
+
+/// v5.1 P0: the tray's Quit must leave the machine clean, and the only actor allowed to clear the tunnel is
+/// the service. This writes the same one-shot release file the button writes, without an AppHandle (the
+/// caller is a background thread), so a window that is exiting can still ask for a real release.
+pub fn request_release_for_exit(paths: &AppPaths) -> Result<RecoveryDto, String> {
+    write_request(
+        paths,
+        "takeover-request.json",
+        serde_json::json!({ "intent": "release" }),
     )
 }
 
@@ -781,9 +964,32 @@ pub fn hide_window(app: AppHandle) {
     }
 }
 
+/// Quit from inside the window goes through the same path as the tray: raise, draw the overlay, release,
+/// restore the proxy, only then leave. `app.exit(0)` here was a second, silent exit that skipped the animation
+/// and — worse — skipped the tunnel hand-back the v5.1 exit path exists for.
 #[tauri::command]
 pub fn quit_app(app: AppHandle) {
-    app.exit(0);
+    crate::quit(&app);
+}
+
+/// Called by the webview the instant it receives `app-exiting`. It exists for one reason: the overlay is a
+/// promise to the user, and the only proof the promise was kept is this line landing next to the GUI's own
+/// `quit:` lines in `data/logs/gui-exit.log`. Returns the stamp it wrote, so the frontend can log the same
+/// value while developing against a window that is closing anyway.
+#[tauri::command]
+pub fn note_exit_visible(state: State<'_, AppState>) -> String {
+    let stamp = le_core::local_stamp();
+    let dir = state.paths.logs_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("gui-exit.log"))
+    {
+        use std::io::Write;
+        let _ = writeln!(file, "{stamp}  webview: app-exiting received, overlay on screen");
+    }
+    stamp
 }
 
 // ---------------------------------------------------------------------------
@@ -823,6 +1029,40 @@ fn open_in_explorer(dir: &Path) -> Result<(), String> {
 #[cfg(not(windows))]
 fn open_in_explorer(dir: &Path) -> Result<(), String> {
     Err(format!("opening a directory is only implemented on Windows: {}", dir.display()))
+}
+
+/// Hand a system panel (`ncpa.cpl`, …) to Windows. Same call shape as `open_in_explorer`, one narrower
+/// argument: a fixed applet file name with no path, parameters or working directory.
+#[cfg(windows)]
+fn open_system_panel(target: &str) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let wide: Vec<u16> = std::ffi::OsStr::new(target).encode_wide().chain(std::iter::once(0)).collect();
+    let verb: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: both strings are NUL-terminated and outlive the call; the remaining arguments are null,
+    // which `ShellExecuteW` documents as "no parameters / no directory / no show command override".
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            wide.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result as isize > 32 {
+        Ok(())
+    } else {
+        Err(format!("could not open {target}: ShellExecuteW returned {}", result as isize))
+    }
+}
+
+#[cfg(not(windows))]
+fn open_system_panel(target: &str) -> Result<(), String> {
+    Err(format!("opening a system panel is only implemented on Windows: {target}"))
 }
 
 #[cfg(test)]

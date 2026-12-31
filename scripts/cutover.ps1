@@ -7,6 +7,10 @@
     not have. Everything else - config\, data\, the service registration, the root VERSION file - is left
     exactly as it is.
 
+    A B-plan release also carries a `clash-rs\` folder (fork core, A-plan original binary, wintun.dll,
+    LICENSE). That folder is installed to <InstallRoot>\bin\clash-rs\, backed up to backup\clash-rs\ and
+    restored by -Rollback like the app files. An A-plan release without the folder leaves bin\clash-rs alone.
+
     Without a switch this script is READ ONLY. It prints what it would back up, what it would replace, what
     it would retire, where the rollback command is, and the verification commands to run afterwards. It
     creates no directory, copies no file and does not talk to the service.
@@ -84,6 +88,16 @@ $Binaries = @(
 )
 # Files the C# build needs and the Rust build does not. Retired into the backup, never deleted outright.
 $Retired = @('LocalEgress.Core.dll', 'LocalEgress.Tray.exe', 'LocalEgress.Gui.exe.config')
+
+# B plan: the fork core payload lives in a `clash-rs\` subfolder of the release and is installed to
+# <InstallRoot>\bin\clash-rs\. Releases without that subfolder (A-plan packages) leave the core folder alone.
+$CoreFolder = 'clash-rs'
+$CoreBinaries = @(
+    @{ Source = 'LocalEgress-Engine.exe'; Target = 'LocalEgress-Engine.exe'; Role = 'fork core (B plan)' },
+    @{ Source = 'clash-rs-orig.exe';      Target = 'clash-rs-orig.exe';      Role = 'untouched A-plan binary (level-2 rollback)' },
+    @{ Source = 'wintun.dll';             Target = 'wintun.dll';             Role = 'Wintun 0.14.1 amd64' },
+    @{ Source = 'LICENSE';                Target = 'LICENSE';                Role = 'clash-rs Apache-2.0 license' }
+)
 
 function Write-Head([string]$text) {
     Write-Host ''
@@ -271,6 +285,35 @@ function Get-ReleaseFiles([string]$dir) {
     return $rows
 }
 
+# The B-plan core payload is optional as a folder: when the release has no `clash-rs\` subfolder the
+# package is an A-plan one and this returns an empty list, leaving <InstallRoot>\bin\clash-rs untouched.
+function Get-CoreFiles([string]$dir) {
+    $rows = @()
+    $folder = Join-Path $dir $CoreFolder
+    if (-not (Test-Path -LiteralPath $folder)) { return $rows }
+    foreach ($binary in $CoreBinaries) {
+        $path = Join-Path $folder $binary.Source
+        $exists = Test-Path -LiteralPath $path
+        $length = 0
+        $hash = ''
+        if ($exists) {
+            $item = Get-Item -LiteralPath $path
+            $length = $item.Length
+            $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.Substring(0, 16).ToLowerInvariant()
+        }
+        $rows += [pscustomobject]@{
+            Source = $binary.Source
+            Target = $binary.Target
+            Role = $binary.Role
+            Exists = $exists
+            Bytes = $length
+            Size = (Get-SizeText $length)
+            Sha = $hash
+        }
+    }
+    return $rows
+}
+
 function Show-Current([string]$appDir) {
     $installedVersion = Join-Path $InstallRoot 'VERSION'
     if (Test-Path -LiteralPath $installedVersion) {
@@ -314,7 +357,7 @@ function Get-ReleaseVersion([string]$releaseDir) {
     return '0.0.0'
 }
 
-function Show-Plan([string]$releaseDir, [string]$appDir, [string]$backupDir, [bool]$writable) {
+function Show-Plan([string]$releaseDir, [string]$appDir, [string]$backupDir, [bool]$writable, [string]$coreDir, $coreRows) {
     Write-Head 'release'
     Write-Note "folder : $releaseDir"
     $versionFile = Join-Path $releaseDir 'VERSION'
@@ -331,7 +374,19 @@ function Show-Plan([string]$releaseDir, [string]$appDir, [string]$backupDir, [bo
         if (-not $row.Exists) { $flag = '  <- MISSING' }
         Write-Note ("{0,-24} {1,-24} {2,10}  {3,-16} {4}{5}" -f $row.Source, $row.Target, $row.Size, $row.Sha, $row.Role, $flag)
     }
-    $missing = @($rows | Where-Object { -not $_.Exists })
+    if ($coreRows.Count -gt 0) {
+        Write-Note ''
+        Write-Note ("core payload -> " + $coreDir)
+        foreach ($row in $coreRows) {
+            $flag = ''
+            if (-not $row.Exists) { $flag = '  <- MISSING' }
+            Write-Note ("{0,-24} {1,-24} {2,10}  {3,-16} {4}{5}" -f ($CoreFolder + '\' + $row.Source), $row.Target, $row.Size, $row.Sha, $row.Role, $flag)
+        }
+    } else {
+        Write-Note ''
+        Write-Note 'core payload: (absent from release - A-plan package, bin\clash-rs left untouched)'
+    }
+    $missing = @($rows | Where-Object { -not $_.Exists }) + @($coreRows | Where-Object { -not $_.Exists })
     if ($missing.Count -gt 0) {
         Write-Note ''
         Write-Note ("REFUSED: " + $missing.Count + " binary/binaries missing from the release folder.")
@@ -343,6 +398,12 @@ function Show-Plan([string]$releaseDir, [string]$appDir, [string]$backupDir, [bo
         $action = 'create'
         if (Test-Path -LiteralPath $target) { $action = 'replace' }
         Write-Note ("{0,-10} {1}" -f $action, $row.Target)
+    }
+    foreach ($row in $coreRows) {
+        $target = Join-Path $coreDir $row.Target
+        $action = 'create'
+        if (Test-Path -LiteralPath $target) { $action = 'replace' }
+        Write-Note ("{0,-10} {1}" -f $action, ('bin\' + $CoreFolder + '\' + $row.Target))
     }
     foreach ($name in $Retired) {
         $path = Join-Path $appDir $name
@@ -370,12 +431,22 @@ function Show-Plan([string]$releaseDir, [string]$appDir, [string]$backupDir, [bo
     } else {
         Write-Note 'contents    : (app dir absent - nothing to back up)'
     }
+    if ($coreRows.Count -gt 0) {
+        if (Test-Path -LiteralPath $coreDir) {
+            $coreFiles = @(Get-ChildItem -LiteralPath $coreDir -File)
+            $coreTotal = 0
+            foreach ($file in $coreFiles) { $coreTotal += $file.Length }
+            Write-Note ("core        : " + $coreFiles.Count + " files, " + (Get-SizeText $coreTotal) + " under " + $coreDir + " -> " + (Join-Path $backupDir $CoreFolder))
+        } else {
+            Write-Note ("core        : " + $coreDir + " (absent - nothing to back up, it will be created)")
+        }
+    }
     Write-Note ("manifest    : " + (Join-Path $backupDir 'cutover-manifest.json'))
     Write-Note ("rollback    : " + 'powershell -ExecutionPolicy Bypass -File ' + $PSCommandPath + ' -Rollback' + " -Backup `"$backupDir`"")
 
     Write-Head 'permissions & shortcuts (on Apply)'
     Write-Note ("grant RX : " + $InstallRoot + "  (Users: traverse only, NP)")
-    Write-Note ("grant RX : " + (Join-Path $InstallRoot 'bin') + ", " + $appDir + "  (Users: OI)(CI)(RX)")
+    Write-Note ("grant RX : " + (Join-Path $InstallRoot 'bin') + ", " + $appDir + ", " + (Join-Path $InstallRoot ('bin\' + $CoreFolder)) + "  (Users: OI)(CI)(RX)")
     Write-Note "locked   : data\, config\, backup\, logs\ and secret files keep SYSTEM + Administrators only"
     Write-Note ("shortcuts: common Start Menu + existing desktop LocalEgress.lnk -> GUI exe, RunAsAdmin")
 
@@ -394,14 +465,14 @@ function Show-Plan([string]$releaseDir, [string]$appDir, [string]$backupDir, [bo
     }
 }
 
-function Invoke-Apply([string]$releaseDir, [string]$appDir, [string]$backupDir) {
+function Invoke-Apply([string]$releaseDir, [string]$appDir, [string]$backupDir, [string]$coreDir, $coreRows) {
     if (-not (Test-Admin)) {
         throw 'Apply needs an elevated shell (Run as administrator). Nothing was changed.'
     }
     $rows = Get-ReleaseFiles $releaseDir
-    $missing = @($rows | Where-Object { -not $_.Exists })
+    $missing = @($rows | Where-Object { -not $_.Exists }) + @($coreRows | Where-Object { -not $_.Exists })
     if ($missing.Count -gt 0) {
-        throw ('release folder is incomplete (' + ($missing | ForEach-Object { $_.Source }) -join ', ' + '); nothing was changed.')
+        throw ('release folder is incomplete (' + (($missing | ForEach-Object { $_.Source }) -join ', ') + '); nothing was changed.')
     }
     if (-not (Test-Path -LiteralPath $appDir)) {
         throw "app dir not found: $appDir - this script switches an existing install, it does not create one."
@@ -426,12 +497,30 @@ function Invoke-Apply([string]$releaseDir, [string]$appDir, [string]$backupDir) 
         Copy-Item -LiteralPath $installedVersion -Destination (Join-Path $backupDir 'VERSION') -Force
         $backedUp += 'VERSION'
     }
+    # The core folder is backed up the same way, into backup\clash-rs\, before anything is replaced. A
+    # first B-plan install may find no core folder at all; every file that is there is still saved.
+    $coreBackedUp = @()
+    if ($coreRows.Count -gt 0 -and (Test-Path -LiteralPath $coreDir)) {
+        $coreBackupDir = Join-Path $backupDir $CoreFolder
+        New-Item -ItemType Directory -Path $coreBackupDir -Force | Out-Null
+        foreach ($file in @(Get-ChildItem -LiteralPath $coreDir -File)) {
+            Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $coreBackupDir $file.Name) -Force
+            $coreBackedUp += $file.Name
+            Write-Note ("saved core " + $file.Name)
+        }
+    }
 
     $added = @()
     $replaced = @()
     foreach ($row in $rows) {
         $target = Join-Path $appDir $row.Target
         if (Test-Path -LiteralPath $target) { $replaced += $row.Target } else { $added += $row.Target }
+    }
+    $coreAdded = @()
+    $coreReplaced = @()
+    foreach ($row in $coreRows) {
+        $target = Join-Path $coreDir $row.Target
+        if (Test-Path -LiteralPath $target) { $coreReplaced += $row.Target } else { $coreAdded += $row.Target }
     }
     $retired = @($Retired | Where-Object { Test-Path -LiteralPath (Join-Path $appDir $_) })
     $manifest = [pscustomobject]@{
@@ -443,6 +532,9 @@ function Invoke-Apply([string]$releaseDir, [string]$appDir, [string]$backupDir) 
         replaced = $replaced
         retired = $retired
         backedUp = $backedUp
+        coreAdded = $coreAdded
+        coreReplaced = $coreReplaced
+        coreBackedUp = $coreBackedUp
     }
     $manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $backupDir 'cutover-manifest.json') -Encoding UTF8
     Write-Note ("manifest written, " + $backedUp.Count + " files backed up")
@@ -467,6 +559,17 @@ function Invoke-Apply([string]$releaseDir, [string]$appDir, [string]$backupDir) 
         Write-Note ("retired " + $name + " (still in the backup)")
         Remove-Item -LiteralPath (Join-Path $appDir $name) -Force
     }
+    # 3a. B-plan core payload -> bin\clash-rs\. Created on first install; later switches replace in place.
+    if ($coreRows.Count -gt 0) {
+        if (-not (Test-Path -LiteralPath $coreDir)) {
+            New-Item -ItemType Directory -Path $coreDir -Force | Out-Null
+            Write-Note ("created " + $coreDir)
+        }
+        foreach ($row in $coreRows) {
+            Copy-Item -LiteralPath (Join-Path (Join-Path $releaseDir $CoreFolder) $row.Source) -Destination (Join-Path $coreDir $row.Target) -Force
+            Write-Note ("installed bin\" + $CoreFolder + "\" + $row.Target)
+        }
+    }
 
     # 3b. Add read/traverse ACEs for BUILTIN\Users on the paths an unelevated Explorer walks to
     # resolve the shortcut and read the icon. data\, config\, backup\, logs\ and the secret files
@@ -481,6 +584,12 @@ function Invoke-Apply([string]$releaseDir, [string]$appDir, [string]$backupDir) 
     # directly. data\, config\, backup\, logs\ and the secret files under them stay locked to SYSTEM + Admins.
     foreach ($binary in $Binaries) {
         Grant-UserRead (Join-Path $appDir $binary.Target) '(RX)'
+    }
+    if ($coreRows.Count -gt 0 -and (Test-Path -LiteralPath $coreDir)) {
+        Grant-UserRead $coreDir '(OI)(CI)(RX)'
+        foreach ($binary in $CoreBinaries) {
+            Grant-UserRead (Join-Path $coreDir $binary.Target) '(RX)'
+        }
     }
 
     # 3c. Repair the Start Menu and desktop shortcuts: direct to the GUI exe, RunAsAdmin, dropping the
@@ -550,6 +659,30 @@ function Invoke-Rollback([string]$backupDir, [string]$appDir) {
         Write-Note 'restored VERSION'
     }
 
+    # Core folder, when this switch touched it. Manifests written before the B plan have no core keys and
+    # simply skip this block. Files added on first install are removed again; saved files are copied back.
+    $manifestNames = @($manifest.PSObject.Properties | ForEach-Object { $_.Name })
+    if ($manifestNames -contains 'coreAdded' -or $manifestNames -contains 'coreBackedUp') {
+        $coreDir = Join-Path $InstallRoot ('bin\' + $CoreFolder)
+        $coreBackupDir = Join-Path $backupDir $CoreFolder
+        if (Test-Path -LiteralPath $coreBackupDir) {
+            if (-not (Test-Path -LiteralPath $coreDir)) { New-Item -ItemType Directory -Path $coreDir -Force | Out-Null }
+            foreach ($file in @(Get-ChildItem -LiteralPath $coreBackupDir -File)) {
+                Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $coreDir $file.Name) -Force
+                Write-Note ("restored core " + $file.Name)
+            }
+        }
+        if ($manifestNames -contains 'coreAdded') {
+            foreach ($name in @($manifest.coreAdded)) {
+                $path = Join-Path $coreDir $name
+                if (Test-Path -LiteralPath $path) {
+                    Remove-Item -LiteralPath $path -Force
+                    Write-Note ("removed core " + $name + " (did not exist before the switch)")
+                }
+            }
+        }
+    }
+
     Ensure-ServiceStarted
     Write-Head 'done'
     Write-Note 'the C# build is in place again; the backup folder is kept for the record.'
@@ -559,6 +692,7 @@ function Invoke-Rollback([string]$backupDir, [string]$appDir) {
 # Entry
 # ---------------------------------------------------------------------------
 $appDir = Join-Path $InstallRoot ('bin\' + $AppDirName)
+$coreDir = Join-Path $InstallRoot ('bin\' + $CoreFolder)
 
 if ($Apply -and $Rollback) { throw '-Apply and -Rollback are mutually exclusive' }
 
@@ -568,6 +702,7 @@ if ($Rollback) {
 }
 
 $releaseDir = Resolve-Release $Release
+$coreRows = @(Get-CoreFiles $releaseDir)
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $backupDir = $Backup
 if (-not $backupDir) { $backupDir = Join-Path $InstallRoot ('backup\cutover-' + $stamp) }
@@ -580,9 +715,10 @@ Write-Note ("shell      : PowerShell " + $PSVersionTable.PSVersion.ToString())
 Write-Note ("elevated   : " + (Test-Admin))
 Write-Note ("install    : $InstallRoot")
 Write-Note ("app dir    : $appDir")
+Write-Note ("core dir   : $coreDir")
 Show-Current $appDir
-Show-Plan -releaseDir $releaseDir -appDir $appDir -backupDir $backupDir -writable:$Apply
+Show-Plan -releaseDir $releaseDir -appDir $appDir -backupDir $backupDir -writable:$Apply -coreDir $coreDir -coreRows $coreRows
 
 if ($Apply) {
-    Invoke-Apply -releaseDir $releaseDir -appDir $appDir -backupDir $backupDir
+    Invoke-Apply -releaseDir $releaseDir -appDir $appDir -backupDir $backupDir -coreDir $coreDir -coreRows $coreRows
 }

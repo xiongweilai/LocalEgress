@@ -1,31 +1,46 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { ConfirmDialog } from "./components/Confirm";
 import type { ConfirmRequest } from "./components/Confirm";
-import { TopNav, NAV_ITEMS } from "./components/TopNav";
-import type { ViewId } from "./components/TopNav";
+import { ZoneNav } from "./components/ZoneNav";
+import type { ZoneId } from "./components/ZoneNav";
 import { TitleBar } from "./components/TitleBar";
 import { AmbientCanvas } from "./components/AmbientCanvas";
-import { formatStamp, presetLabel, recoveryOutcome } from "./lib/derive";
+import { FeedbackBar } from "./components/FeedbackBar";
+import { ProgressStage } from "./components/ProgressStage";
+import type { BarTone } from "./components/IndeterminateBar";
+import { TakeoverConfirmBar } from "./components/TakeoverConfirmBar";
+import {
+  beginConfirm,
+  confirmVerdict,
+  formatStamp,
+  guardCoversLeaks,
+  presetLabel,
+  recoveryOutcome,
+  statusZoneState,
+  takeoverJustLanded,
+  takeoverStageKey,
+  type TakeoverConfirm,
+} from "./lib/derive";
 import { useI18n } from "./lib/i18n";
 import type { Translate } from "./lib/i18n";
 import { usePolled } from "./lib/usePolled";
+import { openAdapterSettings } from "./lib/win";
 import * as ipc from "./lib/ipc";
 import type {
   DiagDto,
-  ProbeDto,
   SettingsEditDto,
   UpstreamEditDto,
   WriteReportDto,
 } from "./lib/ipc";
-import { Adapters } from "./views/Adapters";
-import { Checks } from "./views/Checks";
-import { Connections } from "./views/Connections";
-import { Overview } from "./views/Overview";
-import { Quality } from "./views/Quality";
-import { Rules } from "./views/Rules";
-import { Settings } from "./views/Settings";
-import { Upstream } from "./views/Upstream";
+import { StatusOverview } from "./views/StatusOverview";
+import { LinkZone } from "./views/LinkZone";
+import type { LinkTab } from "./views/LinkZone";
+import { RepairZone } from "./views/RepairZone";
+import type { RepairTab } from "./views/RepairZone";
+import { SystemZone } from "./views/SystemZone";
+import type { SystemTab } from "./views/SystemZone";
+import type { RepairAction } from "./lib/repair";
 
 export interface Feedback {
   tone: "ok" | "warn" | "bad" | "idle";
@@ -68,7 +83,16 @@ export function feedbackOf(report: WriteReportDto, t: Translate): Feedback {
  */
 export default function App() {
   const { t } = useI18n();
-  const [view, setView] = useState<ViewId>("overview");
+  /**
+   * v6.0: four destinations instead of five corridors. `Diagnostics` still exists, as the last tab of
+   * 设置与系统, so the H3 "every retired view is still reachable" contract is unchanged.
+   */
+  const [zone, setZone] = useState<ZoneId>("overview");
+  const [linkTab, setLinkTab] = useState<LinkTab>("connections");
+  const [repairTab, setRepairTab] = useState<RepairTab>("checklist");
+  const [systemTab, setSystemTab] = useState<SystemTab>("basics");
+  const [checkBusy, setCheckBusy] = useState(false);
+  const [coreBusy, setCoreBusy] = useState(false);
   const [diag, setDiag] = useState<DiagDto | null>(null);
   const [diagError, setDiagError] = useState("");
   const [exporting, setExporting] = useState(false);
@@ -77,16 +101,39 @@ export default function App() {
   const [recovering, setRecovering] = useState(false);
   const [feedback, setFeedback] = useState<Feedback | null>(null);
   const [busyAction, setBusyAction] = useState("");
-  const [probe, setProbe] = useState<ProbeDto | null>(null);
-  const [probing, setProbing] = useState(false);
-  /** Why the probe itself could not run (the command threw); a per-side reason lives on the probe payload. */
-  const [probeError, setProbeError] = useState("");
   // Bumped after every successful write so the pollers re-read immediately instead of up to 30 s later.
   const [epoch, setEpoch] = useState(0);
   // The one modal: an action that interrupts traffic is announced before it runs, never after.
   const [confirm, setConfirm] = useState<ConfirmRequest | null>(null);
   /** True while `switch_upstream` is pending: the card shows a spinner and refuses a second click. */
   const [switchBusy, setSwitchBusy] = useState(false);
+  const [takeoverBusyState, setTakeoverBusyState] = useState(false);
+  // v6.0.3 — the takeover / release stage band under the zone nav. The window remembers only *that* the
+  // operator asked and *when*; every word it shows is a projection of the service's own steps.
+  const [stageIntent, setStageIntent] = useState<"takeover" | "release" | "">("");
+  /** True while a strong-kill consent is open in the main flow, so nobody has to hunt for it in Relay Center. */
+  const [killConsent, setKillConsent] = useState(false);
+  const [killConsentBusy, setKillConsentBusy] = useState(false);
+  /** True while tray Quit is running its 3-second proxy-restore exit animation. */
+  const [exiting, setExiting] = useState(false);
+  const [exitSeconds, setExitSeconds] = useState(3);
+  const [exitRestored, setExitRestored] = useState<string | null | undefined>(undefined);
+  /**
+   * v5.1: quitting also hands the tunnel back, so the overlay has more to say than "restoring a proxy":
+   * `releasing` → `released` → `done`, or `release-timeout` when the service never reported standby.
+   */
+  const [exitStage, setExitStage] = useState<"checking" | "releasing" | "released" | "release-timeout" | "done">(
+    "checking",
+  );
+  /**
+   * v5.1: the 30-second confirmation window that starts the moment a takeover first reads `taken-over`.
+   * `null` means no window is open; `kept` is the user taking responsibility and stops the clock for good.
+   */
+  const [confirmWindow, setConfirmWindow] = useState<TakeoverConfirm | null>(null);
+  /** The clock the banner reads. Ticked while a window is open, so the countdown is real, not cosmetic. */
+  const [confirmNow, setConfirmNow] = useState(() => Date.now());
+  /** The phase seen on the previous poll: only a *transition into* `taken-over` may arm a countdown. */
+  const phaseSeen = useRef<string>("");
 
   const snapshotReader = useCallback(() => ipc.readSnapshot(), [epoch]);
   const { value: snapshot, error: snapshotError } = usePolled(snapshotReader, 1500);
@@ -102,6 +149,9 @@ export default function App() {
 
   const configReader = useCallback(() => ipc.readConfig(), [epoch]);
   const { value: config } = usePolled(configReader, 30000);
+
+  const coreInfoReader = useCallback(() => ipc.readCoreInfo(), [epoch]);
+  const { value: coreInfo } = usePolled(coreInfoReader, 5000);
 
   // Boot gate: the first snapshot and config are the two facts every view depends on. Until they land,
   // primary actions are disabled so the user cannot click into an empty/half-loaded state. A 5 s stall is
@@ -132,52 +182,299 @@ export default function App() {
   const qualityReader = useCallback(() => ipc.readQuality(), [epoch]);
   const { value: quality, error: qualityError } = usePolled(qualityReader, 15000);
 
+  // The watchdog closes a leftover loopback system proxy only when TUN is active, and restores it when
+  // takeover stops or is cancelled; announce both on the shared feedback bar.
   useEffect(() => {
-    let alive = true;
-    void ipc
-      .cachedExitIps()
-      .then((cached) => {
-        if (alive && cached) setProbe(cached);
-      })
-      .catch(() => undefined);
-    return () => {
-      alive = false;
-    };
-  }, []);
-
-  // The watchdog closes a leftover loopback system proxy on the GUI side; announce it on the shared bar.
-  useEffect(() => {
-    let unlisten: UnlistenFn | undefined;
+    const unlisteners: UnlistenFn[] = [];
+    let countdown: number | undefined;
     void listen<{ endpoint: string }>("residual-proxy-cleared", (event) => {
       setFeedback({ tone: "ok", text: t("proxy.cleared", { endpoint: event.payload.endpoint }) });
-    }).then((fn) => {
-      unlisten = fn;
-    });
+    }).then((fn) => unlisteners.push(fn));
+    void listen<{ endpoint: string }>("system-proxy-restored", (event) => {
+      setFeedback({ tone: "ok", text: t("proxy.restored", { endpoint: event.payload.endpoint }) });
+    }).then((fn) => unlisteners.push(fn));
+    void listen<{ delayMs: number }>("app-exiting", (event) => {
+      // The quit path raises the window and paints this overlay *before* it hands the tunnel back; this line
+      // goes to `data/logs/gui-exit.log` so the overlay's presence is provable afterwards instead of assumed.
+      void ipc.noteExitVisible().catch(() => {});
+      // A quit releases the tunnel on its own: the confirmation window must not fire a second release.
+      setConfirmWindow(null);
+      const secs = Math.max(1, Math.ceil((event.payload?.delayMs ?? 3000) / 1000));
+      setExitSeconds(secs);
+      setExitRestored(undefined);
+      setExitStage("checking");
+      setExiting(true);
+      if (countdown !== undefined) window.clearInterval(countdown);
+      countdown = window.setInterval(() => {
+        setExitSeconds((prev) => (prev > 1 ? prev - 1 : 0));
+      }, 1000);
+    })
+      .then((fn) => unlisteners.push(fn))
+      .catch((error: unknown) => {
+        // `listen` is a `plugin:event|listen` call: a missing `core:event:default` makes it reject and the
+        // handler above never runs. That silent rejection is what once hid the whole exit overlay, so it gets
+        // said out loud rather than swallowed.
+        console.error("listen(app-exiting) failed:", ipc.errorText(error));
+      });
+    void listen<{ stage?: string; restoredEndpoint: string | null }>("app-exiting-status", (event) => {
+      const stage = event.payload?.stage;
+      if (stage) setExitStage(stage as typeof exitStage);
+      if (stage === "done" || !stage) setExitRestored(event.payload?.restoredEndpoint ?? null);
+    }).then((fn) => unlisteners.push(fn));
     return () => {
-      unlisten?.();
+      if (countdown !== undefined) window.clearInterval(countdown);
+      for (const fn of unlisteners) fn();
     };
   }, [t]);
 
-  const refreshProbe = useCallback(async (force: boolean) => {
-    setProbing(true);
+  /** H2 核心管理: drop a core-switch request; the service owns heal/spawn/verify and automatic rollback. */
+  const onSwitchCore = useCallback(async (target: "mihomo" | "clash-rs") => {
+    setCoreBusy(true);
     try {
-      setProbe(await ipc.probeExitIps(force));
-      setProbeError("");
+      await ipc.requestCoreSwitch(target);
+      setEpoch((value) => value + 1);
+      await new Promise((resolve) => window.setTimeout(resolve, 6000));
+      const after = await ipc.readSnapshot();
+      setEpoch((value) => value + 1);
+      const notice = after.status.lastError;
+      setFeedback(
+        notice
+          ? { tone: "warn", text: notice }
+          : { tone: "ok", text: `${t("zone.core.switch")}: ${target}` },
+      );
     } catch (err) {
-      // The call itself failed: there is no partial answer to show, so both cards say unreachable with this reason.
-      setProbe(null);
-      setProbeError(ipc.errorText(err));
       setFeedback({ tone: "bad", text: ipc.errorText(err) });
     } finally {
-      setProbing(false);
+      setCoreBusy(false);
+    }
+  }, [t]);
+
+  /** G5 "立即检查": ask the service for a fresh report; the audit block in status.json stays the truth. */
+  const onCheckNow = useCallback(async () => {
+    setCheckBusy(true);
+    try {
+      await ipc.requestAudit();
+      setEpoch((value) => value + 1);
+    } catch (err) {
+      setFeedback({ tone: "bad", text: ipc.errorText(err) });
+    } finally {
+      setCheckBusy(false);
     }
   }, []);
 
-  // One probe on open, without force: a cached answer is reused and failures are not retried for 30 min.
+  /**
+   * v6.0.3 — one place that drops a takeover/release request *and* raises the stage band.
+   *
+   * The band is not decoration: it is opened the moment the intent leaves the window and stays until the
+   * service's own phase says the run is over. `stageSawEntering` is what tells a real failure apart from the
+   * stale `verify` an earlier run left on a standby machine.
+   */
+  const stageSawEntering = useRef(false);
+  const requestStageTakeover = useCallback(async (intent: "takeover" | "release") => {
+    setStageIntent(intent);
+    stageSawEntering.current = false;
+    setTakeoverBusyState(true);
+    try {
+      await ipc.requestTakeover(intent);
+      setEpoch((value) => value + 1);
+      window.setTimeout(() => setEpoch((value) => value + 1), 3000);
+    } catch (err) {
+      setFeedback({ tone: "bad", text: ipc.errorText(err) });
+      setStageIntent("");
+    } finally {
+      setTakeoverBusyState(false);
+    }
+  }, []);
+
+  /**
+   * K1/K2: one deliberate takeover or release intent; the service owns the whole state machine.
+   *
+   * 6.0.3: a takeover on a machine where another TUN holds the route cannot verify until that TUN is gone, so
+   * the consent for removing it is asked here — in the flow the operator is already in — instead of pointing
+   * at the bottom of another page.
+   */
+  const onTakeover = useCallback(
+    (intent: "takeover" | "release") => {
+      const kill = snapshot?.status.audit?.kill;
+      if (intent === "takeover" && kill?.state === "offered" && kill.device) {
+        setKillConsent(true);
+        return;
+      }
+      void requestStageTakeover(intent);
+    },
+    [requestStageTakeover, snapshot],
+  );
+
+  /**
+   * v6.1.2 — after an approval the service consumes it on its next heartbeat, and that heartbeat can land
+   * before or after any fixed timer. One 3.2 s timer used to land early now and then: the takeover request
+   * met the still-open gate, the service stayed in 待机, and the operator had to click 接管流量 a second
+   * time. So watch the snapshot instead: refresh it every second, and the moment the gate has cleared and
+   * the service is still 待机, send the takeover once; stop as soon as the phase says entering / taken-over
+   * (or after 30 s, which leaves the reason on screen as before).
+   */
+  const killDriveToken = useRef(0);
+  const driveTakeoverAfterKill = useCallback(async () => {
+    const token = ++killDriveToken.current;
+    const startedAt = Date.now();
+    let lastSentAt = 0;
+    while (killDriveToken.current === token && Date.now() - startedAt < 30000) {
+      await new Promise((resolve) => window.setTimeout(resolve, 1000));
+      if (killDriveToken.current !== token) return;
+      let snap: Awaited<ReturnType<typeof ipc.readSnapshot>>;
+      try {
+        snap = await ipc.readSnapshot();
+      } catch {
+        continue;
+      }
+      setEpoch((value) => value + 1);
+      const phase = snap.status.takeover?.phase ?? "";
+      if (phase === "entering" || phase === "taken-over") return;
+      const gate = snap.status.audit?.kill?.state ?? "";
+      const gateClear = gate !== "offered" && gate !== "executing";
+      if (phase === "standby" && gateClear && Date.now() - lastSentAt > 6000) {
+        lastSentAt = Date.now();
+        void requestStageTakeover("takeover");
+      }
+    }
+  }, [requestStageTakeover]);
+
+  /** The consent the band asks for: remove the offered device, then start the takeover this click wanted. */
+  const approveKillAndTakeOver = useCallback(async () => {
+    const kill = snapshot?.status.audit?.kill;
+    if (!kill?.device) return;
+    setKillConsentBusy(true);
+    try {
+      await ipc.requestKill("approved", kill.device, kill.deviceName);
+      setKillConsent(false);
+      setEpoch((value) => value + 1);
+      void driveTakeoverAfterKill();
+    } catch (err) {
+      setFeedback({ tone: "bad", text: ipc.errorText(err) });
+    } finally {
+      setKillConsentBusy(false);
+    }
+  }, [driveTakeoverAfterKill, snapshot]);
+
+  /**
+   * v5.1 — the release the 30 s window fires when nobody confirmed.
+   *
+   * Deliberately the same request the 释放接管 button sends: the service owns terminate + adapter removal +
+   * DNS flush + proxy restore, so an automatic release is not a second, thinner path.
+   */
+  const onConfirmTimeout = useCallback(async () => {
+    setTakeoverBusyState(true);
+    try {
+      await ipc.requestTakeover("release");
+      setFeedback({ tone: "warn", text: t("confirm.expired") });
+      setEpoch((value) => value + 1);
+      window.setTimeout(() => setEpoch((value) => value + 1), 3000);
+    } catch (err) {
+      setFeedback({ tone: "bad", text: ipc.errorText(err) });
+    } finally {
+      setTakeoverBusyState(false);
+    }
+  }, [t]);
+
+  const onKeepTakeover = useCallback(() => {
+    setConfirmWindow(null);
+    setFeedback({ tone: "ok", text: t("confirm.kept") });
+  }, [t]);
+
+  const onReleaseTakeover = useCallback(() => {
+    // Clearing first is the symmetry rule: the timer must not fire on top of a release the user just asked for.
+    setConfirmWindow(null);
+    void onTakeover("release");
+  }, [onTakeover]);
+
+  // Arm on the transition only. A window that opens on an already-taken-over machine must never start a
+  // countdown nobody asked for, and leaving `taken-over` (hand release, tray Quit) cancels whatever is open.
+  const phaseNow = snapshot?.status.takeover?.phase ?? "";
+  // 6.0.3: `entering`/`releasing` observed at least once is what makes a fall back to standby a real failure
+  // rather than the stale verify an earlier run left behind on an idle machine.
   useEffect(() => {
-    const timer = window.setTimeout(() => void refreshProbe(false), 700);
-    return () => window.clearTimeout(timer);
-  }, [refreshProbe]);
+    if (phaseNow === "entering" || phaseNow === "releasing") stageSawEntering.current = true;
+  }, [phaseNow]);
+  useEffect(() => {
+    if (takeoverJustLanded(phaseSeen.current, phaseNow)) {
+      const at = Date.now();
+      setConfirmNow(at);
+      setConfirmWindow(beginConfirm(at));
+    } else if (phaseNow !== "taken-over") {
+      setConfirmWindow(null);
+    }
+    phaseSeen.current = phaseNow;
+  }, [phaseNow]);
+
+  useEffect(() => {
+    if (!confirmWindow || confirmWindow.kept) return;
+    const timer = window.setInterval(() => setConfirmNow(Date.now()), 500);
+    return () => window.clearInterval(timer);
+  }, [confirmWindow]);
+
+  const confirmState = confirmWindow ? confirmVerdict(confirmWindow, phaseNow, confirmNow) : null;
+
+  // Fire exactly once: the window is cleared before the request goes out, so the next render cannot re-fire.
+  useEffect(() => {
+    if (confirmState !== "expired") return;
+    setConfirmWindow(null);
+    void onConfirmTimeout();
+  }, [confirmState, onConfirmTimeout]);
+
+  /** L: one repair card, one action, one re-check — never a "fix everything" switch (L5). */
+  const onRepairAction = useCallback(async (action: RepairAction) => {
+    if (action === "open-relay") {
+      setZone("repair");
+      setRepairTab("relay");
+      return;
+    }
+    // 6.0.3: a v6 leak on a v4-only tunnel has no in-app fix, so the card opens Windows' adapter list — the
+    // one place where TCP/IPv6 is actually switched off. No request is sent, nothing on the machine changes.
+    if (action === "ipv6-guide") {
+      try {
+        await openAdapterSettings();
+      } catch (err) {
+        setFeedback({ tone: "bad", text: ipc.errorText(err) });
+      }
+      return;
+    }
+    try {
+      if (action === "takeover") {
+        onTakeover("takeover");
+      } else if (action === "patch:j4.1" || action === "patch:j4.3") {
+        await ipc.requestPatch(action.slice("patch:".length));
+        setFeedback({ tone: "ok", text: `${action.slice("patch:".length)} · ${t("zone.relay.after")}` });
+      } else if (action === "compat") {
+        if (!config) return;
+        await ipc.saveSettings({
+          preset: config.rulesPreset,
+          proxyMode: config.proxyMode,
+          ipv6: config.ipv6,
+          disableIpv6OnTun: config.disableIpv6OnTun,
+          hotspotCompat: config.hotspotCompat,
+          hotspotProxyPort: config.hotspotProxyPort,
+          autoClearResidualProxy: config.autoClearResidualProxy,
+          logRotateMb: config.logRotateMb,
+          logKeep: config.logKeep,
+          agentCompat: true,
+          agentCompatDomains: config.agentCompatDomains,
+          autoPatch: config.autoPatch,
+          auditEnabled: config.auditEnabled,
+          auditMaxAgeS: config.auditMaxAgeS,
+          auditDebounceS: config.auditDebounceS,
+        });
+        await ipc.flushDnsCache();
+        await ipc.requestAudit();
+        setFeedback({ tone: "ok", text: t("zone.settings.recheckNotice") });
+      } else if (action === "audit") {
+        await ipc.requestAudit();
+      }
+      setEpoch((value) => value + 1);
+      window.setTimeout(() => setEpoch((value) => value + 1), 6000);
+    } catch (err) {
+      setFeedback({ tone: "bad", text: ipc.errorText(err) });
+    }
+  }, [config, onTakeover, t]);
 
   const runWrite = async (
     tag: string,
@@ -233,7 +530,6 @@ export default function App() {
             );
             setFeedback(feedbackOf(report, t));
             setEpoch((value) => value + 1);
-            await refreshProbe(true);
           } catch (err) {
             setFeedback({ tone: "bad", text: ipc.errorText(err) });
             setEpoch((value) => value + 1);
@@ -251,31 +547,12 @@ export default function App() {
 
   // Switching a preset now re-renders the rules and hot-reloads the core, so it drops live connections for
   // a moment: the dialog says so before anything is written.
-  //
-  // Both address cards are emptied the instant the switch starts, and both are re-probed once the read-back
-  // has confirmed the new rules. Leaving the previous preset's exit IP on screen next to a button that says
-  // global is the "empty button" illusion the user reported: the number was real, it just belonged to the old mode.
   const onSetPreset = (preset: string) =>
     setConfirm({
       title: t("app.switchTitle", { preset: presetLabel(preset, t) }),
       detail: t("app.switchDetail"),
       confirmLabel: t("app.switch"),
-      run: () => {
-        setProbe(null);
-        setProbeError("");
-        setProbing(true);
-        void runWrite(
-          "preset",
-          () => ipc.setPreset(preset),
-          () => void refreshProbe(true),
-          // The switch failed, so there is nothing to probe: stop the spinner and keep the write error on the
-          // feedback bar only. Do not feed it into the IP tiles as a probe failure.
-          () => {
-            setProbing(false);
-            setProbeError("");
-          },
-        );
-      },
+      run: () => void runWrite("preset", () => ipc.setPreset(preset)),
     });
 
   const onSaveRules = async (rules: ipc.RuleDto[]) => {
@@ -365,7 +642,6 @@ export default function App() {
     try {
       const answer = await ipc.startService();
       setEpoch((value) => value + 1);
-      await refreshProbe(true);
       setFeedback(
         answer === "running"
           ? { tone: "ok", text: t("ov.serviceRunning") }
@@ -392,15 +668,91 @@ export default function App() {
   }, [feedback]);
 
   const version = snapshot?.version ?? null;
-  const navLabels = Object.fromEntries(NAV_ITEMS.map((item) => [item.id, t(item.label)])) as Record<
-    ViewId,
-    string
-  >;
+  // v6.0 B3: the title-bar orb reports the machine, not the page: mint = carried, rose = conflict/leak,
+  // grey = standby. It reads the same status.json the overview does, so the two can never disagree.
+  const orbZone = statusZoneState(snapshot?.status ?? null);
+  // 6.1.0: a guarded takeover blocks the public IPv6 path itself, so the single `p2` row it explains must not
+  // keep the orb rose while the overview already says 安全接管中 — one machine, one colour.
+  const orbGuarded = guardCoversLeaks(snapshot?.status ?? null);
+  const orbTone: "safe" | "bad" | "idle" = orbGuarded
+    ? "safe"
+    : orbZone.key === "leak" || orbZone.key === "down"
+      ? "bad"
+      : snapshot?.status?.takeover?.phase === "taken-over"
+        ? "safe"
+        : orbZone.key === "safe"
+          ? "safe"
+          : "idle";
+  const orbBusy =
+    takeoverBusyState || switchBusy || checkBusy || busyAction !== "" || exitStage === "releasing";
+
   const subtitle = snapshot?.status.time
     ? formatStamp(snapshot.status.time)
     : snapshotError
       ? t("app.ipcUnavailable")
       : "";
+
+  /**
+   * The one full-width stage band under the zone nav. Only long, user-initiated jobs raise it, and each job
+   * says where it is working ("DoH · 竞争 TUN · SMHNR") instead of leaving a bare spinner on screen.
+   *
+   * 6.0.3: a takeover has its own band and it outranks the others — it is the one job that changes who owns
+   * the network, and it used to be a single grey line of text waiting on `verify`.
+   */
+  const stagePhaseNow = snapshot?.status.takeover?.phase ?? "";
+  const stageFailed = stageIntent === "takeover" && stageSawEntering.current && stagePhaseNow === "standby";
+  const stageLanded =
+    (stageIntent === "takeover" && stagePhaseNow === "taken-over") ||
+    (stageIntent === "release" && stagePhaseNow === "standby");
+
+  // A landed run says "完成" for a moment, a failed one keeps its reason on screen long enough to read.
+  useEffect(() => {
+    if (!stageLanded && !stageFailed) return;
+    const timer = window.setTimeout(() => setStageIntent(""), stageFailed ? 12000 : 2600);
+    return () => window.clearTimeout(timer);
+  }, [stageLanded, stageFailed]);
+
+  // A request the service never answers must not leave a moving bar on screen for ever: the band gives up
+  // after 45 s and the reason, if there is one, is in the snapshot line next to the control.
+  useEffect(() => {
+    if (!stageIntent) return;
+    const timer = window.setTimeout(() => setStageIntent(""), 45000);
+    return () => window.clearTimeout(timer);
+  }, [stageIntent]);
+
+  const takeoverStageLine: { title: string; detail: string; tone: BarTone } | null = (() => {
+    if (!stageIntent) return null;
+    const key = stageFailed ? "failed" : takeoverStageKey(snapshot?.status ?? null, stageIntent);
+    if (key === "done")
+      return {
+        title: stageIntent === "release" ? t("stage.takeoverStep.released") : t("stage.takeoverStep.done"),
+        detail: "",
+        tone: "mint",
+      };
+    if (key === "failed") {
+      const reason = snapshot?.status.takeover?.reason || snapshot?.status.takeover?.verify || "—";
+      return { title: t("stage.takeoverStep.failed", { reason }), detail: "", tone: "rose" };
+    }
+    if (key === "kill") return { title: t("stage.takeoverStep.kill"), detail: t("stage.takeoverDetail"), tone: "clay" };
+    if (key === "verify") return { title: t("stage.takeoverStep.verify"), detail: t("stage.takeoverDetail"), tone: "mint" };
+    return {
+      title: stageIntent === "release" ? t("stage.takeoverStep.release") : t("stage.takeoverStep.start"),
+      detail: t(stageIntent === "release" ? "stage.releaseDetail" : "stage.takeoverDetail"),
+      tone: "default",
+    };
+  })();
+
+  const stageLine: { title: string; detail: string; tone: BarTone } | null =
+    takeoverStageLine ??
+    (checkBusy
+      ? { title: t("stage.check"), detail: t("stage.checkDetail"), tone: "mint" }
+      : busyAction === "reload" || busyAction === "rules" || busyAction === "preset"
+        ? { title: t("stage.rules"), detail: t("stage.rulesDetail"), tone: "default" }
+        : busyAction === "compat"
+          ? { title: t("stage.compat"), detail: t("stage.compatDetail"), tone: "default" }
+          : null);
+
+  const killOffer = snapshot?.status.audit?.kill ?? null;
 
   const actions = {
     feedback,
@@ -423,81 +775,182 @@ export default function App() {
   return (
     <div className="relative flex h-screen w-screen select-none flex-col overflow-hidden bg-sheet text-ink">
       <AmbientCanvas />
-      <div className="ambient-glow" aria-hidden>
-        <i></i>
-        <i></i>
-        <i></i>
-      </div>
       <div className="relative z-[1] shrink-0">
-        <TitleBar subtitle={subtitle} version={version} />
-        <TopNav active={view} onSelect={setView} labels={navLabels} />
+        <TitleBar subtitle={subtitle} version={version} orbTone={orbTone} orbBusy={orbBusy} />
       </div>
+      <ZoneNav active={zone} onSelect={setZone} />
+      {stageLine ? (
+        <div className="mx-auto w-full max-w-[1120px] shrink-0 px-4 pb-3">
+          <ProgressStage title={stageLine.title} detail={stageLine.detail} tone={stageLine.tone} />
+        </div>
+      ) : null}
       {confirm ? (
         <ConfirmDialog request={confirm} busy={switchBusy} onCancel={() => setConfirm(null)} />
       ) : null}
+      {/* 6.0.3: the strong-kill consent the takeover needs, asked where the operator already is. */}
+      {killConsent && killOffer ? (
+        <ConfirmDialog
+          busy={killConsentBusy}
+          onCancel={() => setKillConsent(false)}
+          request={{
+            title: t("kill.confirmTitle", { name: killOffer.deviceName }),
+            detail: t("kill.confirmDetail"),
+            confirmLabel: t("kill.confirmRun"),
+            busyLabel: t("ck.killRunning"),
+            holdOpen: true,
+            run: () => void approveKillAndTakeOver(),
+          }}
+        />
+      ) : null}
+      {confirmWindow && confirmState === "running" ? (
+        <TakeoverConfirmBar
+          window={confirmWindow}
+          now={confirmNow}
+          busy={takeoverBusyState}
+          onKeep={onKeepTakeover}
+          onRelease={onReleaseTakeover}
+        />
+      ) : null}
       <main className="relative z-[1] min-h-0 flex-1 overflow-y-auto">
-        <div className="px-9 py-7">
-            {view === "overview" ? (
-              <Overview
-                snapshot={snapshot}
-                adapters={adapters}
-                config={config}
+        <div className="mx-auto w-full max-w-[1120px] px-4 pb-11 pt-[18px]">
+          <div key={zone} className="atlas-view-enter">
+            {zone === "overview" ? (
+              <>
+                {/* 统一动作反馈：总览顶部一条，任何写操作的结论都落在同一处。 */}
+                <div className="mb-3">
+                  <FeedbackBar feedback={feedback} onDismiss={() => setFeedback(null)} />
+                </div>
+                <StatusOverview
+                  snapshot={snapshot}
+                  adapters={adapters}
+                  config={config}
+                  connections={connections}
+                  onCheckNow={() => void onCheckNow()}
+                  checking={checkBusy}
+                  onOpenChecklist={() => {
+                    setZone("repair");
+                    setRepairTab("checklist");
+                  }}
+                  checks={checks ?? []}
+                  onOpenLink={() => setZone("link")}
+                  onRepairAction={(action) => void onRepairAction(action)}
+                  onTakeover={(intent) => void onTakeover(intent)}
+                  takeoverBusy={takeoverBusyState}
+                />
+              </>
+            ) : null}
+
+            {zone === "link" ? (
+              <LinkZone
                 connections={connections}
                 connectionsError={connectionsError}
-                probe={probe}
-                probing={probing}
-                probeError={probeError}
-                onRefreshProbe={() => void refreshProbe(true)}
-                onRecovery={onRecovery}
-                recoveryNote={recoveryNote}
-                actions={actions}
-              />
-            ) : null}
-            {view === "upstream" ? (
-              <Upstream
-                config={config}
-                listeners={listeners ?? []}
-                snapshot={snapshot}
-                listenerError={listenersError}
-                reloadSignal={epoch}
-                actions={actions}
-              />
-            ) : null}
-            {view === "connections" ? (
-              <Connections
-                data={connections}
-                error={connectionsError}
                 snapshot={snapshot}
                 onFeedback={setFeedback}
                 onRefresh={() => setEpoch((value) => value + 1)}
-                onOpenChecks={() => setView("checks")}
+                onOpenChecks={() => {
+                  setZone("repair");
+                  setRepairTab("checks");
+                }}
+                rulesReport={feedback}
+                onSaveRules={onSaveRules}
+                rulesBusy={busyAction === "rules"}
+                tab={linkTab}
+                onTab={setLinkTab}
               />
             ) : null}
-            {view === "rules" ? (
-              <Rules report={feedback} onSave={onSaveRules} busy={busyAction === "rules"} />
-            ) : null}
-            {view === "quality" ? <Quality data={quality} error={qualityError} /> : null}
-            {view === "adapters" ? <Adapters data={adapters} error={adaptersError} /> : null}
-            {view === "checks" ? (
-              <Checks
-                checks={checks ?? []}
-                checksError={checksError}
+
+            {zone === "repair" ? (
+              <RepairZone
+                tab={repairTab}
+                onTab={setRepairTab}
                 snapshot={snapshot}
                 config={config}
-                onExport={() => void onExport()}
-                exporting={exporting}
-                diag={diag}
-                diagError={diagError}
-                onOpenRoot={onOpenRoot}
-                onOpenSettings={() => setView("settings")}
+                checks={checks ?? []}
+                checksError={checksError}
+                onRepairAction={(action) => void onRepairAction(action)}
+                onRecheck={() => void onCheckNow()}
+                onRetry={() => setEpoch((value) => value + 1)}
+                busy={takeoverBusyState || checkBusy}
+                onFeedback={setFeedback}
+                onTakeover={(intent) => void onTakeover(intent)}
+                takeoverBusy={takeoverBusyState}
+                onOpenSettings={() => {
+                  setZone("system");
+                  setSystemTab("basics");
+                }}
                 onRetryRecovery={() => void onRecovery()}
                 recovering={recovering}
                 recoveryNote={recoveryNote}
               />
             ) : null}
-            {view === "settings" ? <Settings config={config} actions={actions} /> : null}
+
+            {zone === "system" ? (
+              <SystemZone
+                config={config}
+                settingsActions={actions}
+                systemTab={systemTab}
+                onSystemTab={setSystemTab}
+                listeners={listeners ?? []}
+                listenersError={listenersError}
+                snapshot={snapshot}
+                reloadSignal={epoch}
+                upstreamActions={{
+                  feedback,
+                  busy: busyAction,
+                  ready,
+                  onSaveUpstream,
+                  onSwitchUpstream,
+                  switching: switchBusy,
+                  onDismissFeedback: () => setFeedback(null),
+                }}
+                adapters={adapters}
+                adaptersError={adaptersError}
+                coreInfo={coreInfo}
+                onSwitchCore={(target) => void onSwitchCore(target)}
+                coreBusy={coreBusy}
+                quality={quality}
+                qualityError={qualityError}
+                onExport={() => void onExport()}
+                exporting={exporting}
+                diag={diag}
+                diagError={diagError}
+                onOpenRoot={onOpenRoot}
+              />
+            ) : null}
           </div>
-        </main>
+        </div>
+      </main>
+      {exiting ? (
+        <div
+          // `bg-sheet/90` compiled to nothing — `sheet` is a bare `var(--bg)`, so Tailwind cannot apply an
+          // opacity to it and silently drops the utility. A quit needs a backdrop that cannot disappear, so
+          // the dark wash is an explicit colour and the card sits on top of it.
+          className="fixed inset-0 z-[999] flex items-center justify-center"
+          style={{ backgroundColor: "rgba(12, 12, 14, 0.62)" }}
+          role="status"
+          aria-live="polite"
+        >
+          <ProgressStage
+            boxed
+            title={t("exit.title")}
+            detail={
+              exitStage === "releasing"
+                ? t("exit.releasing")
+                : exitStage === "released"
+                  ? t("exit.released")
+                  : exitStage === "release-timeout"
+                    ? t("exit.releaseTimeout")
+                    : exitStage === "done"
+                      ? exitRestored
+                        ? t("exit.doneRestored", { endpoint: exitRestored })
+                        : t("exit.done")
+                      : t("exit.checking")
+            }
+            note={t("exit.countdown", { s: exitSeconds })}
+            tone={exitStage === "release-timeout" ? "rose" : "mint"}
+          />
+        </div>
+      ) : null}
     </div>
   );
 }

@@ -4,17 +4,20 @@ Local egress governance layer for Windows. It turns any local SOCKS5/HTTP proxy 
 
 LocalEgress is **not** a proxy client: it does not provide nodes, subscriptions, or protocols. It sits between your existing local proxy app and Windows.
 
-Version **2.3.2** — Rust + Tauri v2 rewrite of the legacy C# 1.1.7 client (archived on the `legacy-csharp` branch).
-
-2.3.2 adds j4.8, the strong-kill: when another product's TUN is what holds a P2/P5 leak, the window offers to
-remove **that device node** — only after the operator nods, never a process, never on a timer — then takes over
-and re-checks per item. It is not p2's cure: on a v4-only tunnel the card says so before the click.
-(`docs/雷霆检查-2.3.2-强杀对面TUN.md`; what is still unverified: `docs/雷霆检查-2.3.2-未测试清单.md`.)
+Version **5.0.0** — Rust + Tauri v2 rewrite of the legacy C# 1.1.7 client (archived on the `legacy-csharp` branch).
 
 2.3.1 is the first real-machine follow-up: the IPv6 / key-site-region / AI-domain probes measure again behind
 HTTPS (T1), standby no longer paints the old check table red and its recovery entry now *is* the audit's patch
 chain (T2), and a WebRTC leak that has been seen before is labelled with its first sighting instead of reading
-as news (T3).
+as news (T3). Merge and tags stay frozen until the T-package review and the six-step run pass.
+
+5.0.0 closes the state-governance line: one TUN device name per running core, an honest first reading at the
+moment of takeover, a readable sample clock, routing rules reachable and reloadable inside the five zones, and
+the exit-IP probe reported as a claim without a planted placeholder. **IP-leak wording (scheme B)**: in standby
+the audit only *tells* you what it measured and never touches the traffic path; after takeover the same probes
+measure again and the window reports what they actually read. Neither the window, this file nor the release
+notes claims that every leak family is cured — a probe left `untested` stays `untested`, and a leak that survives
+is reported as surviving with its first-sighting time.
 
 ## Highlights
 
@@ -49,7 +52,7 @@ powershell -ExecutionPolicy Bypass -File scripts\package.ps1
 
 `npm run build` runs `tsc --noEmit` and then `vite build`. The GUI embeds `ui\dist` at compile time, so changing the front end means rebuilding the GUI crate as well.
 
-`scripts\package.ps1` takes `-Version` (default `2.2.3`, the workspace version), renames the three binaries to `LocalEgress.exe`, `LocalEgress.Service.exe` and `LocalEgress.Gui.exe` — Cargo does not allow dots in binary names — and writes them, together with `VERSION` and `SHA256SUMS.txt`, into `dist\release-<version>`.
+`scripts\package.ps1` takes `-Version` (default `2.2.3`, the workspace version), renames the three binaries to `LocalEgress.exe`, `LocalEgress.Service.exe` and `LocalEgress.Gui.exe` — Cargo does not allow dots in binary names — and writes them, together with `VERSION` and `SHA256SUMS.txt`, into `dist\release-<version>`. Since the B plan the release also carries `clash-rs\` — the fork core `LocalEgress-Engine.exe`, the untouched A-plan binary `clash-rs-orig.exe` (level-2 rollback), `wintun.dll` and `LICENSE` — copied from `bin\clash-rs\`; their hashes appear in `SHA256SUMS.txt` as `clash-rs/<name>`.
 
 ### Switch to the New Build
 
@@ -61,7 +64,7 @@ powershell -File scripts\cutover.ps1 -Apply       # cut over (backs up first)
 powershell -File scripts\cutover.ps1 -Rollback    # roll back to the backup
 ```
 
-The install root defaults to `%ProgramData%\LocalEgress`; `-InstallRoot` points it elsewhere, `-Release` selects the version directory to install, `-Backup` names an existing backup and `-KeepVersion` leaves the previous version in place. After a cutover you can verify the installed files against `SHA256SUMS.txt` instead of rebuilding.
+The install root defaults to `%ProgramData%\LocalEgress`; `-InstallRoot` points it elsewhere, `-Release` selects the version directory to install, `-Backup` names an existing backup and `-KeepVersion` leaves the previous version in place. For a B-plan release the script also installs `clash-rs\` to `<InstallRoot>\bin\clash-rs\`, saves whatever was in that folder to `backup\clash-rs\` and restores it on `-Rollback`; an A-plan release without the subfolder leaves `bin\clash-rs` untouched. After a cutover you can verify the installed files against `SHA256SUMS.txt` instead of rebuilding.
 
 The full lifecycle (start, takeover, stop, recover) can also be exercised without touching the installed copy: point `LOCALEGRESS_ROOT` at a scratch directory and run the service in the foreground with `--console`. That registers no service and writes nothing outside that directory; `--run-for <seconds>` bounds the run.
 

@@ -87,18 +87,35 @@ impl AppPaths {
         self.data_dir().join("known-leaks.json")
     }
 
-    /// j4.8: the window's answer to a strong-kill offer (`approved` | `rejected` | `restore`). Consumed once.
+    /// j4.8: the window's answer to a strong-kill offer (`approved` | `rejected` | `restore` | `reoffer`).
+    /// Consumed once.
     pub fn kill_request_file(&self) -> PathBuf {
         self.data_dir().join("kill-request.json")
     }
 
     /// j4.8: the executed kills, kept for K6's per-device hourly cap and the post-execution cooldown.
+    /// K: one-shot takeover/release request written by the GUI (`data/takeover-request.json`).
+    pub fn takeover_request_file(&self) -> PathBuf {
+        self.data_dir().join("takeover-request.json")
+    }
+
+    /// K5: persisted takeover intent, restored on service restart (`data/takeover-intent.json`).
+    pub fn takeover_intent_file(&self) -> PathBuf {
+        self.data_dir().join("takeover-intent.json")
+    }
+
     pub fn kill_state_file(&self) -> PathBuf {
         self.data_dir().join("kill-state.json")
     }
 
     pub fn proxy_backup_file(&self) -> PathBuf {
         self.data_dir().join("proxy-backup.json")
+    }
+
+    /// v5.1: the prior state of `DisableSmartNameResolution`, written before a takeover suppresses SMHNR and
+    /// consumed by the symmetric restore on release / stop.
+    pub fn smhnr_backup_file(&self) -> PathBuf {
+        self.data_dir().join("smhnr-backup.json")
     }
 
     pub fn controller_file(&self) -> PathBuf {
@@ -114,6 +131,24 @@ impl AppPaths {
 
     pub fn generated_config(&self) -> PathBuf {
         self.root.join("bin").join("mihomo").join("config.generated.yaml")
+    }
+
+    /// The core-switch request written by the GUI (or by hand for the verification package).
+    /// Consumed exactly once by the service, which owns stop/heal/start/verify/rollback.
+    pub fn core_switch_request_file(&self) -> PathBuf {
+        self.data_dir().join("core-switch-request.json")
+    }
+
+    pub fn core_dir(&self, kind: crate::config::CoreKind) -> PathBuf {
+        match kind {
+            crate::config::CoreKind::Mihomo => self.root.join("bin").join("mihomo"),
+            crate::config::CoreKind::ClashRs => self.root.join("bin").join("clash-rs"),
+        }
+    }
+
+    /// The config file a given core actually starts with.
+    pub fn generated_config_for(&self, kind: crate::config::CoreKind) -> PathBuf {
+        self.core_dir(kind).join("config.generated.yaml")
     }
 
     pub fn bin_app_dir(&self) -> PathBuf {

@@ -7,10 +7,11 @@ import type {
   ConfigDto,
   ProbeId,
   ProbeResult,
+  LiveSample,
   StatusSnapshot,
   Verdict,
 } from "./ipc";
-import type { Translate } from "./i18n";
+import type { MessageKey, Translate } from "./i18n";
 
 export type Tone = "ok" | "warn" | "bad" | "idle";
 
@@ -150,6 +151,85 @@ export function webrtcLeakSentence(evidence: string, t: Translate): string {
   return t("audit.p5Note", { public: publicIp, exit });
 }
 
+/**
+ * G5 status overview: the five-state capsule is a *projection* of `status.audit`.
+ *
+ * Nothing here computes a verdict of its own: the audit's state word, its tier and its expiry flag are
+ * the only inputs. `gold` is true only for a finished seven-pass report (auditGold), so "金色只给真通过".
+ */
+export type ZoneState = "safe" | "partial" | "checking" | "leak" | "down" | "unknown";
+
+/**
+ * 6.1.0: the temporary public-IPv6 block is on because we are the ones carrying a v4-only tunnel.
+ *
+ * The service owns the word (`takeover.ipv6Guard`): `blocked` only after the firewall rule was really
+ * installed, `off` when the tunnel carries v6 itself. The window never infers it from "taken-over" — a
+ * takeover whose rule failed must not be described as blocked.
+ */
+export function publicV6Guarded(status: StatusSnapshot | null | undefined): boolean {
+  const takeover = status?.takeover;
+  if (!takeover) return false;
+  return takeover.ipv6Guard === "blocked" && takeover.phase === "taken-over";
+}
+
+/**
+ * 6.1.0: the one reading the block itself explains.
+ *
+ * A `p2` leak names a direct-IPv6 path. With the public space blocked that path cannot complete, so the
+ * hero must not keep offering "untick TCP/IPv6 on the adapter" for a fix we already applied — while the
+ * check table keeps the row and its own verdict. Only a lone `p2` is covered: a leak beside it
+ * (`p7`, `p3`, …) is somebody else's problem and stays visible.
+ */
+export function guardCoveredLeak(leakIds: string[], guarded: boolean): boolean {
+  return guarded && leakIds.length === 1 && leakIds[0] === "p2";
+}
+
+/**
+ * The same question asked of a whole snapshot, for the title-bar orb: the one `p2` leak a guarded takeover
+ * itself explains. Every other zone word (leak beside it, upstream down, checking) stays the orb's own.
+ */
+export function guardCoversLeaks(status: StatusSnapshot | null | undefined): boolean {
+  if (!publicV6Guarded(status)) return false;
+  const report = auditState(status)?.last ?? null;
+  const ids = auditRows(report)
+    .filter((row) => row.verdict === "leak")
+    .map((row) => row.id);
+  return guardCoveredLeak(ids, true);
+}
+
+export function statusZoneState(status: StatusSnapshot | null | undefined): {
+  key: ZoneState;
+  tone: Tone;
+  gold: boolean;
+} {
+  const audit = auditState(status);
+  if (!audit) return { key: "unknown", tone: "idle", gold: false };
+  switch (audit.state) {
+    case "checking":
+      return { key: "checking", tone: "idle", gold: false };
+    case "patching":
+      return { key: "checking", tone: "warn", gold: false };
+    case "leak-found":
+      return { key: "leak", tone: "bad", gold: false };
+    case "upstream-down":
+      return { key: "down", tone: "bad", gold: false };
+    case "passed":
+      if (audit.expired) return { key: "partial", tone: "warn", gold: false };
+      return audit.last?.tier === "passed"
+        ? { key: "safe", tone: "ok", gold: true }
+        : { key: "partial", tone: "warn", gold: false };
+    default:
+      return { key: "unknown", tone: "idle", gold: false };
+  }
+}
+
+/** The overview's one sentence: the audit's own sentence when it is active, else the service headline. */
+export function zoneConclusion(status: StatusSnapshot | null | undefined, t: Translate): { tone: Tone; text: string } {
+  const auditSentenceText = auditSentence(status, t);
+  if (auditSentenceText) return auditSentenceText;
+  return headline({ present: status !== null && status !== undefined, status: status ?? ({} as StatusSnapshot) }, t, status?.upstream ? "upstream" : "direct");
+}
+
 /** The gold claim: a report that finished, had no untested probe and has not expired. */
 export function auditGold(status: StatusSnapshot | null | undefined): boolean {
   const audit = auditState(status);
@@ -240,6 +320,7 @@ export function auditTierText(report: AuditReport | null | undefined, t: Transla
     case "passed":
       return t("audit.tier.passed");
     case "passed-with-untested":
+      // G5: fixed wording "检查完成 · N 项未测" — the check finished, N probes were not measured.
       return t("audit.tier.passed-with-untested", { n: untested });
     case "leak-found":
       return t("audit.tier.leak-found", { n: leaks });
@@ -686,3 +767,283 @@ export function probeTone(state: string): Tone {
   return "idle";
 }
 
+/**
+ * I1: j4.8's result words, spelled out rather than interpolated — the i18n table is typed, so a literal key
+ * that does not exist is a compile error instead of a raw key on screen.
+ */
+export function killResultKey(result: string): MessageKey {
+  if (result === "ok") return "ck.killResult.ok";
+  if (result === "rolled-back") return "ck.killResult.rolled-back";
+  if (result === "rollback-failed") return "ck.killResult.rollback-failed";
+  if (result === "kill-failed") return "ck.killResult.kill-failed";
+  return "ck.killResult.refused";
+}
+
+/**
+ * I1: the gate's skip word → the sentence the operator reads. Every word the service can publish has its own
+ * entry (cooling / capped / silenced / foreign-no-default-route are the ones the card must never collapse into
+ * a generic "not offered"); an unknown word falls back to the "no foreign device" sentence.
+ */
+export function killSkipKey(reason: string): MessageKey {
+  if (reason === "no-leak") return "ck.killSkip.no-leak";
+  if (reason === "upstream-down") return "ck.killSkip.upstream-down";
+  if (reason === "patching") return "ck.killSkip.patching";
+  if (reason === "cooling") return "ck.killSkip.cooling";
+  if (reason === "capped") return "ck.killSkip.capped";
+  if (reason === "silenced") return "ck.killSkip.silenced";
+  if (reason === "restored") return "ck.killSkip.restored";
+  if (reason === "foreign-no-default-route") return "ck.killSkip.foreign-no-default-route";
+  return "ck.killSkip.no-foreign-device";
+}
+
+
+// ---- K / M: takeover state and real-data freshness (pure; the view computes no verdict) ----
+
+/** K1: one button, one source. `taken-over` (or `releasing`) offers release; everything else offers takeover. */
+export function takeoverIntent(status: StatusSnapshot | null | undefined): "takeover" | "release" {
+  const phase = status?.takeover?.phase ?? "standby";
+  return phase === "taken-over" || phase === "releasing" ? "release" : "takeover";
+}
+
+/** K2: a click while entering or releasing is refused; no second request can race the state machine. */
+export function takeoverBusy(status: StatusSnapshot | null | undefined): boolean {
+  const phase = status?.takeover?.phase ?? "";
+  return phase === "entering" || phase === "releasing";
+}
+
+/**
+ * v6.1.2 — a service reason is written for a log first and a person second. Before it reaches a pill on
+ * the overview card, drop what only a log needs: a Windows device-instance path (`SWD\WINTUN\{GUID}`), a
+ * bare GUID, an evidence-code list (`foreign-holder,route-holds-default`). The service side stopped
+ * emitting them in 6.1.2; this keeps an older service's status.json from stretching the card again.
+ */
+export function plainReasonText(reason: string): string {
+  let text = reason ?? "";
+  // An instance path followed by its separator: `SWD\WINTUN\{GUID} / ` or `… / 强杀申请待点头：…`
+  text = text.replace(/\b[A-Za-z0-9_]+\\[A-Za-z0-9_\\]*\{[^}]*\}\s*[/／·]\s*/g, "");
+  text = text.replace(/\b[A-Za-z0-9_]+\\[A-Za-z0-9_\\]*\{[^}]*\}/g, "");
+  // A bare GUID in braces.
+  text = text.replace(/\{?[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}?/g, "");
+  // A comma-separated list of lower-case evidence codes (`foreign-holder,route-holds-default`).
+  text = text.replace(/\s*[/／]\s*([a-z]+(?:-[a-z]+)+(?:\s*,\s*[a-z]+(?:-[a-z]+)+)+)/g, "");
+  // Whatever the removals left behind: doubled separators, stray trailing " / ".
+  text = text.replace(/\s*[/／]\s*[/／]\s*/g, " / ").replace(/\s*[/／]\s*$/, "").replace(/\s{2,}/g, " ");
+  return text.trim();
+}
+
+/** K5: intent says takeover while reality is standby — the window names the reason verbatim. */
+export function takeoverMismatchText(status: StatusSnapshot | null | undefined): string {
+  const takeover = status?.takeover;
+  if (!takeover || takeover.intent !== "takeover" || takeover.phase !== "standby") return "";
+  const reason = plainReasonText(takeover.reason || "").replace(/[。；;]+$/, "");
+  return `意图接管·实际待机：${reason || "原因未记录"}`;
+}
+
+/**
+ * v6.0.3 — which line the full-width stage band says while a takeover or a release runs.
+ *
+ * Pure projection of the service's own `takeover.steps` / `phase` / `verify`; the view never invents an
+ * order. Four steps, in the order the service actually walks them: clear what holds the route → start the
+ * tunnel → verify the exit and DNS → done. A run that ended back in `standby` without a verify `ok` is a
+ * failure, and the caller prints the service's own reason next to it.
+ */
+export function takeoverStageKey(
+  status: StatusSnapshot | null | undefined,
+  intent: "takeover" | "release",
+): "kill" | "start" | "verify" | "done" | "failed" {
+  const takeover = status?.takeover;
+  const phase = takeover?.phase ?? "standby";
+  if (intent === "release") return phase === "releasing" ? "start" : "done";
+  if (phase === "taken-over") return "done";
+  if (phase === "standby") {
+    const verify = takeover?.verify ?? "";
+    // An empty verify on a standby machine just means "nothing ran yet", not a failure.
+    return verify !== "" && verify !== "ok" ? "failed" : "start";
+  }
+  const steps = (takeover?.steps ?? []).join(" ");
+  if (/verify/i.test(steps)) return "verify";
+  if (/spawn|heal|core|tun/i.test(steps)) return "start";
+  return "kill";
+}
+
+/** M3: adapter + ifIndex, default-route ownership and a real verify `ok` must all agree. */
+export function takeoverEvidenceOk(status: StatusSnapshot | null | undefined): boolean {
+  const live = status?.live;
+  if (!live || status?.takeover?.phase !== "taken-over") return false;
+  return (
+    live.adapterName.length > 0 &&
+    live.adapterIfIndex > 0 &&
+    live.defaultRouteOwner.endsWith("· our tunnel") &&
+    live.verifyResult === "ok"
+  );
+}
+
+// ---- v5.1: the 30 s confirmation window that follows a takeover landing ----
+//
+// The window is the one thing that makes a takeover reversible by the person who just took the machine
+// over: a tunnel that lands and cannot be looked at is a tunnel that eats the network silently. The state
+// is tiny and pure so every sentence below is testable with a fake clock instead of a real 30-second wait.
+
+/** How long the banner waits for the user before it releases the takeover by itself. */
+export const TAKEOVER_CONFIRM_SECONDS = 30;
+
+export interface TakeoverConfirm {
+  /** `Date.now()` at the moment `taken-over` was first observed. */
+  since: number;
+  /** The user pressed 保留接管 — the window is spent and nothing will release on its own. */
+  kept: boolean;
+}
+
+export function beginConfirm(now: number): TakeoverConfirm {
+  return { since: now, kept: false };
+}
+
+/**
+ * True only on the poll where the phase **becomes** `taken-over`.
+ *
+ * An empty/absent previous phase is the first observation of a session: a machine that was already taken
+ * over before the window opened must never start a countdown nobody asked for, so that case is `false`.
+ */
+export function takeoverJustLanded(
+  previous: string | null | undefined,
+  next: string | null | undefined,
+): boolean {
+  if (previous === null || previous === undefined || previous === "") return false;
+  return (next ?? "") === "taken-over" && previous !== "taken-over";
+}
+
+/** Whole seconds left, never negative, never above the ceiling. */
+export function confirmRemaining(window: TakeoverConfirm, now: number): number {
+  const left = TAKEOVER_CONFIRM_SECONDS - Math.floor((now - window.since) / 1000);
+  return left > 0 ? Math.min(TAKEOVER_CONFIRM_SECONDS, left) : 0;
+}
+
+export type ConfirmVerdict = "running" | "kept" | "expired" | "cancelled";
+
+/**
+ * What the banner should do on this tick:
+ *
+ * - `kept`: the user owns the takeover; no timer is left running;
+ * - `cancelled`: the machine is no longer `taken-over` (a hand release, a tray Quit, or an enter that never
+ *   verified) — the auto-release must not fire on top of a release that already happened;
+ * - `expired`: thirty seconds passed with no confirmation. The caller fires **one** release and clears the
+ *   window, so the same verdict cannot release twice.
+ */
+export function confirmVerdict(
+  window: TakeoverConfirm,
+  phase: string | null | undefined,
+  now: number,
+): ConfirmVerdict {
+  if (window.kept) return "kept";
+  if ((phase ?? "") !== "taken-over") return "cancelled";
+  return confirmRemaining(window, now) === 0 ? "expired" : "running";
+}
+
+/**
+ * v5.1: the short next step under a check-table row that is not `ok`.
+ *
+ * The table used to state a fault and stop there ("检测到另一张 TUN 在抢" and nothing else), which is a dead
+ * end for anyone who does not already know which product owns the other tunnel. One sentence, one place to
+ * go. `""` means the row needs no advice: an `ok` row, or a leak row that already carries its repair card.
+ */
+export function checkNextStep(id: string, state: string, t: Translate): string {
+  if (state === "ok") return "";
+  switch (id) {
+    case "rival-tun":
+      return t("ck.next.rival");
+    case "service":
+      return t("ck.next.service");
+    case "controller":
+      return t("ck.next.controller");
+    case "core":
+      return t("ck.next.core");
+    case "tun":
+      return t("ck.next.tun");
+    case "agent-compat":
+      return t("ck.next.compat");
+    default:
+      return "";
+  }
+}
+
+/**
+ * v5.1: the same courtesy inside the audit table. A `foreign-fake-ip` leak is named as what it is (another
+ * tunnel's pool is resolving for us) because no Local-side switch can fix it; a plain `untested` row says
+ * how to get a reading instead of leaving a blank.
+ */
+export function probeNextStep(
+  id: ProbeId,
+  verdict: Verdict | null,
+  evidence: string,
+  t: Translate,
+): string {
+  if (!verdict || verdict === "pass") return "";
+  if (verdict === "leak") {
+    if (evidence.includes("reason=foreign-fake-ip")) return t("ck.next.foreignFake");
+    if (id === "p7") return t("ck.next.p7Leak");
+    return "";
+  }
+  if (verdict === "untested") return isSentinelProbe(id) ? "" : t("ck.next.untested");
+  return "";
+}
+
+
+/** Seconds since `HH:MM:SS` (or a full `YYYY-MM-DD HH:MM:SS` stamp) on the same machine clock. `NaN` when absent or unparsable. */
+function secondsSinceStamp(stamp: string, now: Date): number {
+  // The service writes `local_stamp()` = `YYYY-MM-DD HH:MM:SS`; older status files carry the bare clock time.
+  // Only the clock part is compared, so a freshly written stamp is never read as unparsable ("数据过期").
+  const clock = stamp.trim().includes(" ") ? stamp.trim().split(/\s+/).pop() ?? "" : stamp.trim();
+  const match = /^(\d{2}):(\d{2}):(\d{2})$/.exec(clock);
+  if (!match) return Number.NaN;
+  const at = Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]);
+  const current = now.getHours() * 3600 + now.getMinutes() * 60 + now.getSeconds();
+  let diff = current - at;
+  if (diff < -43200) diff += 86400; // midnight wrap
+  return diff;
+}
+
+export type LiveFreshness = "fresh" | "stale" | "unavailable";
+
+/** M2: no reading, or older than 5 s, never poses as fresh controller data. */
+export function liveFreshness(status: StatusSnapshot | null | undefined, now: Date = new Date()): LiveFreshness {
+  const live = status?.live;
+  if (!live || !live.ok || status?.takeover?.phase !== "taken-over" || !live.updatedAt) return "unavailable";
+  const age = secondsSinceStamp(live.updatedAt, now);
+  if (Number.isNaN(age) || age > 5) return "stale";
+  return "fresh";
+}
+
+/** M4: split the 60 s sample list at real gaps — a missing beat stays blank, never interpolated. */
+export function curveSegments(samples: LiveSample[], maxGapSeconds = 3): LiveSample[][] {
+  const segments: LiveSample[][] = [];
+  let current: LiveSample[] = [];
+  let previous: number | null = null;
+  for (const sample of samples) {
+    const at = secondsOf(sample.time);
+    const gap = previous === null || Number.isNaN(at) ? 0 : at - previous;
+    if (current.length > 0 && (!Number.isFinite(gap) || gap <= 0 || gap > maxGapSeconds)) {
+      segments.push(current);
+      current = [];
+    }
+    current.push(sample);
+    if (Number.isFinite(at)) previous = at;
+  }
+  if (current.length > 0) segments.push(current);
+  return segments;
+}
+
+function secondsOf(stamp: string): number {
+  // Same tolerance as `secondsSinceStamp`: a full stamp is plotted by its clock part, never dropped.
+  const clock = stamp.trim().includes(" ") ? stamp.trim().split(/\s+/).pop() ?? "" : stamp.trim();
+  const parts = clock.split(":").map(Number);
+  if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return Number.NaN;
+  return parts[0] * 3600 + parts[1] * 60 + parts[2];
+}
+
+/** K2 capsule: a taken-over capsule can only be gold when the M3 chain agrees; any mismatch degrades it. */
+export function capsuleGold(status: StatusSnapshot | null | undefined): boolean {
+  const base = statusZoneState(status).gold;
+  if (!base) return false;
+  if (status?.takeover?.phase === "taken-over") return takeoverEvidenceOk(status);
+  return true;
+}

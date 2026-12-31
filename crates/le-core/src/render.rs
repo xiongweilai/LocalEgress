@@ -65,6 +65,25 @@ pub const AGENT_COMPAT_DOH: [&str; 2] = [
     "https://8.8.8.8/dns-query#PROXY",
 ];
 
+/// v5.1: what every **non-domestic** name resolves through, i.e. the main `dns.nameserver` list.
+///
+/// Before this, the main resolvers were plaintext `223.5.5.5 / 119.29.29.29`: every overseas lookup the
+/// tunnel carried still left the physical NIC as visible UDP to the carrier (CMNET), and its answer could be
+/// the thing that decided whether the agent reached its target at all. These are DoH **literal-IP** endpoints
+/// bound to the `PROXY` group, so the query itself rides the tunnel, needs no bootstrap lookup of its own,
+/// and can never be answered by a hijacking resolver on port 53. The IP-literal form is deliberate: a DoH
+/// hostname would have to be resolved first, which is exactly the plaintext step being removed.
+pub const FOREIGN_DOH: [&str; 2] = AGENT_COMPAT_DOH;
+
+/// v5.1: names that must **not** take the overseas DoH path — the domestic ones whose resolution has to stay
+/// fast and local. Written as one `nameserver-policy` key (the core accepts a comma-separated domain list),
+/// so the file stays short; `+.cn` covers the ccTLD and the list below covers the big `.com` properties that
+/// mainland users resolve dozens of times a minute.
+///
+/// Kept as a constant, not a setting: it is a rendering decision ("do not send these to a resolver abroad"),
+/// and `check()` asserts that a plaintext resolver may appear under exactly this key and nowhere else.
+pub const DOMESTIC_POLICY_KEY: &str = "+.cn,+.baidu.com,+.bdstatic.com,+.qq.com,+.gtimg.com,+.taobao.com,+.alicdn.com,+.aliyun.com,+.tmall.com,+.jd.com,+.bilibili.com,+.bilivideo.com,+.zhihu.com,+.163.com,+.126.net,+.douyin.com,+.bytedance.com,+.byteimg.com,+.weibo.com,+.sina.com.cn,+.csdn.net,+.lan";
+
 /// Normalize a user-entered compat domain into the mihomo suffix wildcard `+.host`. Accepts `host`,
 /// `*.host`, `+.host`; strips a scheme, trailing slash, port or path. Returns `None` for an empty or
 /// malformed entry so a typo can never widen the filter onto the whole public suffix space.
@@ -245,7 +264,17 @@ pub fn render(input: &RenderInput<'_>) -> Rendered {
     out.push_str(&format!("  enhanced-mode: {}\n", cfg.dns.mode.as_str()));
     out.push_str(&format!("  fake-ip-range: {}\n", cfg.dns.fake_ip_range));
     out.push_str("  use-hosts: false\n");
-    out.push_str("  respect-rules: false\n");
+    // v5.1: the DNS **dials** follow the rule engine, so a resolver named in `nameserver-policy` can be sent
+    // DIRECT or through `PROXY` by the same rules as traffic. Without this, a DoH resolver would be dialed
+    // DIRECT on a `cn-direct` preset and fail in a mainland network.
+    out.push_str("  respect-rules: true\n");
+    // Bootstrap only: the plain IP pair the core may use to reach a DoH endpoint that is named by host. It is
+    // never the resolver for a user's name — see `nameserver` below. `config.rs` of the core refuses a TUN
+    // DNS that has no usable default upstream, so this block is not optional.
+    out.push_str("  default-nameserver:\n");
+    for entry in DEFAULT_NAMESERVERS {
+        out.push_str(&format!("    - \"{}\"\n", yaml_escape(entry)));
+    }
     // Agent compatibility: keep the listed AI/agent domains out of fake-ip, so an agent's SSRF guard does
     // not read the 198.18.x.x fake address as an internal target and block it. These names still resolve
     // through encrypted DoH bound to PROXY (no plaintext local DNS, no polluted answer), and the traffic
@@ -275,11 +304,16 @@ pub fn render(input: &RenderInput<'_>) -> Rendered {
         out.push_str(&format!("    - \"{}\"\n", yaml_escape(domain)));
     }
     out.push_str("  nameserver:\n");
-    // mihomo refuses the whole file when `enable: true` and `nameserver` is empty ("if DNS configuration is
-    // turned on, NameServer cannot be empty"), so an empty list cannot be passed through: a default install
-    // writes these two, and a config that somehow lost them gets them back with a warning rather than a core
-    // that will not start.
-    let nameservers: Vec<&str> = if cfg.dns.direct_dns.is_empty() {
+    // v5.1: what is **not** domestic resolves through DoH bound to `PROXY` (see [`FOREIGN_DOH`]), so an
+    // overseas lookup can no longer reach the carrier as plaintext UDP on 53. mihomo/clash-rs refuse the whole
+    // file when `enable: true` and `nameserver` is empty, so the list is a constant, not a config field: a
+    // user-supplied resolver can only land in the domestic policy below, where plaintext is the point.
+    for entry in FOREIGN_DOH {
+        out.push_str(&format!("    - \"{}\"\n", yaml_escape(entry)));
+    }
+    // The domestic half. `dns.direct_dns` is the user's own resolver list (default `223.5.5.5/119.29.29.29`);
+    // it is no longer the main nameserver, it is the answer for the names that must stay local and fast.
+    let domestic: Vec<&str> = if cfg.dns.direct_dns.is_empty() {
         warnings.push(
             "dns.direct_dns is empty; the installer defaults 223.5.5.5 / 119.29.29.29 were written instead \
              (mihomo rejects an empty nameserver list)"
@@ -289,16 +323,15 @@ pub fn render(input: &RenderInput<'_>) -> Rendered {
     } else {
         cfg.dns.direct_dns.iter().map(String::as_str).collect()
     };
-    for entry in nameservers {
-        out.push_str(&format!("    - \"{}\"\n", yaml_escape(entry)));
+    out.push_str("  nameserver-policy:\n");
+    out.push_str(&format!("    \"{}\":\n", yaml_escape(DOMESTIC_POLICY_KEY)));
+    for entry in &domestic {
+        out.push_str(&format!("      - \"{}\"\n", yaml_escape(entry)));
     }
-    if !compat_domains.is_empty() {
-        out.push_str("  nameserver-policy:\n");
-        for domain in &compat_domains {
-            out.push_str(&format!("    \"{}\":\n", yaml_escape(domain)));
-            for doh in AGENT_COMPAT_DOH {
-                out.push_str(&format!("      - \"{}\"\n", doh));
-            }
+    for domain in &compat_domains {
+        out.push_str(&format!("    \"{}\":\n", yaml_escape(domain)));
+        for doh in AGENT_COMPAT_DOH {
+            out.push_str(&format!("      - \"{}\"\n", doh));
         }
     }
     out.push('\n');
@@ -389,13 +422,26 @@ pub fn render(input: &RenderInput<'_>) -> Rendered {
     for cidr in L1_DIRECT_CIDRS {
         out.push_str(&format!("  - IP-CIDR,{cidr},DIRECT,no-resolve\n"));
     }
-    // ---- Layer 2 ---------------------------------------------------------
-    out.push_str(&format!("  - {QUIC_REJECT}\n"));
+    // v5.1: the domestic resolvers themselves must leave DIRECT, whatever `respect-rules` decides. An
+    // IP-literal dial has no domain for `GEOSITE`, and `GEOIP,CN` cannot answer on an install that has no
+    // `country.mmdb` (v5.1 field: 355 `MMDB not available` inside one 11-minute window), so the lookup fell
+    // through to `MATCH,PROXY` and a mainland query left through Singapore and timed out.
+    for entry in &domestic {
+        if entry.parse::<Ipv4Addr>().is_ok() {
+            out.push_str(&format!("  - IP-CIDR,{entry}/32,DIRECT,no-resolve\n"));
+        }
+    }
     // ---- User rules ------------------------------------------------------
-    // 2.1.0 ordering: L1 -> L2 -> custom -> L3. After the protection layers, so a user rule can never
+    // 2.1.0 ordering: L1 -> custom -> L2 -> L3. After the protection layers, so a user rule can never
     // pull the tunnel's own traffic out of `DIRECT`; before the preset's geo ordering, so a per-process
     // `PROXY` beats `GEOSITE,cn` / `GEOIP,CN` — which is the whole point of the Connections menu.
     append_custom_rules(&mut out, cfg, &mut warnings);
+    // ---- Layer 2 ---------------------------------------------------------
+    // v5.1: the QUIC reject moved **below** the user's own rules. Above them it also caught the apps the user
+    // had just pinned `DIRECT`: `PROCESS-NAME,Doubao.exe,DIRECT` rendered at slot 11 while the UDP/443 reject
+    // sat at slot 8, so Doubao's QUIC was dropped before its own rule was ever reached (v5.1 field: messages
+    // would not send even once DNS was sane).
+    out.push_str(&format!("  - {QUIC_REJECT}\n"));
     // ---- Layer 3 ---------------------------------------------------------
     if cfg.rules.preset == RulesPreset::Direct {
         out.push_str("  - MATCH,DIRECT\n");
@@ -687,30 +733,90 @@ pub fn check(yaml: &str) -> Vec<String> {
         }
     }
 
-    // dns: `enable: true` with an empty `nameserver` is refused by mihomo outright ("if DNS configuration
-    // is turned on, NameServer cannot be empty"), so the file would never start the core.
+    // v5.1: `respect-rules: true` and a DoH main resolver cannot be optional any more — a file that lost them
+    // is back to plaintext resolution, which is the leak this release is about.
+    if !lines.iter().any(|line| line.trim() == "respect-rules: true") {
+        violations.push("dns.respect-rules: true is required once the main resolvers are DoH".to_string());
+    }
     if let Some(at) = lines.iter().position(|line| line.trim() == "nameserver:") {
-        let entries = lines[at + 1..]
+        let entries: Vec<&str> = lines[at + 1..]
             .iter()
             .take_while(|line| line.trim().is_empty() || line.starts_with("    "))
             .filter(|line| line.trim_start().starts_with("- "))
-            .count();
-        if entries == 0 {
+            .map(|line| line.trim().trim_start_matches("- ").trim_matches('"'))
+            .collect();
+        if entries.is_empty() {
             violations.push("nameserver must list at least one resolver".to_string());
+        }
+        for entry in &entries {
+            if !(entry.starts_with("https://") || entry.starts_with("tls://")) {
+                violations.push(format!(
+                    "main resolver {entry} is plaintext; only nameserver-policy may hold a plain resolver"
+                ));
+            } else if !entry.contains('#') {
+                violations.push(format!(
+                    "main resolver {entry} must name its outbound (`#…`) so the rule engine cannot dial it DIRECT"
+                ));
+            }
+        }
+    }
+    // The bootstrap pair is what a DoH endpoint named by host is reached through; it must exist and must be a
+    // literal address (a host there would be a lookup that needs the very resolver it is bootstrapping).
+    match lines.iter().position(|line| line.trim() == "default-nameserver:") {
+        None => violations.push("dns.default-nameserver is required beside a DoH nameserver".to_string()),
+        Some(at) => {
+            let bootstrap: Vec<&str> = lines[at + 1..]
+                .iter()
+                .take_while(|line| line.trim().is_empty() || line.starts_with("    "))
+                .filter(|line| line.trim_start().starts_with("- "))
+                .map(|line| line.trim().trim_start_matches("- ").trim_matches('"'))
+                .collect();
+            if bootstrap.is_empty() {
+                violations.push("dns.default-nameserver must list at least one literal address".to_string());
+            }
+            for entry in bootstrap {
+                if entry.parse::<std::net::IpAddr>().is_err() {
+                    violations.push(format!("dns.default-nameserver entry {entry} is not a literal address"));
+                }
+            }
         }
     }
 
-    // Agent compat policy: every DoH entry under `nameserver-policy` must be bound to the PROXY group, so a
-    // mainland network never reaches the encrypted resolver over plaintext local DNS or a polluted answer.
+    // dns.nameserver-policy (v5.1): an encrypted resolver must name the outbound it dials through, so
+    // `respect-rules` can never route a DoH dial DIRECT; a plaintext resolver is allowed only under the one
+    // key the renderer itself classifies as domestic, because keeping those names off the overseas DoH is the
+    // whole point of that block.
+    //
+    // Every plaintext literal there is also collected: the rule block has to pin it `DIRECT`, or the query
+    // itself follows the tail and leaves through the proxy (see the pins in `render`).
+    let mut domestic_literals: Vec<String> = Vec::new();
     if let Some(at) = lines.iter().position(|line| line.trim() == "nameserver-policy:") {
-        let policy_entries = lines[at + 1..]
-            .iter()
-            .take_while(|line| line.trim().is_empty() || line.starts_with("    "))
-            .filter(|line| line.trim_start().starts_with("- "))
-            .map(|line| line.trim_matches('"'));
-        for entry in policy_entries {
-            if !entry.contains("#PROXY") {
-                violations.push(format!("compat DoH resolver {entry} must be bound to the PROXY group (#PROXY)"));
+        let mut under_domestic_key = false;
+        for line in &lines[at + 1..] {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if !line.starts_with("    ") {
+                break;
+            }
+            let trimmed = line.trim();
+            if let Some(key) = trimmed.strip_suffix(':') {
+                under_domestic_key = key.trim_matches('"') == DOMESTIC_POLICY_KEY;
+                continue;
+            }
+            let Some(entry) = trimmed.strip_prefix("- ") else { continue };
+            let entry = entry.trim_matches('"');
+            let encrypted = entry.starts_with("https://") || entry.starts_with("tls://");
+            if encrypted && !entry.contains('#') {
+                violations.push(format!("policy resolver {entry} must be bound to an outbound (`#PROXY`)"));
+            }
+            if !encrypted && !under_domestic_key {
+                violations.push(format!(
+                    "policy resolver {entry} is plaintext outside the domestic block; overseas names must use DoH"
+                ));
+            }
+            if under_domestic_key && entry.parse::<Ipv4Addr>().is_ok() {
+                domestic_literals.push(entry.to_string());
             }
         }
     }
@@ -780,6 +886,55 @@ pub fn check(yaml: &str) -> Vec<String> {
     if let (Some(cn), Some(last_match)) = (geosite, rules.iter().rposition(|line| line.contains("- MATCH,"))) {
         if cn > last_match {
             violations.push("GEOSITE,cn must come before MATCH".to_string());
+        }
+    }
+
+    // v5.1: the QUIC reject sits **below** every per-process `DIRECT`. Above them it dropped the UDP/443 of an
+    // app the user had just pinned direct (`PROCESS-NAME,Doubao.exe,DIRECT`), which reads as "the app cannot
+    // send anything" and blames the wrong layer.
+    if let Some(quic_at) = quic {
+        let last_direct_process = rules.iter().rposition(|line| {
+            let rule = line.trim_start().trim_start_matches("- ");
+            rule.starts_with("PROCESS-NAME,") && rule.ends_with(",DIRECT")
+        });
+        if last_direct_process.is_some_and(|at| at > quic_at) {
+            violations.push(
+                "the QUIC reject must come after every PROCESS-NAME …,DIRECT rule".to_string(),
+            );
+        }
+    }
+
+    // v5.1: every plaintext domestic resolver is pinned `DIRECT`, before the geo rules. The pin is what keeps
+    // a mainland lookup off the proxy when `GEOIP,CN` cannot answer (no `country.mmdb` in the install).
+    for literal in &domestic_literals {
+        let pinned = format!("- IP-CIDR,{literal}/32,DIRECT,no-resolve");
+        match rules.iter().position(|line| line.trim_start() == pinned) {
+            None => violations.push(format!(
+                "domestic resolver {literal} is not pinned DIRECT; its query would follow the proxy tail"
+            )),
+            Some(at) => {
+                if geosite.is_some_and(|cn| at > cn) {
+                    violations.push(format!(
+                        "the DIRECT pin for domestic resolver {literal} must come before GEOSITE,cn"
+                    ));
+                }
+            }
+        }
+    }
+
+    // v5.1: no IPv6 on the tunnel while `ipv6` is off. A `::/0` route plus a v6 fake-ip pool on a host with no
+    // usable IPv6 swallowed every AAAA answer, the core dialled `[2409:…]:443`, and the interface bind failed
+    // `os error 10022` — eight seconds per domestic site ("google fine, baidu dead").
+    let ipv6_on = lines.iter().any(|line| line.trim() == "ipv6: true");
+    if !ipv6_on {
+        for (needle, what) in [
+            ("::/0", "tun route-address ::/0"),
+            ("gateway-v6:", "tun.gateway-v6"),
+            ("fake-ip-range6:", "dns.fake-ip-range6"),
+        ] {
+            if let Some(line) = lines.iter().find(|line| line.contains(needle)) {
+                violations.push(format!("{what} must not appear while ipv6 is off: {}", line.trim()));
+            }
         }
     }
 
@@ -1212,7 +1367,7 @@ mod tests {
         let geoip =
             rules.iter().position(|rule| rule == "GEOIP,CN,DIRECT,no-resolve").expect("geoip");
 
-        assert!(quic < custom, "a custom rule must come after the QUIC reject: {rules:?}");
+        assert!(custom < quic, "a custom rule must come before the QUIC reject: {rules:?}");
         assert!(custom < geosite, "a custom PROXY must precede GEOSITE,cn: {rules:?}");
         assert!(custom < geoip, "a custom PROXY must precede GEOIP,CN: {rules:?}");
         assert_eq!(rules.last().map(String::as_str), Some("MATCH,PROXY"));
@@ -1244,8 +1399,90 @@ mod tests {
         assert_eq!(rules.last().map(String::as_str), Some("MATCH,PROXY"));
     }
 
-    /// A preset is a rule list, never a mihomo mode.
-    ///
+    /// v5.1: the two domestic resolvers are pinned `DIRECT` before the geo rules, so a mainland lookup cannot
+    /// follow `MATCH,PROXY` when `GEOIP,CN` has no database to answer with.
+    #[test]
+    fn the_domestic_resolvers_are_pinned_direct_before_the_geo_rules() {
+        let mut cfg = sample_cfg();
+        cfg.rules.preset = RulesPreset::CnDirect;
+        cfg.dns.direct_dns = vec!["223.5.5.5".to_string(), "119.29.29.29".to_string()];
+        let rendered = render_with(&cfg, None);
+        let rules = rule_lines(&rendered);
+        let geosite = rules.iter().position(|rule| rule == "GEOSITE,cn,DIRECT").expect("geosite");
+        for literal in ["223.5.5.5", "119.29.29.29"] {
+            let pin = format!("IP-CIDR,{literal}/32,DIRECT,no-resolve");
+            let at = rules
+                .iter()
+                .position(|rule| rule == &pin)
+                .unwrap_or_else(|| panic!("{pin} is missing: {rules:?}"));
+            assert!(at < geosite, "{pin} must precede GEOSITE,cn: {rules:?}");
+        }
+        // A file that lost a pin is refused: the query would leave through the proxy tail.
+        let broken = rendered.yaml.replace("  - IP-CIDR,223.5.5.5/32,DIRECT,no-resolve\n", "");
+        let violations = check(&broken);
+        assert!(
+            violations.iter().any(|v| v.contains("223.5.5.5") && v.contains("pinned DIRECT")),
+            "{violations:?}"
+        );
+    }
+
+    /// v5.1: an app the user pinned `DIRECT` keeps its QUIC. The reject still sits above the proxy pins, so a
+    /// proxied QUIC flow still stalls into a TCP fallback instead of being carried as UDP.
+    #[test]
+    fn the_quic_reject_no_longer_precedes_a_users_direct_app() {
+        let mut cfg = sample_cfg();
+        cfg.rules.preset = RulesPreset::CnDirect;
+        cfg.rules.custom = vec![json!({"type": "process", "value": "Doubao.exe", "action": "DIRECT"})];
+        let rendered = render_with(&cfg, None);
+        let rules = rule_lines(&rendered);
+        let doubao =
+            rules.iter().position(|rule| rule == "PROCESS-NAME,Doubao.exe,DIRECT").expect("doubao");
+        let quic = rules.iter().position(|rule| rule == QUIC_REJECT).expect("quic reject");
+        let pin = rules
+            .iter()
+            .position(|rule| rule == "DOMAIN-SUFFIX,google.com,PROXY")
+            .expect("pinned google");
+        assert!(doubao < quic, "the direct app must come before the QUIC reject: {rules:?}");
+        assert!(quic < pin, "the QUIC reject must stay above the proxy pins: {rules:?}");
+        assert!(check(&rendered.yaml).is_empty(), "{:?}", check(&rendered.yaml));
+    }
+
+    /// v5.1: a `::/0` route, a v6 gateway or a v6 fake-ip pool on an `ipv6: false` file is refused. That trio is
+    /// what turned every AAAA answer into an eight-second blackhole on a host with no usable IPv6.
+    #[test]
+    fn an_ipv6_route_or_pool_is_refused_while_ipv6_is_off() {
+        let cfg = sample_cfg();
+        let clean = render_with(&cfg, None).yaml;
+        assert!(check(&clean).is_empty(), "{:?}", check(&clean));
+        assert!(!clean.contains("::/0"), "{clean}");
+        assert!(!clean.contains("gateway-v6"), "{clean}");
+        assert!(!clean.contains("fake-ip-range6"), "{clean}");
+
+        for (needle, injection) in [
+            ("tun route-address ::/0", "  route-address: [0.0.0.0/0, \"::/0\"]\n"),
+            ("tun.gateway-v6", "  gateway-v6: \"fd99:1234::1/64\"\n"),
+            ("dns.fake-ip-range6", "  fake-ip-range6: \"fd99:1234::1/64\"\n"),
+        ] {
+            let broken = clean.replace("tun:\n", &format!("tun:\n{injection}"));
+            let violations = check(&broken);
+            assert!(
+                violations.iter().any(|v| v.contains("must not appear while ipv6 is off")),
+                "{needle} was not refused: {violations:?}"
+            );
+        }
+        // And the same trio is allowed once the user really asks for IPv6.
+        let v6 = clean.replace("ipv6: false", "ipv6: true").replace(
+            "tun:\n",
+            "tun:\n  route-address: [0.0.0.0/0, \"::/0\"]\n  gateway-v6: \"fd99:1234::1/64\"\n",
+        );
+        assert!(
+            !check(&v6).iter().any(|v| v.contains("must not appear while ipv6 is off")),
+            "{:?}",
+            check(&v6)
+        );
+    }
+
+    /// A preset is a rule list, never a mihomo mode.    ///
     /// 2.0.1 patched `mode: global` for the global preset, and mihomo answers that by ignoring `rules:` and following its
     /// built-in `GLOBAL` group — whose default outbound is `DIRECT`. The button read global while every dial
     /// still left through the physical NIC. All three presets therefore render `mode: rule` and differ only
@@ -1527,7 +1764,8 @@ mod tests {
         let mut cfg = sample_cfg();
         cfg.rules.custom = vec![json!({"type": "domain-suffix", "value": "a.example.com", "action": "PROXY"})];
         let yaml = render_with(&cfg, None).yaml;
-        assert!(yaml.contains("  - DOMAIN-SUFFIX,a.example.com,PROXY\n  - DOMAIN-SUFFIX,"), "{yaml}");
+        // v5.1: the neighbour of the last user rule is the QUIC reject now, not the first proxy pin.
+        assert!(yaml.contains("  - DOMAIN-SUFFIX,a.example.com,PROXY\n  - AND,((NETWORK,UDP)"), "{yaml}");
         assert!(!yaml.contains("PROXY  - "), "two rules on one line");
 
         cfg.rules.custom = vec![json!({"type": "ip-cidr", "value": "198.51.100.0/24", "action": "DIRECT"})];
@@ -1544,19 +1782,68 @@ mod tests {
         let mut cfg = sample_cfg();
         cfg.dns.direct_dns.clear();
         let rendered = render_with(&cfg, None);
-        assert!(rendered.yaml.contains("  nameserver:\n    - \"223.5.5.5\"\n    - \"119.29.29.29\"\n"), "{}", rendered.yaml);
+        // v5.1: the main list is DoH; the installer defaults are the foreign block's bootstrap and the
+        // domestic policy's resolvers, not the main nameserver any more.
+        assert!(rendered.yaml.contains("  default-nameserver:\n    - \"223.5.5.5\"\n    - \"119.29.29.29\"\n"), "{}", rendered.yaml);
+        assert!(
+            rendered.yaml.contains(&format!(
+                "  nameserver-policy:\n    \"{DOMESTIC_POLICY_KEY}\":\n      - \"223.5.5.5\"\n      - \"119.29.29.29\"\n"
+            )),
+            "{}",
+            rendered.yaml
+        );
         assert!(rendered.warnings.iter().any(|w| w.contains("direct_dns is empty")), "{:?}", rendered.warnings);
         assert!(check(&rendered.yaml).is_empty(), "{:?}", check(&rendered.yaml));
 
         // And the invariant catches an empty list regardless of how it got there.
-        let broken = rendered.yaml.replace("    - \"223.5.5.5\"\n", "").replace("    - \"119.29.29.29\"\n", "");
+        let broken = rendered
+            .yaml
+            .replace("    - \"https://1.1.1.1/dns-query#PROXY\"\n", "")
+            .replace("    - \"https://8.8.8.8/dns-query#PROXY\"\n", "");
         assert!(check(&broken).iter().any(|v| v.contains("nameserver must list")), "{:?}", check(&broken));
 
-        // A configured list is used as written, with no warning.
+        // A configured list is used as written for the domestic block, with no warning.
         cfg.dns.direct_dns = vec!["1.1.1.1".to_string()];
         let rendered = render_with(&cfg, None);
-        assert!(rendered.yaml.contains("    - \"1.1.1.1\"\n"));
+        assert!(rendered.yaml.contains("      - \"1.1.1.1\"\n"));
         assert!(!rendered.warnings.iter().any(|w| w.contains("direct_dns")));
+    }
+
+    /// v5.1: the whole point of the DNS change is that a plaintext resolver cannot come back as the main one,
+    /// and that a plaintext entry cannot appear outside the domestic block.
+    #[test]
+    fn the_dns_block_is_doh_bound_with_a_bootstrap_and_one_domestic_exception() {
+        let cfg = sample_cfg();
+        let rendered = render_with(&cfg, None);
+        let yaml = &rendered.yaml;
+        assert!(yaml.contains("  respect-rules: true\n"), "{yaml}");
+        assert!(
+            yaml.contains("  nameserver:\n    - \"https://1.1.1.1/dns-query#PROXY\"\n    - \"https://8.8.8.8/dns-query#PROXY\"\n"),
+            "{yaml}"
+        );
+        assert!(check(yaml).is_empty(), "{:?}", check(yaml));
+
+        // A plaintext main resolver is refused outright.
+        let plain = yaml.replace(
+            "    - \"https://1.1.1.1/dns-query#PROXY\"\n    - \"https://8.8.8.8/dns-query#PROXY\"\n",
+            "    - \"223.5.5.5\"\n",
+        );
+        assert!(check(&plain).iter().any(|v| v.contains("is plaintext")), "{:?}", check(&plain));
+
+        // So is a DoH entry that forgot the outbound.
+        let unbound = yaml.replace("https://1.1.1.1/dns-query#PROXY", "https://1.1.1.1/dns-query");
+        assert!(check(&unbound).iter().any(|v| v.contains("must name its outbound")), "{:?}", check(&unbound));
+
+        // And a plaintext resolver smuggled under a non-domestic policy key.
+        let smuggled = yaml.replace(
+            &format!("    \"{DOMESTIC_POLICY_KEY}\":\n"),
+            "    \"+.example.com\":\n",
+        );
+        assert!(check(&smuggled).iter().any(|v| v.contains("plaintext outside the domestic block")), "{:?}", check(&smuggled));
+
+        // respect-rules is not optional either.
+        let no_rules = yaml.replace("  respect-rules: true\n", "");
+        assert!(check(&no_rules).iter().any(|v| v.contains("respect-rules: true is required")), "{:?}", check(&no_rules));
     }
 
     #[test]
@@ -1613,11 +1900,21 @@ mod tests {
 
     #[test]
     fn compat_off_keeps_the_default_dns_block_without_a_policy() {
-        let cfg = sample_cfg();
+        let mut cfg = sample_cfg();
+        // H4: compat now defaults on, so the off-case must state the operator's explicit choice.
+        cfg.dns.agent_compat.enabled = false;
         let rendered = render_with(&cfg, None);
-        assert!(!rendered.yaml.contains("nameserver-policy:"));
+        // v5.1: the policy block itself is no longer optional — it carries the domestic-direct exception that
+        // keeps `+.cn` off the DoH path. What compat adds on top is the per-domain DoH + fake-ip-filter entry.
+        assert!(rendered.yaml.contains("nameserver-policy:"));
+        assert!(rendered.yaml.contains(DOMESTIC_POLICY_KEY));
+        assert!(!rendered.yaml.contains(&format!("    \"+.claude.ai\":")));
         assert!(!rendered.yaml.contains("+.claude.ai"));
         assert!(check(&rendered.yaml).is_empty(), "{:?}", check(&rendered.yaml));
+        // The default (absent choice) is on and renders all 17 built-ins.
+        let on = render_with(&sample_cfg(), None);
+        assert!(on.yaml.contains("nameserver-policy:"));
+        assert!(on.yaml.contains("+.claude.ai"));
     }
 
     #[test]

@@ -125,7 +125,7 @@ export function Rules({
   };
 
   return (
-    <div className="mx-auto max-w-[920px]">
+    <div className="w-full">
       <div className="top-row">
         <div className="min-w-0">
           <div className="text-[15px] font-medium text-ink">
@@ -158,9 +158,9 @@ export function Rules({
         </div>
       ) : null}
 
-      <section className="card mb-5">
+      <section className="atlas-glass mb-4 p-5">
         <SectionLabel>{t("rules.list")}</SectionLabel>
-        <div className="mt-1 grid grid-cols-[104px_1fr_84px_1fr_56px] gap-3 border-b border-line px-1 pb-2 text-[11px] tracking-[0.04em] text-faint">
+        <div className="mt-1 grid grid-cols-[104px_1fr_84px_1fr_56px] gap-3 border-b border-line px-3 pb-2.5 text-[11px] font-semibold text-muted">
           <span>{t("rules.colType")}</span>
           <span>{t("rules.colValue")}</span>
           <span>{t("rules.colPolicy")}</span>
@@ -171,7 +171,7 @@ export function Rules({
         {rules.map((rule, index) => (
           <div
             key={index}
-            className="reveal grid grid-cols-[104px_1fr_84px_1fr_56px] items-center gap-3 px-1 py-1 text-[12.5px]"
+            className="reveal grid grid-cols-[104px_1fr_84px_1fr_56px] items-center gap-3 border-b border-line px-3 py-[9px] text-[12.5px]"
           >
             {rule.supported ? (
               <select

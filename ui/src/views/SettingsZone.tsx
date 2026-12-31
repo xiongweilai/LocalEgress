@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { ConfigDto } from "../lib/ipc";
+import type { ConfigDto, CoreInfoDto } from "../lib/ipc";
 import * as ipc from "../lib/ipc";
 import { useI18n } from "../lib/i18n";
 import {
@@ -39,12 +39,21 @@ interface Actions {
     logKeep: number;
     agentCompat: boolean;
     agentCompatDomains: string[];
+    autoPatch?: boolean;
+    auditEnabled?: boolean;
+    auditMaxAgeS?: number;
+    auditDebounceS?: number;
   }) => Promise<boolean>;
   onReload: () => void;
   onDismissFeedback: () => void;
 }
 
-export function Settings({ config, actions }: { config: ConfigDto | null; actions: Actions }) {
+/**
+ * H2 设置区 — upstream, agent compatibility (17 built-ins read-only + custom additions), patch policy,
+ * check trigger & expiry. The dual-core switch entry moved to 核心管理区 (H2/H3); draft transaction
+ * semantics (`shouldSeedDraft`, dirty, all-or-nothing save) are unchanged from 2.3.x.
+ */
+export function SettingsZone({ config, actions }: { config: ConfigDto | null; actions: Actions }) {
   const { t, lang, setLang } = useI18n();
   const [preset, setPreset] = useState("cn-direct");
   const [proxyMode, setProxyMode] = useState("managed");
@@ -58,8 +67,40 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
   const [rotateMb, setRotateMb] = useState("10");
   const [keep, setKeep] = useState("3");
   const [dirty, setDirty] = useState(false);
+  const [autoPatch, setAutoPatch] = useState(false);
+  const [auditEnabled, setAuditEnabled] = useState(true);
+  const [auditMaxAge, setAuditMaxAge] = useState("1800");
+  const [auditDebounce, setAuditDebounce] = useState("30");
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [builtinOpen, setBuiltinOpen] = useState(false);
+  /**
+   * The core the service actually runs, read from `read_core_info` (generated YAML + status.json) instead of
+   * the config file: after a core switch the old pair (Meta / gvisor from the mihomo era) is no longer what
+   * is on the machine, so the header must not repeat it.
+   */
+  const [coreInfo, setCoreInfo] = useState<CoreInfoDto | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    void ipc
+      .readCoreInfo()
+      .then((info) => {
+        if (alive) setCoreInfo(info);
+      })
+      .catch(() => {
+        // A missing core reading is not an error to shout about: the header falls back to "TUN" with no name.
+        if (alive) setCoreInfo(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const runningCore = coreInfo?.coreKind?.trim() || config?.coreKind?.trim() || "";
+  const runningAdapter = coreInfo?.tunAdapter?.trim() || "";
+  // The stack only exists for mihomo (`gvisor` / `system`); reading it off a clash-rs build is what printed
+  // "TUN Meta (gvisor)" over a fork that has neither a Meta adapter nor a gvisor stack.
+  const runningStack = runningCore === "mihomo" ? config?.tunStack?.trim() || "" : "";
 
   const proxyPolicies = [
     { id: "managed", label: t("set.managed") },
@@ -80,6 +121,10 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
     setAgentCompatText(filterCustomCompatDomains(config.agentCompatDomains).join("\n"));
     setRotateMb(String(config.logRotateMb ?? 10));
     setKeep(String(config.logKeep ?? 3));
+    setAutoPatch(config.autoPatch);
+    setAuditEnabled(config.auditEnabled);
+    setAuditMaxAge(String(config.auditMaxAgeS));
+    setAuditDebounce(String(config.auditDebounceS));
   }, [config, dirty]);
 
   // Discard unsaved edits: drop the draft back to the latest config. The seed effect above re-seeds once
@@ -87,7 +132,10 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
   const touch = () => setDirty(true);
   const discard = () => setDirty(false);
 
-  const savedAgentCompat = config?.agentCompat ?? false;
+  const savedAgentCompat = config?.agentCompat ?? true;
+  const savedCustomDomains = filterCustomCompatDomains(config?.agentCompatDomains ?? []).join("\n");
+  const customChanged = agentCompatText !== savedCustomDomains;
+  const [recheckNote, setRecheckNote] = useState("");
   // Multi-separator paste: newlines, commas, semicolons or whitespace; normalized, de-duplicated, and
   // built-ins stripped so the saved custom list never duplicates the fixed built-in set.
   const agentCompatDomains = filterCustomCompatDomains(parseCompatDomains(agentCompatText));
@@ -105,13 +153,19 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
       logKeep: Number(keep),
       agentCompat,
       agentCompatDomains,
+      autoPatch,
+      auditEnabled,
+      auditMaxAgeS: Number(auditMaxAge),
+      auditDebounceS: Number(auditDebounce),
     });
     if (!ok) return;
     setDirty(false);
-    // A stale fake-ip for a compat domain can survive the config reload; clear the resolver cache so the
-    // verify step reads the freshly rendered real public IP. Best-effort: a flush failure is non-fatal.
-    if (agentCompat !== savedAgentCompat) {
+    // H4: stale fake-ip answers can survive the config reload; flush the OS DNS cache and request a
+    // fresh check so the old report is never passed off as the new compat state.
+    if (agentCompat !== savedAgentCompat || customChanged) {
       void ipc.flushDnsCache().catch(() => {});
+      void ipc.requestAudit().catch(() => {});
+      setRecheckNote(t("zone.settings.recheckNotice"));
     }
   };
 
@@ -154,18 +208,21 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
   };
 
   return (
-    <div className="mx-auto max-w-[760px] pb-24">
+    <div className="w-full pb-24">
       <div className="mb-4 text-[11px] leading-5 text-faint">
         {t("set.summary", {
           state: config?.present ? t("set.configLoaded") : t("set.configMissing"),
           port: config?.controllerPort ?? "—",
-          adapter: config?.tunAdapter ?? "—",
-          stack: config?.tunStack ?? "—",
+          core: runningCore || "—",
         })}
+        {` · TUN${runningAdapter ? ` ${runningAdapter}` : ""}${runningStack ? ` (${runningStack})` : ""}`}
       </div>
 
       {/* Common: the settings most people touch, kept to one screen. */}
-      <section className="card mb-5">
+      <section className="atlas-glass mb-4 p-5">
+
+        {recheckNote ? <div className="px-2 pb-2 text-[11.5px] text-ok">{recheckNote}</div> : null}
+        <div className="grid gap-5 sm:grid-cols-2">
         <div className="set-group">
           <SectionLabel>{t("set.language")}</SectionLabel>
           <Segmented
@@ -179,6 +236,27 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
         </div>
 
         <div className="set-group">
+          <SectionLabel>{t("set.startup")}</SectionLabel>
+          <div className="kv-row mt-1">
+            <div className="min-w-0">
+              <div className="text-[12.5px] text-ink">{t("set.autostart")}</div>
+              <div className="text-[11px] text-faint">{t("set.autostartNote")}</div>
+            </div>
+            <div className="flex shrink-0 items-center gap-2 pt-1">
+              {autostart === null ? <span className="text-[11px] text-faint">{t("set.reading")}</span> : null}
+              <Toggle
+                checked={autostart ?? false}
+                onChange={(next) => void onToggleAutostart(next)}
+                disabled={autostart === null || autostartBusy}
+                label={t("set.autostart")}
+              />
+            </div>
+          </div>
+          {autostartNote ? <div className="mt-1 text-[11px] leading-5 text-faint">{autostartNote}</div> : null}
+        </div>
+        </div>
+
+        <div className="set-group mb-0">
           <SectionLabel>{t("set.systemProxy")}</SectionLabel>
           <div className="mt-1 flex flex-wrap items-center gap-3">
             <Segmented
@@ -204,29 +282,9 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
             />
           </div>
         </div>
-
-        <div className="set-group mb-0">
-          <SectionLabel>{t("set.startup")}</SectionLabel>
-          <div className="kv-row mt-1">
-            <div className="min-w-0">
-              <div className="text-[12.5px] text-ink">{t("set.autostart")}</div>
-              <div className="text-[11px] text-faint">{t("set.autostartNote")}</div>
-            </div>
-            <div className="flex shrink-0 items-center gap-2 pt-1">
-              {autostart === null ? <span className="text-[11px] text-faint">{t("set.reading")}</span> : null}
-              <Toggle
-                checked={autostart ?? false}
-                onChange={(next) => void onToggleAutostart(next)}
-                disabled={autostart === null || autostartBusy}
-                label={t("set.autostart")}
-              />
-            </div>
-          </div>
-          {autostartNote ? <div className="mt-1 text-[11px] leading-5 text-faint">{autostartNote}</div> : null}
-        </div>
       </section>
 
-      <section className="card mb-5">
+      <section className="atlas-glass mb-4 p-5">
         <SectionLabel>{t("set.agentCompat")}</SectionLabel>
         <div className="mt-1">
           <Row
@@ -284,7 +342,7 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
       </section>
 
       {/* Advanced: rarely touched, collapsed by default to keep the common area one screen. */}
-      <section className="card mb-5">
+      <section className="atlas-glass mb-4 p-5">
         <button
           type="button"
           onClick={() => setAdvancedOpen((value) => !value)}
@@ -347,6 +405,63 @@ export function Settings({ config, actions }: { config: ConfigDto | null; action
                     inputMode="numeric"
                   />
                   <span className="shrink-0 whitespace-nowrap text-[11px] text-faint">{t("set.hotspotBound")}</span>
+                </div>
+              </div>
+            </div>
+
+            <div className="set-group mb-4">
+              <SectionLabel>{t("zone.settings.patchPolicy")}</SectionLabel>
+              <div className="mt-1">
+                <Row
+                  title={t("zone.settings.patchAuto")}
+                  note={t("zone.settings.patchAutoNote")}
+                  checked={autoPatch}
+                  disabled={!actions.ready}
+                  onChange={(next) => {
+                    setAutoPatch(next);
+                    touch();
+                  }}
+                />
+                <div className="text-[11px] text-faint">{t("zone.settings.killAlwaysAsk")}</div>
+              </div>
+            </div>
+
+            <div className="set-group mb-4">
+              <SectionLabel>{t("zone.settings.checkTrigger")}</SectionLabel>
+              <div className="mt-1">
+                <Row
+                  title={t("zone.settings.auditEnable")}
+                  note={t("zone.settings.auditEnableNote")}
+                  checked={auditEnabled}
+                  disabled={!actions.ready}
+                  onChange={(next) => {
+                    setAuditEnabled(next);
+                    touch();
+                  }}
+                />
+                <div className="mt-1 flex flex-wrap items-center gap-3 py-[3px]">
+                  <Field label={t("zone.settings.auditMaxAge")} hint={t("zone.settings.auditMaxAgeHint")}>
+                    <input
+                      value={auditMaxAge}
+                      onChange={(event) => {
+                        setAuditMaxAge(event.target.value);
+                        touch();
+                      }}
+                      className={`${monoInputClass} max-w-[110px]`}
+                      inputMode="numeric"
+                    />
+                  </Field>
+                  <Field label={t("zone.settings.auditDebounce")} hint={t("zone.settings.auditDebounceHint")}>
+                    <input
+                      value={auditDebounce}
+                      onChange={(event) => {
+                        setAuditDebounce(event.target.value);
+                        touch();
+                      }}
+                      className={`${monoInputClass} max-w-[110px]`}
+                      inputMode="numeric"
+                    />
+                  </Field>
                 </div>
               </div>
             </div>

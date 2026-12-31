@@ -92,11 +92,51 @@ fn open_query(pid: u32) -> Option<HANDLE> {
 }
 
 /// Executable file name of a pid (`mihomo.exe`), the form `netstat -ano` users expect.
+///
+/// `path_of` needs `PROCESS_QUERY_LIMITED_INFORMATION`, which a medium-integrity window does not get on a
+/// process the SYSTEM service spawned — the fingerprint table then showed "—" for a core it was talking to
+/// over 9090. The process snapshot carries each image name without opening the process, so it answers the
+/// same question permission-free and is used whenever the full path is unreadable.
 pub fn process_name(pid: u32) -> Option<String> {
-    let path = path_of(pid)?;
-    Path::new(&path)
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
+    if let Some(path) = path_of(pid) {
+        if let Some(name) = Path::new(&path).file_name() {
+            let name = name.to_string_lossy().into_owned();
+            if !name.trim().is_empty() {
+                return Some(name);
+            }
+        }
+    }
+    image_name_by_pid(pid)
+}
+
+/// Image name straight out of the process snapshot (`PROCESSENTRY32W.szExeFile`), no handle opened.
+pub fn image_name_by_pid(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: TH32CS_SNAPPROCESS takes no pid argument; the handle is owned by `_snapshot`.
+    let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if raw == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let _snapshot = OwnedHandle(raw);
+
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `entry.dwSize` is set, which the API requires; the handle is a live snapshot.
+    let mut has_entry = unsafe { Process32FirstW(raw, &mut entry) } != 0;
+    while has_entry {
+        if entry.th32ProcessID == pid {
+            // SAFETY: `szExeFile` is a NUL-terminated wide string filled by the API for this entry.
+            let name = unsafe { from_wide(entry.szExeFile.as_ptr()) };
+            return if name.trim().is_empty() { None } else { Some(name) };
+        }
+        // SAFETY: same struct size, same live snapshot handle.
+        has_entry = unsafe { Process32NextW(raw, &mut entry) } != 0;
+    }
+    None
 }
 
 /// Identity of the process whose full image path matches `path`, case-insensitively.

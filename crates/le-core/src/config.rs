@@ -30,6 +30,9 @@ pub struct LocalEgressConfig {
     pub controller: ControllerSection,
     /// The upstream audit ("雷霆检查"). Present since 2.3.0; absent means its defaults.
     pub audit: AuditConfig,
+    /// Selectable core. H1 (3.0): new installs and old configs without this field default to `clash-rs`;
+    /// an explicit `"core": "mihomo"` is never overwritten by migration.
+    pub core: CoreKind,
 }
 
 impl Default for LocalEgressConfig {
@@ -49,7 +52,41 @@ impl Default for LocalEgressConfig {
             doctor: DoctorConfig::default(),
             controller: ControllerSection::default(),
             audit: AuditConfig::default(),
+            core: CoreKind::ClashRs,
         }
+    }
+}
+
+/// Which core binary the service starts. H1: `clash-rs` is the 3.0 default; `mihomo` stays as the
+/// explicit one-click rollback channel and is never deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CoreKind {
+    #[serde(rename = "mihomo")]
+    Mihomo,
+    #[serde(rename = "clash-rs")]
+    ClashRs,
+}
+
+impl CoreKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CoreKind::Mihomo => "mihomo",
+            CoreKind::ClashRs => "clash-rs",
+        }
+    }
+
+    pub fn from_str_lossy(text: &str) -> Self {
+        if text.trim().eq_ignore_ascii_case("clash-rs") {
+            CoreKind::ClashRs
+        } else {
+            CoreKind::Mihomo
+        }
+    }
+}
+
+impl Default for CoreKind {
+    fn default() -> Self {
+        CoreKind::ClashRs
     }
 }
 
@@ -58,6 +95,29 @@ impl LocalEgressConfig {
     pub fn from_json(text: &str) -> Result<Self, serde_json::Error> {
         let cfg: Self = serde_json::from_str(text)?;
         Ok(cfg)
+    }
+
+    /// H1/H4: parse a stored config and report every absent field that was migrated to the 3.0 default.
+    /// Explicit user choices (`core: "mihomo"`, `agent_compat.enabled: false`) are never overwritten;
+    /// the migration is recorded in the watcher log by the caller, not silently applied.
+    pub fn from_json_with_migrations(text: &str) -> Result<(Self, Vec<String>), serde_json::Error> {
+        let mut cfg: Self = serde_json::from_str(text)?;
+        let mut migrations = Vec::new();
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
+            if value.get("core").is_none() {
+                cfg.core = CoreKind::ClashRs;
+                migrations.push("config-migrate field=core from=absent to=clash-rs".to_string());
+            }
+            let compat_absent = value
+                .get("dns")
+                .and_then(|dns| dns.get("agent_compat"))
+                .map_or(true, |compat| compat.get("enabled").is_none());
+            if compat_absent {
+                cfg.dns.agent_compat.enabled = true;
+                migrations.push("config-migrate field=dns.agent_compat.enabled from=absent to=true".to_string());
+            }
+        }
+        Ok((cfg, migrations))
     }
 
     /// Contract §2: `version` must be `1`.
@@ -302,6 +362,20 @@ impl Default for TunConfig {
     }
 }
 
+/// The TUN device the given core actually creates on this machine.
+///
+/// `tun.adapter_name` is the app-level name the **mihomo** channel binds (`Meta` by default). The fork never
+/// creates that device: [`crate::clashrs::translate`] rewrites `tun.interface-name` into `tun.device-id:
+/// LocalEgress-TUN` unconditionally. Every reader that asks "is our tunnel up" — health, the evidence chain,
+/// the fingerprint table — has to take the name from the core that is running, or a fork run is judged
+/// against a device that does not exist (and a leftover `Meta` adapter is mistaken for ours).
+pub fn tun_device_name(core: CoreKind, tun: &TunConfig) -> String {
+    match core {
+        CoreKind::Mihomo => tun.adapter_name.trim().to_string(),
+        CoreKind::ClashRs => crate::clashrs::FORK_TUN_DEVICE_ID.to_string(),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct IpConfig {
@@ -333,9 +407,14 @@ impl DnsMode {
 /// a `198.18.x.x` address, which the guard reads as an internal target and blocks. The compat mode keeps
 /// these names out of fake-ip so they resolve to a real public IP; resolution still goes through encrypted
 /// DoH bound to the PROXY group, and the traffic still follows the existing rules unchanged.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+fn default_agent_compat_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentCompatConfig {
+    #[serde(default = "default_agent_compat_enabled")]
     pub enabled: bool,
     /// mihomo suffix wildcards (`+.example.com`). Normalized on render; the stored form is kept verbatim.
     pub domains: Vec<String>,
@@ -344,6 +423,12 @@ pub struct AgentCompatConfig {
 /// Built-in AI / agent tool domains that ship with the client. They are fixed and read-only: the user can
 /// only append extra domains in `domains`, and these are always active while compat mode is on. Keeping
 /// them out of `domains` means an old short stored list can never silently drop a shipped domain.
+impl Default for AgentCompatConfig {
+    fn default() -> Self {
+        Self { enabled: true, domains: Vec::new() }
+    }
+}
+
 pub const BUILTIN_AGENT_COMPAT_DOMAINS: [&str; 17] = [
     "+.claude.ai",
     "+.anthropic.com",
@@ -700,6 +785,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tun_device_name_follows_the_core_that_runs() {
+        // `adapter_name` is the mihomo channel's device; the fork names its own device and ignores it.
+        let mut cfg = LocalEgressConfig::default();
+        assert_eq!(tun_device_name(CoreKind::Mihomo, &cfg.tun), "Meta");
+        cfg.tun.adapter_name = "MyTun".into();
+        assert_eq!(tun_device_name(CoreKind::Mihomo, &cfg.tun), "MyTun");
+        assert_eq!(tun_device_name(CoreKind::ClashRs, &cfg.tun), crate::clashrs::FORK_TUN_DEVICE_ID);
+    }
+
+    #[test]
     fn defaults_match_the_contract_table() {
         let cfg = LocalEgressConfig::default();
         assert_eq!(cfg.version, 1);
@@ -743,6 +838,33 @@ mod tests {
         assert!(cfg.interface_rewire_enabled());
         assert!(cfg.auto_follow_enabled());
         assert!(cfg.auto_clear_residual_proxy_enabled());
+        assert_eq!(cfg.core, CoreKind::ClashRs, "H1: fork is the 3.0 default core");
+        assert!(cfg.dns.agent_compat.enabled, "H4: agent compat defaults on");
+    }
+
+    #[test]
+    fn an_old_config_without_the_core_field_migrates_to_fork_and_keeps_explicit_choices() {
+        // H1 #1: absent `core` migrates to fork and says so; H4: absent compat flag defaults on.
+        let (cfg, migrations) = LocalEgressConfig::from_json_with_migrations(r#"{"version":1,"tun":{"mtu":1400}}"#)
+            .expect("old config still loads");
+        assert_eq!(cfg.core, CoreKind::ClashRs);
+        assert!(cfg.dns.agent_compat.enabled);
+        assert!(migrations.contains(&"config-migrate field=core from=absent to=clash-rs".to_string()));
+        assert!(migrations.contains(&"config-migrate field=dns.agent_compat.enabled from=absent to=true".to_string()));
+
+        // H1 #2: an explicit mihomo choice is never overwritten; explicit compat off stays off.
+        let (explicit, migrations) = LocalEgressConfig::from_json_with_migrations(
+            r#"{"version":1,"core":"mihomo","dns":{"agent_compat":{"enabled":false}}}"#,
+        )
+        .expect("explicit choices parse");
+        assert_eq!(explicit.core, CoreKind::Mihomo);
+        assert!(!explicit.dns.agent_compat.enabled);
+        assert!(migrations.is_empty(), "no migration for explicit choices: {migrations:?}");
+
+        let clash = LocalEgressConfig::from_json(r#"{"version":1,"core":"clash-rs"}"#)
+            .expect("clash-rs selection parses");
+        assert_eq!(clash.core, CoreKind::ClashRs);
+        assert_eq!(serde_json::to_string(&clash).expect("serialize").contains("\"core\":\"clash-rs\""), true);
     }
 
     #[test]

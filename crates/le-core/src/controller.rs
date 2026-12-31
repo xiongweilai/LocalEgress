@@ -440,6 +440,23 @@ impl ControllerClient {
         Ok(Self { cfg, agent })
     }
 
+    /// A bounded client for 1 s live sampling (M5): a dead controller must not stall the heartbeat.
+    pub fn with_timeout(path: &Path, timeout: Duration) -> Result<Self, ControllerError> {
+        let text = std::fs::read_to_string(path).map_err(|err| ControllerError::Record {
+            detail: format!("{}: {err}", path.display()),
+        })?;
+        let cfg = ControllerConfig::from_json(&text).map_err(|err| ControllerError::Record { detail: err.to_string() })?;
+        let agent = ureq::Agent::new_with_config(
+            ureq::Agent::config_builder()
+                .proxy(None)
+                .timeout_global(Some(timeout))
+                .http_status_as_error(false)
+                .max_redirects(0)
+                .build(),
+        );
+        Ok(Self { cfg, agent })
+    }
+
     /// Load `data\controller.json` and build a client in one step.
     pub fn load(path: &Path) -> Result<Self, ControllerError> {
         let text = std::fs::read_to_string(path).map_err(|err| ControllerError::Record {
@@ -494,6 +511,17 @@ impl ControllerClient {
         let snapshot = self.get_configs()?;
         self.verify(&snapshot, expect)?;
         Ok(snapshot)
+    }
+
+    /// `GET /traffic` — instantaneous `{up, down}` bytes/s from the controller (M1/M4).
+    pub fn get_traffic(&self) -> Result<(u64, u64), ControllerError> {
+        let (code, text) = self.send(Method::Get, "/traffic", None)?;
+        self.expect_success(code, &text, "GET /traffic")?;
+        let value = self.parse_json(&text, "GET /traffic")?;
+        let read = |key: &str| -> u64 {
+            value.get(key).and_then(Value::as_u64).unwrap_or(0)
+        };
+        Ok((read("up"), read("down")))
     }
 
     /// `GET /connections` — read-only, used by the upstream discovery in R2.

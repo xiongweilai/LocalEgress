@@ -15,6 +15,8 @@ export interface StatusSnapshot {
   proxyEnable: number;
   proxyServer: string;
   mihomoPid: number;
+  /** Core the service is actually running (`mihomo` | `clash-rs`); empty in an older snapshot. */
+  coreKind: string;
   preset: string;
   service: string;
   lastError: string;
@@ -39,6 +41,8 @@ export interface StatusSnapshot {
   followMessage: string;
   /** The upstream audit — the single source of the check table and the capsule (2.3.0). */
   audit: AuditStatus;
+  takeover: TakeoverStatus;
+  live: LiveData;
 }
 
 export type Verdict = "pass" | "leak" | "untested";
@@ -73,6 +77,95 @@ export interface AuditReport {
   message: string;
 }
 
+/** I1 补位中心：2.3.2 j4.8 强杀状态，由服务层 status.json → audit.kill 发布，窗口只读与作答。 */
+export interface KillCandidateDto {
+  friendlyName: string;
+  instanceId: string;
+  /** `own` | `foreign` | `unknown`. */
+  class: string;
+  /** `name-not-ours`, `foreign-holder`, `route-holds-default`, `desc-other-product`, `own-core-running`, `stale-node`. */
+  evidence: string;
+  /** PnP status word (`OK`, `Unknown`, …). */
+  status: string;
+  /** Adapter ifIndex; 0 when the PnP node has no adapter. */
+  ifIndex: number;
+  stale: boolean;
+  carriesDefault: boolean;
+}
+
+export interface KillOfferDto {
+  /** `""` | `offered` | `skipped` | `executing` | `done`. */
+  state: string;
+  since: string;
+  device: string;
+  deviceName: string;
+  deviceClass: string;
+  evidence: string;
+  trigger: string;
+  triggerEvidence: string;
+  carryV6: boolean;
+  appliedThisHour: number;
+  limitThisHour: number;
+  result: string;
+  resultNote: string;
+  recheck: string;
+  skipReason: string;
+  restore: boolean;
+  candidates: KillCandidateDto[];
+}
+
+/** K: the service-owned takeover state machine published in status.json. */
+export interface TakeoverStatus {
+  /** `standby` | `entering` | `taken-over` | `releasing`. */
+  phase: string;
+  /** Persisted intent: `takeover` | `release` | `""`. */
+  intent: string;
+  since: string;
+  reason: string;
+  steps: string[];
+  elapsedMs: number;
+  verify: string;
+  verifyAt: string;
+  timeoutMs: number;
+  requestedBy: string;
+  /** 6.1.0: `blocked` while the temporary public-IPv6 block is on, `off`, `skipped:…` or `failed:…`. */
+  ipv6Guard?: string;
+}
+
+/** M: one real 1 s controller sample; gaps are omitted, never interpolated. */
+export interface LiveSample {
+  time: string;
+  up: number;
+  down: number;
+}
+
+export interface LiveConnection {
+  process: string;
+  destination: string;
+  rule: string;
+  outbound: string;
+}
+
+/** M: real controller data only. `None` means "no reading", never zero and never an estimate. */
+export interface LiveData {
+  source: string;
+  updatedAt: string;
+  ok: boolean;
+  error: string;
+  upBps: number | null;
+  downBps: number | null;
+  active: number | null;
+  rows: LiveConnection[];
+  exitIp: string;
+  exitCountry: string;
+  adapterName: string;
+  adapterIfIndex: number;
+  defaultRouteOwner: string;
+  verifyResult: string;
+  verifyAt: string;
+  samples: LiveSample[];
+}
+
 export interface AuditStatus {
   /** `checking` | `passed` | `leak-found` | `patching` | `upstream-down`; empty when the audit is off. */
   state: string;
@@ -87,53 +180,8 @@ export interface AuditStatus {
   last: AuditReport | null;
   /** T3.2: leaks seen before with the same fingerprint, persisted across restarts (`data/known-leaks.json`). */
   knownLeaks: KnownLeak[];
-  /** j4.8: the strong-kill offer, its gates and its outcome. Absent in 2.3.1 snapshots. */
-  kill?: KillStatus;
-}
-
-/** j4.8 (K7.3): one TUN device as the service classified it. */
-export interface KillCandidate {
-  instanceId: string;
-  friendlyName: string;
-  /** `own` | `foreign` | `unknown`. */
-  class: string;
-  /** `name-not-ours`, `foreign-holder`, `route-holds-default`, `desc-other-product`, `own-core-running`,
-   *  `stale-node`. */
-  evidence: string;
-  /** The PnP status word (`OK`, `Unknown`, …) the device table carried. */
-  status: string;
-  /** The adapter's ifIndex; 0 when the node has no adapter in the IP stack. */
-  ifIndex: number;
-  /** True when this device carries `0.0.0.0/0` — the only device a kill may be offered for. */
-  carriesDefault: boolean;
-  /** True for a residual PnP node left behind by a closed product: told, never offered. */
-  stale: boolean;
-}
-
-export interface KillStatus {
-  /** `""` | `offered` | `skipped` | `executing` | `done`. */
-  state: string;
-  since: string;
-  device: string;
-  deviceName: string;
-  deviceClass: string;
-  evidence: string;
-  /** `p2` | `p5` | `p2+p5`. */
-  trigger: string;
-  triggerEvidence: string;
-  /** The core's `ip.ipv6` when the offer was made: on `false` the card must say p2 survives the kill. */
-  carryV6: boolean;
-  /** `no-leak` | `no-foreign-device` | `upstream-down` | `patching` | `cooling` | `capped` | `silenced` | `restored`. */
-  skipReason: string;
-  appliedThisHour: number;
-  limitThisHour: number;
-  /** `ok` | `rolled-back` | `rollback-failed` | `kill-failed` | `refused`. */
-  result: string;
-  resultNote: string;
-  /** `p2:pass,p5:leak,p7:untested`. */
-  recheck: string;
-  restore: boolean;
-  candidates: KillCandidate[];
+  /** j4.8: the strong-kill offer, its gates and its outcome; published by the service in status.json. */
+  kill?: KillOfferDto | null;
 }
 
 /** T3.2: one leak already recorded, so a daily repeat is not dressed up as a new finding. */
@@ -229,6 +277,27 @@ export interface ConfigDto {
   logKeep: number;
   controllerEnabled: boolean;
   controllerPort: number;
+  /** Selected core (`mihomo` | `clash-rs`). H1: absent means `clash-rs`. */
+  coreKind: string;
+  autoPatch: boolean;
+  auditEnabled: boolean;
+  auditMaxAgeS: number;
+  auditDebounceS: number;
+}
+
+/** H2 核心管理: service-collected fingerprint facts; the GUI only displays them. */
+export interface CoreInfoDto {
+  coreKind: string;
+  version: string;
+  controllerOk: boolean;
+  tunEnable: boolean;
+  tunAdapter: string;
+  adapterPresent: boolean;
+  expectedProcess: string;
+  processName: string;
+  processRunning: boolean;
+  fakeIpPool: string;
+  configGenerated: boolean;
 }
 
 export type CheckState = "ok" | "warn" | "bad" | "unknown";
@@ -395,6 +464,10 @@ export interface SettingsEditDto {
   logKeep: number;
   agentCompat: boolean;
   agentCompatDomains: string[];
+  autoPatch?: boolean;
+  auditEnabled?: boolean;
+  auditMaxAgeS?: number;
+  auditDebounceS?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -472,6 +545,7 @@ export const readVersion = () => invoke<VersionDto>("read_version");
 export const listListeners = () => invoke<ListenerDto[]>("list_listeners");
 export const listAdapters = () => invoke<AdaptersDto>("list_adapters");
 export const readConfig = () => invoke<ConfigDto>("read_config");
+export const readCoreInfo = () => invoke<CoreInfoDto>("read_core_info");
 export const readChecks = () => invoke<CheckDto[]>("read_checks");
 export const readConnections = () => invoke<ConnectionsDto>("read_connections");
 
@@ -487,20 +561,30 @@ export const requestAudit = () => invoke<RecoveryDto>("request_audit");
 /** A consented patch (`j4.1` … `j4.4`). For `j4.3` the window clears the residue before asking. */
 export const requestPatch = (item: string) => invoke<RecoveryDto>("request_patch", { item });
 /**
- * j4.8: the operator's answer to a strong-kill offer — `approved` (remove the offered device), `rejected` (not
- * this device for this leak again in this session) or `restore` (undo the last kill). `reoffer` forgets the
- * session's refusals for the current leak so the offer may come back; the service decides through the same gate.
- * The window never removes a device itself.
+ * I1: the operator's answer to a strong-kill offer — `approved` (remove the offered device), `rejected` (not
+ * this device for this leak again in this session), `restore` (undo the last kill) or `reoffer` (clear this
+ * leak's refusals for the session and let the same gate decide again). The window never removes a device itself.
  */
+/** K: active takeover or release intent; the service owns heal, spawn, verify, rollback and re-check. */
+export const requestTakeover = (intent: "takeover" | "release") =>
+  invoke<RecoveryDto>("request_takeover", { intent });
 export const requestKill = (
   decision: "approved" | "rejected" | "restore" | "reoffer",
   device: string,
   deviceName: string,
 ) => invoke<RecoveryDto>("request_kill", { decision, device, deviceName });
+/** Service-side core switch; the service verifies and rolls back on failure. */
+export const requestCoreSwitch = (target: string) =>
+  invoke<RecoveryDto>("request_core_switch", { target });
 export const openRoot = () => invoke<void>("open_root");
 export const copyText = (text: string) => invoke<void>("copy_text", { text });
 export const hideWindow = () => invoke<void>("hide_window");
 export const quitApp = () => invoke<void>("quit_app");
+/**
+ * Reported the moment `app-exiting` arrives, so `data/logs/gui-exit.log` carries the webview side of the exit
+ * timeline next to the GUI's own lines. The returned stamp is the one written to the log.
+ */
+export const noteExitVisible = () => invoke<string>("note_exit_visible");
 
 export const probeExitIps = (force: boolean) => invoke<ProbeDto>("probe_exit_ips", { force });
 export const cachedExitIps = () => invoke<ProbeDto | null>("cached_exit_ips");

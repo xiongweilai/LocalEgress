@@ -2,80 +2,119 @@
 
 The Rust + Tauri line. The legacy C# 1.1.7 client lives on the `legacy-csharp` branch and is not listed here.
 
-## 2.3.2 — 2026-12-29
+## 5.1.0 — 2026-12-30
 
-**j4.8: the one item that removes something which is not ours, and only after the operator nods.** (施工包
-`展开稿与施工包-强杀对面TUN.md`; mechanism and log contract in `docs/雷霆检查-2.3.2-强杀对面TUN.md`.)
+**The exit batch: quitting leaves nothing behind, DNS goes out over the proxy instead of the carrier, a v4-only
+tunnel stops swallowing every AAAA, and the window that says goodbye is actually on screen.**
 
-### Added — j4.8 (K1–K7)
+### Fixed — quitting leaves the machine as it found it
 
-- **K1 classification** (`le-service::kill_foreign::classify`): `own` / `foreign` / `unknown`, and `foreign`
-  needs **two independent evidence classes** (`name-not-ours`, `foreign-holder`, `route-holds-default`,
-  `desc-other-product`). A shared friendly name is not evidence: 2.3.1 field, our tunnel and the other VPN are
-  both `Meta`. While our own core runs, **every device is `unknown`** — two identical adapters cannot be told
-  apart in the PnP view, and a guess there deletes our own tunnel.
-- **K2 gate** (`audit::kill_decision`, pure): only this round's `p2`/`p5` leak triggers; `untested`, the
-  sentinel and p7-alone never do. Skips are their own words — `no-leak`, `no-foreign-device`, `upstream-down`,
-  `patching`, `silenced`, `cooling`, `capped`.
-- **K3 consent**: the service only publishes an offer (`status.json` → `audit.kill`); the window writes
-  `data/kill-request.json` (`approved`/`rejected`/`restore`), consumed once. An approval that names a device the
-  service did not offer is refused. Nothing here can run on a timer (X8).
-- **K4 execution**: snapshot → re-classify → `kill-apply` → `pnputil /remove-device <instance id>` (≤2 attempts)
-  → the PnP table asked again → takeover through the same heal/spawn/verify as a normal start → one full
-  re-check read back **per item** (`p2:…,p5:…,p7:…`). No process is ever touched (X7).
-- **K5 rollback and restore**: a kill that does not clear every triggering leak is rolled back, half-fixed
-  included (V3); a failed removal or a dead core leaves `restore=true` and the entry reachable. Restore stops
-  our tunnel and clears our state — the removed adapter belongs to the other product and it rebuilds it.
-- **K6 timers**: `data/kill-state.json` keeps executions for the 5-minute cooldown and the 3-per-hour cap, keyed
-  by **friendly name** (a rebuilt device gets a new guid); a declined device+leak pair is remembered in
-  `data/kill-declined.json` and is not offered again this session.
-- **K7 evidence lines**: `kill-classify`, `kill-offer`, `kill-skip`, `kill-decision`, `kill-apply`, `kill-exec`,
-  `kill-result`, `kill-rollback`, `kill-restore`.
-- **Window**: a strong-kill card on the checks page — identity, evidence, trigger evidence, what it can and
-  cannot fix (`ip.ipv6=false` ⇒ "this will not clear P2"), what it costs, how many are left this hour, approve
-  (two clicks) / not this time / undo the last kill.
-- **Version 2.3.2** across the workspace and `scripts/package.ps1`; `docs/雷霆检查-2.3.2-未测试清单.md` lists
-  what this commit did **not** verify (B1–B6 have no real-machine evidence yet).
+- **Quit hands the tunnel back before it leaves.** `quit()` (tray *and* the in-window quit, which used to call
+  `app.exit(0)` straight away) writes the same one-shot release the button writes, waits — bounded at 5 s — for
+  `standby`, and only then restores a still-live loopback system proxy and exits. 5.0 exited with the service
+  still carrying the tunnel, so `LocalEgress-TUN` outlived the window with a default route nothing served:
+  "internet only, no LAN".
+- **`stop()` cleans up too**: `remove_stale_adapter_detailed`, `flush_dns_cache` (it had no caller at all),
+  `adapter=false`, phase back to `standby`, live samples cleared for standby.
+- **The exit overlay is drawn before the work.** The window is un-minimised, shown, raised above other windows
+  and focused; `app-exiting` is emitted before any release work starts; the 3 s minimum is counted from the
+  press rather than from the release, so a slow release extends it instead of eating it. The real reason the
+  animation was never visible is simpler and worse: the capability granted only `core:window:allow-start-dragging`,
+  so every `listen()` — `plugin:event|listen` — was **denied**, its promise rejected, and the handler that sets
+  `exiting` never ran. `core:event:default` is now granted, the overlay's backdrop is an explicit colour
+  (`bg-sheet/90` was silently dropped, because `sheet` is a bare `var(--bg)` Tailwind cannot apply opacity to),
+  and `data/logs/gui-exit.log` carries the GUI's lines next to the webview's `app-exiting received` line.
 
-### Fixed — after the review (`审查-j4.8强杀.md`)
+### Fixed — DNS
 
-- **A rejection lasts the session, not the install.** `data/kill-declined.json` is gone (memory only): a service
-  restart asks again, and the card carries a **重新申请** entry (`decision=reoffer`) that clears this leak's
-  refusals and lets the same gate decide — cooling and the hourly cap still apply.
-- **`foreign-holder` is attributed, not sprayed.** `core_holders` answers a machine-wide question, so the fact is
-  attached to a device only when exactly one Wintun device exists (`kill_foreign::holder_is_attributable`). Two
-  adapters on one machine can no longer be called another product's on a stranger's process plus one weak
-  class; tests cover the two-device shape that used to misfire and the single-device B1 shape.
-- **Log names recorded.** The K7 section of the doc now maps every name in the package to the implemented one and
-  says which are new (`kill-skip`, `kill-rollback`) and which are not implemented (`decision=expired`).
+- **Foreign resolvers are DoH over the proxy**: `https://1.1.1.1/dns-query#PROXY`, `https://8.8.8.8/dns-query#PROXY`
+  with `respect-rules: true`, so resolver traffic rides the same rules as the answers it returns.
+- **Domestic upstreams can no longer be pushed into the proxy**: `223.5.5.5` and `119.29.29.29` are pinned
+  `IP-CIDR,…,/32,DIRECT,no-resolve` ahead of the geo rules, which also means a missing `country.mmdb`
+  (with its `GEOIP,CN` hole) cannot send them to `MATCH,PROXY`.
+- **A leftover `UDP 443 REJECT` no longer kills a domestic app's QUIC**: it now sits after the user's
+  `PROCESS-NAME,…,DIRECT` rules (`PROCESS-NAME,Doubao.exe,DIRECT` before it), and before `GEOSITE/GEOIP`.
+- **SMHNR (Smart Multi-Homed Name Resolution) is suppressed for the duration of a takeover.** The prior state
+  is persisted to `data/smhnr-backup.json` first, `DisableSmartNameResolution=1` is written under
+  `HKLM\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient`, and release, rollback, stop and the boot sweep
+  restore it symmetrically — deleted when it never existed, a foreign `1` never overwritten. A failure is a log
+  line, never a blocked takeover. Real machine, one takeover round trip:
+  `19:57:03 smhnr action=suppress result=sealed by=gui` → `19:59:32 smhnr action=restore result=deleted`.
 
-### Fixed — after the B1 field run (`整改包三-j4.8真机.md`)
+### Fixed — a v4-only tunnel is no longer an IPv6 black hole
 
-The first field run of 2.3.2 (2026-12-29 09:33) produced no card, and the log said why: three Wintun nodes, all
-`unknown`, `Meta evidence=none`, `kill-skip reason=no-foreign-device foreign=0`, repeated every ~3 seconds.
+- `ipv6: false` no longer writes `"::/0"` into `tun.route-address`, and no longer writes `tun.gateway-v6` or
+  `dns.fake-ip-range6`. Before this, AAAA answers were swallowed by a tunnel the machine had no IPv6 egress for:
+  1488 `os error 10022` lines in 11 minutes and every dual-stack domestic site timing out at 8 s, while proxy
+  sites stayed green because they resolve and connect at the far end. The fork translation layer and the mihomo
+  renderer both assert the invariant in `check()`, in both directions.
 
-- **The device↔adapter join never matched.** `Get-NetAdapter` spells the id `SWD\Wintun\{…}` while the PnP table
-  spells it `SWD\WINTUN\{…}`; the comparison was `-ceq`, so every device came back with `ifIndex=0` and an empty
-  description — `route-holds-default` and `desc-other-product` could not speak at all. Now `-ieq`, and
-  `-IncludeHidden` keeps a disconnected adapter in the join.
-- **`foreign-holder` is attributed per device by the default route** (`kill_foreign::holder_instance`): a TUN-mode
-  core only captures traffic through the adapter that carries `0.0.0.0/0`, and a node without an adapter cannot be
-  held. The fact lands on that single adapter; two carriers or none ⇒ nobody. The old "exactly one Wintun device"
-  rule meant a three-node machine attributed it to nobody, which is exactly what B1 hit.
-- **A residual node is never a target.** `stale-node` is recorded and explained, never counted as a positive class,
-  and a node without an adapter is always `unknown`.
-- **The offer only names the leak's path** (`audit::kill_offer_target`): `foreign` **and** `carriesDefault`. A
-  device with no default route is listed but never offered, and the gate says so in its own word —
-  `foreign-no-default-route`. Killing an adapter the traffic never crosses would disconnect somebody's VPN and
-  leave the leak in place.
-- **`silenced` / `capped` were unreachable**: the "no device to remove" door closed first, so the refusal state and
-  its 重新申请 entry could never appear. Those two now pass that door.
-- **`kill-classify` / `kill-skip` are written per change** (`ClassifyLog` / `SkipLog`), plus one `class=gone` row
-  when a node disappears. A wall of identical rows is not evidence.
-- **The checks page names every device it looked at**, with each evidence class in words, "residual node (no
-  adapter)" and "carries no default route" spelled out — the card appears even when the gate offered nothing.
+### Changed — checks that name the next step
+
+- **30 s confirmation bar** after a takeover lands: keep it, release now, or let it release itself and restore
+  the proxy — with a UI state machine, cancellation on a manual release, and unit tests for the countdown.
+- **p7** reports `foreign-fake-ip` with the sample (`claude.ai=198.18.0.25`) when another TUN's fake-IP pool
+  answers, instead of a generic leak.
+- **A competing TUN** (`rival-tun`) is a row on the check table, and every `untested` / `leak` row carries a
+  one-line next step ("stop the other tool's TUN mode and keep only its 11808 port").
+- **The first beat of a fresh service** publishes `takeover.phase: "standby"` explicitly, instead of an empty
+  string that the stop path read as "already fine".
+
+## 5.0.0 — 2026-12-30
+
+**State governance closeout: the TUN name follows the core that runs, the takeover moment gets a real first
+reading, the sample clock is readable, routing rules are reachable in the five zones, and the exit-IP card stops
+printing a literal `{AT}`.**
+
+### Release
+
+- **Version is 5.0.0 everywhere it is read**: `Cargo.toml` (`[workspace.package] version`), `crates/le-gui/tauri.conf.json`,
+  and `scripts/package.ps1` no longer hardcodes it — the script parses the workspace version out of `Cargo.toml`, so a
+  release can no longer ship a stale number.
+
+### Fixed — the TUN device is named by the running core, not by a leftover field
+
+- `le-core::config::tun_device_name(core, tun)` is the single source of the device name: mihomo keeps
+  `tun.adapter_name`, the clash-rs fork always uses `FORK_TUN_DEVICE_ID` (`LocalEgress-TUN`). `expected_tun_adapter_name_for`
+  now delegates to it, `LiveState` stores the whole `TunConfig` and resolves the name at read time
+  (`tunnel_is_up(core)`), `verify_core_ready` checks the core it is verifying (`ReadyCheck::core`) instead of the boot
+  copy, and `release_takeover` cleans the device of the *active* core. Before this, an install whose config still said
+  `"Meta"` reported `adapter=false` forever, which kept `status.health` false, which kept the live sampler behind a gate
+  that never opened — "no reading", an incomplete evidence chain and a direct-exit label on a taken-over machine.
+
+### Fixed — readings
+
+- **First reading at the moment of takeover**: `handle_takeover` samples once after the re-check and before the final
+  publish, so the window no longer spends its first seconds on an empty sample.
+- **Sample clock**: the service wrote `YYYY-MM-DD HH:MM:SS` while the view parsed only `HH:MM:SS`, so freshness was
+  permanently `NaN` ("data expired") and the curve broke at every point. `clock_time()` writes `HH:MM:SS` into
+  `sample.time` (the full stamp stays in `updatedAt`) and `derive.ts` reads the clock tail of either form.
+- **Process image**: `image_name_by_pid` (Toolhelp snapshot `PROCESSENTRY32W.szExeFile`) answers when `OpenProcess`
+  cannot — an unelevated window could not open a core started by the SYSTEM service, so the column read `—`.
+
+### Changed — five zones
+
+- **Settings header** reads `readCoreInfo()` at mount: `配置文件 {state} · 控制器端口 {port} · 核心 {core}` plus
+  `TUN{name}` and `(stack)` only while the running core is mihomo. The literal `TUN Meta (gvisor)` that came from a
+  legacy config value is gone.
+- **Exit IP card**: the `m.exitIp` template carried `{at}` but was called without it, so the literal placeholder was
+  printed; the value and its completion time already have their own line, so the placeholder was removed.
+- **Relay center**: `j4.1` / `j4.3` borrowed the strong-kill sentence "没有可杀的理由"; they now have their own gate
+  wording (`repair.gate.j41` / `repair.gate.j43`) and `j4.1` says "no patch to apply" when v6 blocks it.
+- **Routing rules card** in Core management: preset, rule count against the cap, the first five rules read-only,
+  expand/collapse, and one `重载规则` button that reloads through the controller and prints the `GET /configs`
+  read-back (`rules=<n>`, `rules[0]=<type>`).
+
+### Stance — IP leaks (scheme B)
+
+- The upstream audit keeps its two-step honesty: **standby only tells**, and after takeover the same probes measure
+  again and the window repeats what they read. A probe left `untested` (P3 DNS ownership is a sentinel by design, and
+  P2/P5 need a live takeover) stays `untested`; a surviving leak is reported as surviving, with its first sighting.
+- No document claims full cure of the leak families. See `docs/v5.0.0-真机验收与未测试清单.md` for what was measured
+  on a real install and what was not.
 
 ## 2.3.1 — 2026-12-29
+
 
 **After the first real-machine run of 2.3.0: the probes measure again, standby stops looking broken, and a known
 WebRTC leak stops reading like news.** (整改施工包二 T1–T5; merge and tags stay frozen.)

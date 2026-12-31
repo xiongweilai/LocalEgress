@@ -17,7 +17,12 @@
 //! assert!(!status.recovery_is_blocked());
 //! ```
 
+/// Fork core image name (F3): LocalEgress-owned process identity, no
+/// `clash`/`mihomo`/`Meta` brand string. Lives in `bin\clash-rs\`.
+pub const FORK_CORE_EXE: &str = "LocalEgress-Engine.exe";
+
 pub mod audit;
+pub mod clashrs;
 pub mod config;
 pub mod connections;
 pub mod controller;
@@ -35,6 +40,7 @@ pub mod rendered;
 pub mod rules;
 pub mod shutdown;
 pub mod status;
+pub mod takeover;
 pub mod version;
 pub mod win;
 
@@ -43,10 +49,12 @@ pub use audit::{
     ProbeResult, Verdict, PROBE_COUNT,
 };
 pub use config::{
-    AuditConfig, ConfigError, ControllerSection, DnsConfig, DnsMode, GeoConfig, GovernorConfig, IpConfig,
-    LocalEgressConfig, PathsConfig, ProxyAction, ProxyPolicyConfig, ProxyPolicyMode, RulesConfig,
-    RulesPreset, SupervisorConfig, TunConfig, TunStack, UpstreamConfig, UpstreamKind, CONFIG_VERSION,
+    AuditConfig, ConfigError, ControllerSection, CoreKind, DnsConfig, DnsMode, GeoConfig,
+    GovernorConfig, IpConfig, LocalEgressConfig, PathsConfig, ProxyAction, ProxyPolicyConfig,
+    ProxyPolicyMode, RulesConfig, RulesPreset, SupervisorConfig, TunConfig, TunStack,
+    UpstreamConfig, UpstreamKind, CONFIG_VERSION,
 };
+pub use config::tun_device_name;
 pub use connections::{summarize as summarize_connections, ConnectionsSummary};
 pub use controller::{ControllerClient, ControllerConfig, ControllerError, Expectation};
 pub use diag::{classify_ipv4, redact, Ipv4Class, Redaction};

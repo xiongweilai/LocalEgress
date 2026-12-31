@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use le_core::clashrs;
+use le_core::config::CoreKind;
 use le_core::controller::{ControllerClient, Expectation};
 use le_core::follow::{FollowCandidate, FollowDecision, FollowGuard};
 use le_core::fsx::{atomic_write, read_text, local_stamp, RotatingLogger};
@@ -26,9 +28,12 @@ use le_core::probe::{handshake_kind, probe_kind};
 use le_core::render;
 use le_core::shutdown::{consume_clean, mark_clean, ExitKind};
 use le_core::status::StatusSnapshot;
+use le_core::takeover::{TakeoverEvent, TakeoverIntent, TakeoverState, TAKEOVER_TIMEOUT_MS};
 use le_core::win::adapter;
 use le_core::win::listeners::{list_tcp_listeners, TcpListenerInfo};
+use le_core::win::pregate;
 use le_core::win::process::{path_of, pids_under, start_ticks};
+use le_core::win::route;
 use le_core::{AppPaths, LocalEgressConfig};
 
 use crate::audit_runner::{self, AuditRuntime, Startup};
@@ -71,8 +76,10 @@ const RECOVERY_COOLDOWN: Duration = Duration::from_secs(5);
 
 use crate::core_proc::{self, CoreProcess, CoreSpec};
 use crate::hotspot::{self, Action as HotspotAction, Binding, Machine as HotspotMachine, Phase};
-use crate::tun_heal;
 use crate::kill_foreign::{self, KillBook};
+use crate::live::{self, LiveSampler};
+use crate::takeover as takeover_io;
+use crate::tun_heal;
 
 /// Lab override for the core command line; unset in production.
 pub const CORE_CMD_ENV: &str = "LOCALEGRESS_CORE_CMD";
@@ -98,6 +105,18 @@ pub struct SupervisorConfig {
     /// Who asked this process to stop: `scm`, `console` or `unspecified`. Recorded in the cutover line (R2.7)
     /// so an overlay upgrade's stop request is attributable.
     pub stop_source: &'static str,
+    /// v6.1.1: readings fed to the network pre-gate instead of the live machine. Only a lab sets this (the
+    /// stub-core tests must be able to exercise a refusal without depending on the host's tunnel table).
+    pub pregate_readings: Option<PregateReadings>,
+}
+
+/// The three live facts the network pre-gate judges, gathered together so a test can hand in fixtures.
+#[derive(Debug, Clone)]
+pub struct PregateReadings {
+    pub ours: String,
+    pub default_route_device: String,
+    pub foreign_tun_device: String,
+    pub dns: Vec<(String, String)>,
 }
 
 impl SupervisorConfig {
@@ -117,6 +136,7 @@ impl SupervisorConfig {
             core_command,
             hermetic: false,
             stop_source: "unspecified",
+            pregate_readings: None,
         }
     }
 }
@@ -152,11 +172,18 @@ impl Supervisor {
     /// Run until `stop` is set. The caller owns the flag (console handler, SCM handler or a test).
     pub fn run(&self, stop: &AtomicBool) -> RunOutcome {
         let paths = AppPaths::from_root(self.cfg.root.clone());
-        let settings = read_settings(&paths);
+        let loaded = read_settings_loaded(&paths);
+        let settings = loaded.settings;
+        let mut active_core = settings.core;
         let logs = Logs {
             guard: RotatingLogger::from_supervisor(paths.logs_dir().join("guard.log"), &settings.supervisor),
             watcher: RotatingLogger::from_supervisor(paths.logs_dir().join("watcher.log"), &settings.supervisor),
         };
+        // H1/H4: every absent field migrated to the 3.0 default is written to the log, never applied in silence.
+        for line in &loaded.migrations {
+            logs.watcher.write_line(line).ok();
+            logs.guard(line);
+        }
         // The evidence layer's own memory of this run (R2/L1, L6): every tunnel transition and spawn is written
         // here as it happens, so a later reader can count restarts instead of inferring them from gaps.
         let mut ledger = Ledger::new();
@@ -224,19 +251,38 @@ impl Supervisor {
             // `hotspotCompat` in the snapshot means "the TUN is yielded right now", not "the feature is
             // configured". The config flag lives in the runtime below; the snapshot starts honest: false.
             hotspot_compat: false,
+            core_kind: active_core.as_str().to_string(),
             ..Default::default()
         };
+        // K5: the persisted takeover intent is read before the first publish, so a window opened right after
+        // a restart already sees "意图接管·实际待机" instead of a silent standstill.
+        let boot_intent = takeover_io::load_intent(&paths);
+        if let Some(intent) = &boot_intent {
+            status.takeover.intent = intent.intent.clone();
+            status.takeover.requested_by = "boot".to_string();
+            if intent.word() == "takeover" {
+                status.takeover.reason = "服务重启后按接管意图恢复中".to_string();
+            }
+        }
         self.publish(&paths, &mut status, &logs);
+
+        // v5.1: a crash or a kill during a takeover leaves the resolver policy in place with nobody left to
+        // undo it. The backup file is the only proof we wrote it, so the first thing a new instance does is put
+        // it back; a boot that then takes over seals it again on purpose.
+        self.restore_parallel_dns(&paths, &logs);
+        // 6.1.0: same reason, one layer down — a crash during a v4-only takeover leaves the public-IPv6 block
+        // behind with nobody left to remove it. The rule is ours by name, so a new instance deletes it first.
+        self.restore_public_ipv6(&mut status, &logs);
 
         // The file the core is started with is rendered here, not shipped: a stale config from the previous
         // install would otherwise run with rules nobody asked for. A failed render is reported and does not
         // stop the service — the previous file stays, and `status.json` says what went wrong.
-        self.render_configs(&paths, &settings, &mut status, &logs);
+        self.render_configs(&paths, &settings, active_core, &mut status, &logs);
 
         let mut hotspot = HotspotRuntime::new(&paths, &settings, &logs);
         let mut live = LiveState::new(&settings);
         let mut follow = FollowGuard::new();
-        live.observe(&paths, &settings, &mut status);
+        live.observe(&paths, &settings, &mut status, active_core);
         self.publish(&paths, &mut status, &logs);
 
         // ---- the thunder check's gate (spec S1–S3) -------------------------
@@ -245,6 +291,9 @@ impl Supervisor {
         // behaviour this milestone replaces. The audit goes first; a core is only spawned when the user has
         // asked for a takeover (patch j4.1) or when the audit is switched off in the config.
         let mut audit = AuditRuntime::new();
+        // G1: the audit's core label starts at the core this run will spawn, and is refreshed each tick
+        // from status.core_kind so a live switch is seen at the next check.
+        audit.set_core(active_core);
         // T3.2: the leak book is loaded before the first check, so a leak the machine has carried since the
         // previous boot still reads as "known since <that time>", not as a fresh finding.
         audit.load_known(paths.known_leaks_file());
@@ -259,9 +308,27 @@ impl Supervisor {
         } else {
             Startup::Proceed
         };
+        // ---- v6.1.1: the hard network pre-gate, on the boot path too --------------
+        //
+        // The service is `Automatic` and the persisted intent still says "takeover", so a reboot used to walk
+        // straight into the deadlock: a rival TUN holding the fake-ip pool and the default route, our core
+        // spawned anyway, every packet pushed at an address only the rival understands. The gate runs before
+        // `heal_before_start` and before any spawn, so a hit cannot leave a half-started tunnel behind.
+        let startup = match startup {
+            Startup::Proceed => match self.net_pregate(active_core, &settings, &mut status, &logs, "boot-start") {
+                Some(_) => {
+                    status.takeover.verify.clear();
+                    status.takeover.verify_at.clear();
+                    self.publish(&paths, &mut status, &logs);
+                    Startup::Standby
+                }
+                None => Startup::Proceed,
+            },
+            other => other,
+        };
         if startup == Startup::Stop {
             logs.guard("stopped while waiting for the upstream; no TUN was created");
-            return self.stop(paths, &mut lease, None, &mut status, &logs, &mut ledger);
+            return self.stop(paths, &settings, active_core, &mut lease, None, &mut status, &logs, &mut ledger);
         }
         audit.set_fingerprint(&audit_runner::fingerprint(&status));
 
@@ -272,7 +339,7 @@ impl Supervisor {
             // Before a core can create its tunnel, the machine has to be free of the previous attempt: an
             // orphan core of ours still holding the adapter, and the adapter itself when a crash left it
             // behind.
-            let heal = self.heal_before_start(&paths, &settings, &logs, "boot-start");
+            let heal = self.heal_before_start(&paths, &settings, &logs, "boot-start", active_core);
             tun_baseline = heal.baseline;
             tun_healed = heal.healed;
             // A leftover adapter that could not be removed is a hard stop: the core would bind 9090, fail to
@@ -285,7 +352,7 @@ impl Supervisor {
                 }
                 None => {
                     ledger.tun(TunPhase::Starting, "boot-core-spawn", &logs.watcher);
-                    let spawned = self.start_core(&paths, &mut status, &logs, &mut ledger);
+                    let spawned = self.start_core(&paths, &mut status, &logs, &mut ledger, active_core);
                     if spawned.is_none() {
                         ledger.tun(TunPhase::NotServing, "core-did-not-start", &logs.watcher);
                     }
@@ -302,12 +369,14 @@ impl Supervisor {
                     &mut core,
                     ReadyCheck {
                         paths: &paths,
+                        core: active_core,
                         settings: &settings,
                         status: &mut status,
                         logs: &logs,
                         log_offset: core_log_mark,
                         tun_baseline: tun_baseline.clone(),
                         tun_healed,
+                        budget: None,
                     },
                 );
             if ready {
@@ -325,9 +394,51 @@ impl Supervisor {
                     "core {} answered on the controller port and the TUN adapter is up",
                     core.as_ref().map_or(0, CoreProcess::pid)
                 ));
-            } else if core.is_some() {
-                // Alive but not carrying: the verifier already wrote the reason, the ledger records the state.
-                ledger.tun(TunPhase::NotServing, "verify-failed", &logs.watcher);
+            } else {
+                if core.is_some() {
+                    // Alive but not carrying: the verifier already wrote the reason, the ledger records the state.
+                    ledger.tun(TunPhase::NotServing, "verify-failed", &logs.watcher);
+                }
+                // H1: a fresh install or an old config migrated onto the fork default must not be left broken.
+                // Roll back to mihomo through the existing switch-rollback chain and say so in the UI.
+                if let Some(target) = default_core_rollback_needed(loaded.core_origin, active_core) {
+                    let detail = if status.service == TUN_START_FAILED {
+                        format!("tun-start-failed: {}", status.last_error)
+                    } else if !status.recovery_blocked_reason.is_empty() {
+                        status.recovery_blocked_reason.clone()
+                    } else {
+                        "boot-verify-failed".to_string()
+                    };
+                    let reason = if detail.is_empty() { "boot-verify-failed".to_string() } else { detail };
+                    logs.watcher
+                        .write_line(&default_core_rollback_evidence_line(active_core, target, &reason))
+                        .ok();
+                    ledger.tun(TunPhase::NotServing, "default-core-boot-rollback", &logs.watcher);
+                    self.rollback_core_switch(
+                        &paths,
+                        &settings,
+                        target,
+                        None,
+                        &mut status,
+                        &logs,
+                        &mut core,
+                        stop,
+                        &mut tun_baseline,
+                        &mut tun_healed,
+                        &mut ledger,
+                        &reason,
+                    );
+                    active_core = target;
+                    audit.set_core(target);
+                    status.core_kind = target.as_str().to_string();
+                    if status.health {
+                        // Only the successful rollback gets the "已回退 mihomo" notice; a failed rollback
+                        // keeps rollback_core_switch's own error so it cannot look like a clean degrade.
+                        status.last_error = default_core_rollback_notice(target, &reason);
+                        status.service = "running".to_string();
+                        ledger.tun(TunPhase::Healthy, "default-core-rollback-ok", &logs.watcher);
+                    }
+                }
             }
         } else {
             // Standby is a real state, not a failure: the service holds the lease, publishes, and carries
@@ -353,28 +464,56 @@ impl Supervisor {
                 .as_ref()
                 .and_then(|report| report.tier)
                 .map_or("none", |tier| tier.as_str());
+            // v6.1.1: a hit on the network pre-gate is not the audit's standby. Naming the gate that held the
+            // machine is what lets the operator tell "waiting for the upstream" from "the other TUN is still
+            // holding the pool", which look identical in the state alone.
+            let gate = if status.takeover.reason.is_empty() { "audit-standby" } else { "net-pregate" };
             logs.watcher
                 .write_line(&evidence::line(
                     "tun-state",
                     &[
                         ("to", TunPhase::NotStarted.as_str()),
-                        ("reason", "audit-standby"),
+                        ("reason", gate),
                         ("tier", tier),
                     ],
                 ))
                 .ok();
-            logs.guard(&format!(
-                "audit gate: standing by without a TUN (state {})",
-                if status.audit.state.is_empty() { "checking" } else { &status.audit.state }
-            ));
+            if gate == "net-pregate" {
+                logs.guard(&format!("network pre-gate: standing by without a TUN ({})", status.takeover.reason));
+            } else {
+                logs.guard(&format!(
+                    "audit gate: standing by without a TUN (state {})",
+                    if status.audit.state.is_empty() { "checking" } else { &status.audit.state }
+                ));
+            }
         }
         // Remember when a start ended in a TUN failure, so a recovery asked for seconds later does not spawn
         // straight back into the same wall.
         let mut last_tun_fail = (status.service == TUN_START_FAILED).then(Instant::now);
 
+        // K5: on boot, if the core is healthy and the persisted intent is takeover, publish the taken-over
+        // state with the boot verify as evidence; otherwise restore once on the first loop tick.
+        let mut live_sampler = LiveSampler::default();
+        let mut boot_restore_pending = false;
+        if boot_intent.as_ref().is_some_and(|i| i.word() == "takeover") {
+            if status.health {
+                let stamp = local_stamp();
+                status.takeover.set_state(TakeoverState::TakenOver, &stamp);
+                status.takeover.verify = "ok".to_string();
+                status.takeover.verify_at = stamp.clone();
+                status.takeover.reason.clear();
+                status.takeover.step(format!("boot-restore: verify ok · {stamp}"));
+                self.takeover_line(&logs, "enter", &[("source", "boot"), ("result", "restored")]);
+                self.takeover_line(&logs, "result", &[("result", "ok"), ("verify", "ok"), ("source", "boot")]);
+                self.publish(&paths, &mut status, &logs);
+            } else {
+                boot_restore_pending = true;
+            }
+        }
+
         // j4.8 (K3.3/K6.4): the book that carries the two timers and the report the current offer was computed
         // from. The declined devices live **in memory only** — a rejection is "not this time", never a setting:
-        // a restart (or the manual 重新申请 entry) is a new chance to ask, which is what the review requires.
+        // a restart (or the manual 重新申请 entry) is a new chance to ask.
         let mut kill_book = KillBook::load(&paths.kill_state_file());
         let mut kill_declined: Vec<String> = Vec::new();
         let mut kill_offer_from: Option<String> = None;
@@ -383,6 +522,7 @@ impl Supervisor {
         let mut kill_skip_log = kill_foreign::SkipLog::default();
 
         let mut next_tick = Instant::now();
+        let mut next_sample = Instant::now();
         loop {
             if stop.load(Ordering::SeqCst) {
                 break;
@@ -394,6 +534,7 @@ impl Supervisor {
                 self.handle_patch(
                     &paths,
                     &settings,
+                    active_core,
                     &mut status,
                     &logs,
                     &mut audit,
@@ -408,12 +549,14 @@ impl Supervisor {
                 self.publish(&paths, &mut status, &logs);
             }
 
-            // 0b. j4.8's answer, consumed exactly once. Same contract as the patch request: the window writes
-            //     this file only from an explicit button, so "no file" means "no consent" and nothing runs.
+            // 0b. j4.8's answer (I1 wiring of the 2.3.2 grant), consumed exactly once. Same contract as the
+            //     patch request: the window writes this file only from an explicit button, so "no file" means
+            //     "no consent" and nothing runs.
             if let Some(request) = take_kill_request(&paths.kill_request_file()) {
                 self.handle_kill(
                     &paths,
                     &settings,
+                    active_core,
                     &mut status,
                     &logs,
                     &mut audit,
@@ -428,6 +571,107 @@ impl Supervisor {
                 );
                 last_tun_fail = (status.service == TUN_START_FAILED).then(Instant::now);
                 kill_offer_from = None;
+                // K4: a consented strong-kill already performed the takeover. Reflect its result in the
+                // takeover state so the two entries never disagree; a refusal cancels the pending takeover.
+                if status.takeover.intent == "takeover" {
+                    let stamp = local_stamp();
+                    match status.audit.kill.result.as_str() {
+                        "ok" if status.health => {
+                            status.takeover.set_state(TakeoverState::TakenOver, &stamp);
+                            status.takeover.verify = "ok".to_string();
+                            status.takeover.verify_at = stamp.clone();
+                            status.takeover.reason.clear();
+                            status.takeover.step("kill-gate: approved and taken over");
+                            self.takeover_line(&logs, "result", &[("result", "ok"), ("verify", "ok"), ("source", "kill-approved")]);
+                        }
+                        "refused" if request.decision_word() == "rejected" => {
+                            status.takeover.set_state(TakeoverState::Standby, &stamp);
+                            status.takeover.intent = "release".to_string();
+                            status.takeover.reason = "强杀已拒绝，主动接管取消".to_string();
+                            status.takeover.step("kill-gate: 拒绝，接管取消");
+                            takeover_io::save_intent(&paths, "release", "gui", &stamp);
+                            self.takeover_line(&logs, "result", &[("result", "refused"), ("reason", "kill-declined")]);
+                        }
+                        other if !other.is_empty() => {
+                            status.takeover.set_state(TakeoverState::Standby, &stamp);
+                            status.takeover.intent = "release".to_string();
+                            status.takeover.reason = format!("强杀后接管未完成：{other}");
+                            status.takeover.step(format!("kill-gate: {other}"));
+                            takeover_io::save_intent(&paths, "release", "gui", &stamp);
+                            self.takeover_line(&logs, "result", &[("result", "failed"), ("reason", other)]);
+                        }
+                        _ => {}
+                    }
+                }
+                self.publish(&paths, &mut status, &logs);
+            }
+
+            // 0c. K1/K2: one-shot active takeover/release request. The window only writes the intent;
+            //     heal, spawn, verify, 30 s rollback and release all belong to the service.
+            if let Some(request) = takeover_io::take_request(&paths.takeover_request_file()) {
+                self.handle_takeover(
+                    &paths,
+                    &settings,
+                    active_core,
+                    &mut status,
+                    &logs,
+                    &mut audit,
+                    &mut core,
+                    stop,
+                    &mut tun_baseline,
+                    &mut tun_healed,
+                    &mut ledger,
+                    &mut live_sampler,
+                    &request,
+                );
+                last_tun_fail = (status.service == TUN_START_FAILED).then(Instant::now);
+                self.publish(&paths, &mut status, &logs);
+            }
+
+            // 0d. K5: one restore attempt on boot when the persisted intent is takeover.
+            if boot_restore_pending {
+                boot_restore_pending = false;
+                let request = TakeoverIntent {
+                    intent: "takeover".to_string(),
+                    requested_by: "boot".to_string(),
+                    ..Default::default()
+                };
+                self.handle_takeover(
+                    &paths,
+                    &settings,
+                    active_core,
+                    &mut status,
+                    &logs,
+                    &mut audit,
+                    &mut core,
+                    stop,
+                    &mut tun_baseline,
+                    &mut tun_healed,
+                    &mut ledger,
+                    &mut live_sampler,
+                    &request,
+                );
+                last_tun_fail = (status.service == TUN_START_FAILED).then(Instant::now);
+                self.publish(&paths, &mut status, &logs);
+            }
+
+            // 0.5 A core-switch request (N1) is a service-layer action: it owns the stop, heal, spawn,
+            //     verify and automatic rollback. Nothing in the GUI touches adapters or processes.
+            if let Some(request) = take_core_switch_request(&paths.core_switch_request_file()) {
+                self.handle_core_switch(
+                    &paths,
+                    &settings,
+                    &mut active_core,
+                    &mut status,
+                    &logs,
+                    &mut core,
+                    stop,
+                    &mut tun_baseline,
+                    &mut tun_healed,
+                    &mut ledger,
+                    &request,
+                );
+                last_tun_fail = (status.service == TUN_START_FAILED).then(Instant::now);
                 self.publish(&paths, &mut status, &logs);
             }
 
@@ -533,7 +777,7 @@ impl Supervisor {
                             .ok();
                     }
                 }
-                let heal = self.heal_before_start(&paths, &settings, &logs, "recovery");
+                let heal = self.heal_before_start(&paths, &settings, &logs, "recovery", active_core);
                 let (tun_baseline, tun_healed) = (heal.baseline, heal.healed);
                 core = match heal.blocked {
                     Some(reason) => {
@@ -543,7 +787,7 @@ impl Supervisor {
                     }
                     None => {
                         ledger.tun(TunPhase::Starting, "recovery-core-spawn", &logs.watcher);
-                        let spawned = self.start_core(&paths, &mut status, &logs, &mut ledger);
+                        let spawned = self.start_core(&paths, &mut status, &logs, &mut ledger, active_core);
                         if spawned.is_none() {
                             ledger.tun(TunPhase::NotServing, "core-did-not-start", &logs.watcher);
                         }
@@ -558,12 +802,14 @@ impl Supervisor {
                         &mut core,
                         ReadyCheck {
                             paths: &paths,
+                            core: active_core,
                             settings: &settings,
                             status: &mut status,
                             logs: &logs,
                             log_offset: core_log_mark,
                             tun_baseline,
                             tun_healed,
+                            budget: None,
                         },
                     );
                 if ready {
@@ -608,7 +854,7 @@ impl Supervisor {
             if Instant::now() >= next_tick {
                 // The live facts first, the hotspot second: yielding the tunnel is what sets `adapter` to
                 // false in hotspot mode, and an observation taken afterwards must not argue with it.
-                if live.observe(&paths, &settings, &mut status) {
+                if live.observe(&paths, &settings, &mut status, active_core) {
                     logs.guard(&format!(
                         "config/localegress.json changed on disk; live state re-read: preset {}, upstream {}",
                         status.preset, status.active_upstream
@@ -625,6 +871,8 @@ impl Supervisor {
                 // The audit rides the heartbeat: one manual request, one upstream change, one expiry — all
                 // merged by its own debounce, so a flapping upstream cannot write a report per second.
                 if settings.audit.is_enabled() {
+                    // G1: the live core, not the boot-time settings cache, decides the P7 label and pool.
+                    audit.set_core(CoreKind::from_str_lossy(&status.core_kind));
                     let fingerprint = audit_runner::fingerprint(&status);
                     let base = status.clone();
                     let publish_audit = |state: &le_core::audit::AuditStatus| {
@@ -640,6 +888,7 @@ impl Supervisor {
                     self.refresh_kill(
                         &paths,
                         &settings,
+                        active_core,
                         &mut audit,
                         &logs,
                         core.is_some(),
@@ -656,168 +905,41 @@ impl Supervisor {
                 next_tick = Instant::now() + self.cfg.tick;
             }
 
+            // M5: one real controller beat per second while taken-over; standby publishes no live numbers.
+            if Instant::now() >= next_sample {
+                next_sample = Instant::now() + live::SAMPLE_PERIOD;
+                if status.takeover.taken_over() && status.health && core.is_some() {
+                    live_sampler.sample(&paths, &settings, &mut status, stop, active_core);
+                } else {
+                    live_sampler.standby(&mut status);
+                }
+            }
+
             sleep_unless_stopped(self.cfg.poll, stop);
         }
 
         hotspot.shutdown(&mut status, &logs);
-        self.stop(paths, &mut lease, core, &mut status, &logs, &mut ledger)
+        self.stop(paths, &settings, active_core, &mut lease, core, &mut status, &logs, &mut ledger)
     }
 
-    /// Execute a consented patch (J4) and record the outcome. Never reached without a request file: the
-    /// window writes one only from an explicit button, so nothing here runs on its own (J6/U6).
-    #[allow(clippy::too_many_arguments)]
-    fn handle_patch(
+    /// The Wintun inventory j4.8 reads: every device classified `own` / `foreign` / `unknown` from the PnP
+    /// table, the foreign-core count and the default-route table. One call site, so the card's list and the
+    /// offer's gate can never be built from two different readings.
+    fn foreign_inventory(
         &self,
         paths: &AppPaths,
         settings: &LocalEgressConfig,
-        status: &mut StatusSnapshot,
-        logs: &Logs,
-        audit: &mut AuditRuntime,
-        core: &mut Option<CoreProcess>,
-        stop: &AtomicBool,
-        tun_baseline: &mut Option<TunnelId>,
-        tun_healed: &mut bool,
-        ledger: &mut Ledger,
-        request: &audit_runner::RequestFile,
-    ) {
-        let item = if request.item.trim().is_empty() { "j4.1" } else { request.item.trim() };
-        let by = if request.requested_by.trim().is_empty() { "unknown" } else { request.requested_by.trim() };
-        logs.guard(&format!(
-            "patch requested: item {item} by {by} at {} (consent recorded)",
-            if request.requested_at.trim().is_empty() { "unknown" } else { &request.requested_at }
-        ));
-
-        let publish_with = |status: &StatusSnapshot, audit: &AuditRuntime, logs: &Logs| {
-            let mut snap = status.clone();
-            audit.mirror(&mut snap);
-            self.publish(paths, &mut snap, logs);
-        };
-
-        match item {
-            "j4.1" => {
-                // The gate (2.3.1 field, 07:43): on a v4-only tunnel the takeover starts, verifies, re-checks
-                // the same `p2 leak` and rolls back — after deleting and recreating the shared `Meta` adapter
-                // that the user's other VPN then rebuilds. A known-inert patch is refused, not run.
-                if status.audit.j4_1_blocked_by_v6(settings.ip.ipv6) {
-                    audit.patch_refused(
-                        "j4.1",
-                        "v6-not-carried: the tunnel does not carry IPv6 (ip.ipv6=false), so this takeover would re-check the same P2 leak and roll back; j4.7 is the item that would carry it",
-                        &logs.watcher,
-                    );
-                    publish_with(status, audit, logs);
-                    logs.guard(
-                        "patch j4.1 refused: the tunnel does not carry IPv6, so the takeover cannot clear P2",
-                    );
-                    return;
-                }
-                // The declared mechanism (U10): the consented takeover starts the core exactly like a normal
-                // start — same heal, same verifier — and the re-check decides whether the leak is gone.
-                audit.patch_enter("j4.1", by, &logs.watcher);
-                publish_with(status, audit, logs);
-                logs.watcher
-                    .write_line(&format!(
-                        "patch-before item=j4.1 core={} health={} adapter={}",
-                        if core.is_some() { "running" } else { "none" },
-                        status.health,
-                        status.adapter
-                    ))
-                    .ok();
-                let started = self.apply_tun_patch(
-                    paths,
-                    settings,
-                    status,
-                    logs,
-                    core,
-                    stop,
-                    tun_baseline,
-                    tun_healed,
-                    ledger,
-                    "patch-j4.1",
-                );
-                let audit_base = status.clone();
-                let audit_publish = |state: &le_core::audit::AuditStatus| {
-                    let mut snap = audit_base.clone();
-                    snap.audit = state.clone();
-                    self.publish(paths, &mut snap, &logs);
-                };
-                let recovered = started
-                    && audit.recheck_after_patch(
-                        settings,
-                        &logs.watcher,
-                        le_core::audit::ProbeId::P2,
-                        &audit_publish,
-                    );
-                let note = if !started {
-                    "the core did not come up, so nothing was changed"
-                } else if recovered {
-                    "P2 no longer sees the local IPv6 prefix after the takeover"
-                } else {
-                    "the takeover did not clear P2"
-                };
-                if started && !recovered {
-                    // J4's rollback rule: a patch that did not help must leave the machine as it was.
-                    if let Some(mut old) = core.take() {
-                        let pid = old.pid();
-                        old.terminate();
-                        logs.guard(&format!("patch j4.1 rolled back: core {pid} terminated"));
-                    }
-                    status.controller = false;
-                    status.health = false;
-                    status.service = "running".to_string();
-                    status.mihomo_pid = 0;
-                    logs.watcher
-                        .write_line("patch-rollback item=j4.1 core=terminated adapter=released routes=untouched")
-                        .ok();
-                }
-                audit.patch_finish(
-                    "j4.1",
-                    if recovered { "ok" } else { "rolled-back" },
-                    note,
-                    &logs.watcher,
-                    recovered,
-                );
-                publish_with(status, audit, logs);
-            }
-            "j4.3" => {
-                // The residue itself is cleared by the window (it runs in the user's session and can notify
-                // WinINET); the service records the consent and verifies with its own re-check.
-                audit.patch_enter("j4.3", by, &logs.watcher);
-                publish_with(status, audit, logs);
-                let audit_base = status.clone();
-                let audit_publish = |state: &le_core::audit::AuditStatus| {
-                    let mut snap = audit_base.clone();
-                    snap.audit = state.clone();
-                    self.publish(paths, &mut snap, &logs);
-                };
-                let recovered = audit.recheck_after_patch(
-                    settings,
-                    &logs.watcher,
-                    le_core::audit::ProbeId::P6,
-                    &audit_publish,
-                );
-                audit.patch_finish(
-                    "j4.3",
-                    if recovered { "ok" } else { "failed" },
-                    if recovered {
-                        "the dead loopback proxy is gone"
-                    } else {
-                        "P6 still sees a system proxy that does not answer"
-                    },
-                    &logs.watcher,
-                    recovered,
-                );
-                publish_with(status, audit, logs);
-            }
-            other => {
-                audit.patch_enter(other, by, &logs.watcher);
-                audit.patch_refuse(
-                    other,
-                    "this mechanism is a proposal and is not in this build (U10)",
-                    &logs.watcher,
-                );
-                publish_with(status, audit, logs);
-            }
-        }
+        active_core: CoreKind,
+        core_running: bool,
+    ) -> Vec<le_core::audit::KillCandidate> {
+        let our_name = expected_tun_adapter_name_for(settings, active_core);
+        let foreign_holders: usize = tun_heal::core_holders(paths.root())
+            .into_iter()
+            .filter(|holder| holder.foreign)
+            .count();
+        let devices = kill_foreign::list_wintun_devices().unwrap_or_default();
+        let default_indexes = kill_foreign::default_route_indexes();
+        kill_foreign::classify(&devices, &our_name, core_running, foreign_holders, &default_indexes)
     }
 
     /// j4.8 (K2/K6): decide whether a strong-kill may be offered, and publish the offer for the window.
@@ -831,6 +953,7 @@ impl Supervisor {
         &self,
         paths: &AppPaths,
         settings: &LocalEgressConfig,
+        active_core: CoreKind,
         audit: &mut AuditRuntime,
         logs: &Logs,
         core_running: bool,
@@ -856,13 +979,23 @@ impl Supervisor {
         if trigger.is_empty() {
             // Nothing to kill for. A finished result stays readable until the next report, but the offer is gone.
             let keep_result = audit.status.kill.result.clone();
+            // 6.0.1 (2026-12-31 field): the inventory is published even when no offer is open. The window used to
+            // read "本轮还没有设备盘点" on a machine whose overview said "another TUN is answering our lookups", so
+            // the operator saw a dead entry. Classifying is two PowerShell calls; it is paid only when the round
+            // actually found a leak, never on a clean round.
+            let inventory = if audit.status.leaks() > 0 {
+                self.foreign_inventory(paths, settings, active_core, core_running)
+            } else {
+                Vec::new()
+            };
             if keep_result.is_empty() {
-                audit.status.kill = le_core::audit::KillStatus::default();
+                audit.status.kill = le_core::audit::KillStatus { candidates: inventory, ..Default::default() };
             } else {
                 audit.status.kill.state = "done".to_string();
                 audit.status.kill.skip_reason = "no-leak".to_string();
                 audit.status.kill.device.clear();
                 audit.status.kill.device_name.clear();
+                audit.status.kill.candidates = inventory;
             }
             *offer_from = None;
             classify_log.clear();
@@ -878,19 +1011,7 @@ impl Supervisor {
         }
 
         let now = now_ms();
-        let foreign_holders: usize = tun_heal::core_holders(paths.root())
-            .into_iter()
-            .filter(|holder| holder.foreign)
-            .count();
-        let devices = kill_foreign::list_wintun_devices().unwrap_or_default();
-        let default_indexes = kill_foreign::default_route_indexes();
-        let candidates = kill_foreign::classify(
-            &devices,
-            &settings.tun.adapter_name,
-            core_running,
-            foreign_holders,
-            &default_indexes,
-        );
+        let candidates = self.foreign_inventory(paths, settings, active_core, core_running);
         // 3rd rectification (2026-12-29): the field log repeated the same three `kill-classify` rows and the same
         // `kill-skip` line every ~3 seconds. A row is now written when a device's class/evidence/status changes,
         // once when a node disappears, and never otherwise.
@@ -939,6 +1060,7 @@ impl Supervisor {
         let eligible: Vec<&le_core::audit::KillCandidate> = on_path
             .iter()
             .copied()
+            .filter(|candidate| !kill_foreign::protected_from_removal(&candidate.friendly_name))
             .filter(|candidate| {
                 !declined.contains(&key_of(candidate)) && !book.capped(&candidate.friendly_name, now)
             })
@@ -1045,6 +1167,7 @@ impl Supervisor {
         &self,
         paths: &AppPaths,
         settings: &LocalEgressConfig,
+        active_core: CoreKind,
         status: &mut StatusSnapshot,
         logs: &Logs,
         audit: &mut AuditRuntime,
@@ -1089,10 +1212,7 @@ impl Supervisor {
                 // is memory only, so a service restart asks again, and the card carries a manual 重新申请 entry
                 // (review 1, 2026-12-29). The leak rows stay: the operator said "not this", not "the leak is fine".
                 let trigger = le_core::audit::kill_trigger_word(&audit.status.kill_trigger_leaks());
-                let key = format!("{}|{}", kill_foreign::fingerprint(&device_name), trigger);
-                if !declined.contains(&key) {
-                    declined.push(key);
-                }
+                record_kill_refusal(declined, &device_name, &trigger);
                 audit.status.kill.state = "skipped".to_string();
                 audit.status.kill.skip_reason = "silenced".to_string();
                 audit.status.kill.since = local_stamp();
@@ -1106,8 +1226,7 @@ impl Supervisor {
                 // The manual entry (K3.3, review 1): forget this trigger's refusals and let the next heartbeat
                 // decide again — through the same gate, so a cooling or capped device still says so.
                 let trigger = le_core::audit::kill_trigger_word(&audit.status.kill_trigger_leaks());
-                let suffix = format!("|{trigger}");
-                declined.retain(|key| !key.ends_with(&suffix));
+                clear_kill_refusals(declined, &trigger);
                 audit.status.kill = le_core::audit::KillStatus {
                     since: local_stamp(),
                     ..Default::default()
@@ -1199,11 +1318,12 @@ impl Supervisor {
             .into_iter()
             .filter(|holder| holder.foreign)
             .count();
+        let our_name = expected_tun_adapter_name_for(settings, active_core);
         let default_indexes = kill_foreign::default_route_indexes();
         let devices = kill_foreign::list_wintun_devices().unwrap_or_default();
         let candidates = kill_foreign::classify(
             &devices,
-            &settings.tun.adapter_name,
+            &our_name,
             core.is_some(),
             foreign_holders,
             &default_indexes,
@@ -1304,6 +1424,7 @@ impl Supervisor {
         let started = self.apply_tun_patch(
             paths,
             settings,
+            active_core,
             status,
             logs,
             core,
@@ -1319,15 +1440,29 @@ impl Supervisor {
             snap.audit = state.clone();
             self.publish(paths, &mut snap, logs);
         };
+        // 6.0.2 field fix: the trigger set must be read from the report that opened this kill, **before** the
+        // re-check replaces `audit.status.last`. Reading it afterwards read the re-check's own verdicts, so a
+        // clean re-check (which is the success case) produced an empty trigger set, `!trigger.is_empty()` then
+        // said "not cleared", and the takeover rolled itself back — the field report was
+        // trigger=p7 with recheck `p2:untested,p5:pass,p7:pass` and a self-rollback.
+        let mut trigger = audit.status.kill_trigger_leaks();
+        if trigger.is_empty() {
+            // The offer recorded the trigger word when the gate opened; it survives any report swap.
+            trigger = audit
+                .status
+                .kill
+                .trigger
+                .split('+')
+                .filter(|probe| matches!(*probe, "p2" | "p5" | "p7"))
+                .map(str::to_string)
+                .collect();
+        }
         let recheck = if started {
             audit.recheck_after_kill(settings, &logs.watcher, &audit_publish)
         } else {
             String::new()
         };
-        let trigger = audit.status.kill_trigger_leaks();
-        let cleared = started
-            && !trigger.is_empty()
-            && trigger.iter().all(|probe| recheck_no_leak(&recheck, probe));
+        let cleared = kill_recovered(started, &trigger, &recheck);
         let (result, note) = if !started {
             (
                 "rolled-back",
@@ -1380,14 +1515,746 @@ impl Supervisor {
         logs.guard(&format!("j4.8 finished: {result} ({note})"));
     }
 
+    // ---- K: active takeover state machine ----------------------------------------------------
+
+    fn takeover_line(&self, logs: &Logs, event: &str, pairs: &[(&str, &str)]) {
+        logs.watcher.write_line(&evidence::line(&format!("takeover-{event}"), pairs)).ok();
+    }
+
+    /// v5.1: SMHNR off while the tunnel is up.
+    ///
+    /// `DisableSmartNameResolution` is a **system policy**, so this is the only machine-wide write the takeover
+    /// makes: the prior state is persisted first (`data/smhnr-backup.json`) and put back by
+    /// [`Self::restore_parallel_dns`]. A failure is logged and never blocks the takeover — a machine whose
+    /// policy key cannot be written still takes over, it just keeps leaking the parallel lookups.
+    fn suppress_parallel_dns(&self, paths: &AppPaths, logs: &Logs, by: &str) {
+        match le_core::win::dns_policy::suppress(&paths.smhnr_backup_file(), by) {
+            Ok(outcome) => {
+                logs.watcher
+                    .write_line(&evidence::line(
+                        "smhnr",
+                        &[("action", "suppress"), ("result", outcome.word()), ("by", by)],
+                    ))
+                    .ok();
+            }
+            Err(err) => logs.guard(&format!("SMHNR suppression skipped: {err} (takeover continues)")),
+        }
+    }
+
+    /// The symmetric half: put the resolver policy back exactly as it was. Idempotent, so release, rollback,
+    /// stop and the boot sweep can all call it unconditionally.
+    fn restore_parallel_dns(&self, paths: &AppPaths, logs: &Logs) {
+        match le_core::win::dns_policy::restore(&paths.smhnr_backup_file()) {
+            Ok(outcome) => {
+                // `absent` is the common case and not worth a line of its own in the evidence stream.
+                if !matches!(outcome, le_core::win::dns_policy::Restored::Absent) {
+                    logs.watcher
+                        .write_line(&evidence::line(
+                            "smhnr",
+                            &[("action", "restore"), ("result", outcome.word())],
+                        ))
+                        .ok();
+                }
+            }
+            Err(err) => logs.guard(&format!("SMHNR restore failed: {err}")),
+        }
+    }
+
+    /// 6.1.0: while a v4-only tunnel carries the machine, Windows must stop offering apps a public IPv6 path
+    /// of its own — that is the `2409:8a50:…` connection that made Gemini skip the tunnel entirely while every
+    /// v4 packet was going through it (`image_2720fe`).
+    ///
+    /// The block is one outbound firewall rule on `2000::/3` (global unicast). Loopback, link-local and
+    /// unique-local — Tailscale's `fd7a:115c:a1e0::/48` included — are outside that prefix by construction, so
+    /// nothing local is touched and no adapter binding is flipped (there is no binding state to get wrong).
+    ///
+    /// When the tunnel *does* carry v6 (`ip.ipv6=true`) there is nothing to block: the record says `off`, and
+    /// the evidence line says why. A failure is a log line and a `failed:` record — never a blocked takeover,
+    /// because the audit already names the v6 leak on its own.
+    fn guard_public_ipv6(
+        &self,
+        settings: &LocalEgressConfig,
+        status: &mut StatusSnapshot,
+        logs: &Logs,
+        by: &str,
+    ) {
+        if settings.ip.ipv6 {
+            status.takeover.ipv6_guard = "off".to_string();
+            logs.watcher
+                .write_line(&evidence::line(
+                    "ipv6-guard",
+                    &[("action", "skip"), ("reason", "tunnel-carries-v6"), ("by", by)],
+                ))
+                .ok();
+            return;
+        }
+        // 6.1.0 red line: a machine with no global IPv6 address has nothing to leak, so it gets no rule at all —
+        // zero footprint on a v4-only host. Read from the adapter walk, never from a setting or a site list.
+        if !le_core::win::ipv6_guard::public_v6_present() {
+            status.takeover.ipv6_guard = "off".to_string();
+            logs.watcher
+                .write_line(&evidence::line(
+                    "ipv6-guard",
+                    &[("action", "skip"), ("reason", "no-public-v6"), ("by", by)],
+                ))
+                .ok();
+            return;
+        }
+        match le_core::win::ipv6_guard::apply() {
+            Ok(outcome) => {
+                status.takeover.ipv6_guard = "blocked".to_string();
+                status.takeover.step(format!("v6: {}", outcome.word()));
+                logs.watcher
+                    .write_line(&evidence::line(
+                        "ipv6-guard",
+                        &[
+                            ("action", "apply"),
+                            ("result", outcome.word()),
+                            ("scope", le_core::win::ipv6_guard::PUBLIC_V6),
+                            ("rule", le_core::win::ipv6_guard::RULE_NAME),
+                            ("by", by),
+                        ],
+                    ))
+                    .ok();
+            }
+            Err(err) => {
+                status.takeover.ipv6_guard = format!("failed: {err}");
+                status.takeover.step("v6: failed");
+                logs.watcher
+                    .write_line(&evidence::line(
+                        "ipv6-guard",
+                        &[("action", "apply"), ("result", "failed"), ("error", &err.to_string())],
+                    ))
+                    .ok();
+                logs.guard(&format!("public-IPv6 block skipped: {err} (takeover continues)"));
+            }
+        }
+    }
+
+    /// The symmetric half: delete the rule by name. Idempotent, so release, rollback, stop and the boot sweep
+    /// can all call it unconditionally; `absent` is the common case and stays out of the evidence stream.
+    fn restore_public_ipv6(&self, status: &mut StatusSnapshot, logs: &Logs) {
+        match le_core::win::ipv6_guard::clear() {
+            Ok(outcome) => {
+                status.takeover.ipv6_guard = "off".to_string();
+                if !matches!(outcome, le_core::win::ipv6_guard::Cleared::Absent) {
+                    status.takeover.step(format!("v6: {}", outcome.word()));
+                    logs.watcher
+                        .write_line(&evidence::line(
+                            "ipv6-guard",
+                            &[("action", "clear"), ("result", outcome.word())],
+                        ))
+                        .ok();
+                }
+            }
+            Err(err) => {
+                status.takeover.ipv6_guard = format!("failed: {err}");
+                logs.guard(&format!("public-IPv6 block removal failed: {err}"));
+            }
+        }
+    }
+
+    /// K4: never bypass the strong-kill consent. The gate is the service's own `audit.kill` block — the same
+    /// five-element offer and the same cooling / hourly cap / session refusal the window already shows.
+    /// Read the three live facts the network pre-gate judges. Split out so the decision logic stays pure and
+    /// a broken read degrades to "empty reading", which the gate treats as clear rather than as a false hit.
+    fn gather_pregate(&self, active_core: CoreKind, settings: &LocalEgressConfig) -> PregateReadings {
+        // The tunnel name this run's core is expected to create — not the raw config field, which still says
+        // `Meta` under the fork while the adapter is `LocalEgress-TUN`.
+        let ours = le_core::config::tun_device_name(active_core, &settings.tun);
+        // The rival probe already skips the configured allow-list and Tailscale by description.
+        let adapters = adapter::list().unwrap_or_default();
+        let foreign_tun_device = adapter::rival_tunnels(&adapters, &ours, &[])
+            .into_iter()
+            .next()
+            .map(|info| info.name.clone())
+            .unwrap_or_default();
+        let dns: Vec<(String, String)> = le_core::win::netinfo::dns_servers()
+            .into_iter()
+            .map(|(name, address)| (name, address.to_string()))
+            .collect();
+        // The winning internet route, read from the forwarding table: `route::default_route` asks
+        // `GetBestRoute2` about `0.0.0.0`, which is the local host, not the default route, and answered with a
+        // freshly created tunnel that held no routes at all on 2027-01-01.
+        let default_route_device = route::internet_routes()
+            .ok()
+            .and_then(|rows| rows.into_iter().next())
+            .and_then(|row| adapter::by_index(row.interface_index).ok().flatten())
+            .map(|info| info.name)
+            .unwrap_or_default();
+        PregateReadings { ours, default_route_device, foreign_tun_device, dns }
+    }
+
+    /// v6.1.1: the read-only network pre-gate shared by the boot path and the takeover path.
+    ///
+    /// It reads three live facts — the rival-tun probe's finding, every up adapter's DNS resolver, and the
+    /// interface holding the winning internet route — and hands them to [`pregate::decide`]. A hit means
+    /// **standby**: no core is spawned, nothing foreign is touched, and `status.takeover.reason` carries the
+    /// sentence the window shows. There is deliberately no switch to override it (user decision, v6.1.1).
+    ///
+    /// `None` means the machine is clear and the caller may proceed.
+    fn net_pregate(
+        &self,
+        active_core: CoreKind,
+        settings: &LocalEgressConfig,
+        status: &mut StatusSnapshot,
+        logs: &Logs,
+        source: &str,
+    ) -> Option<String> {
+        // A hermetic lab run is a stub core against a temp root: the adapter table it would read belongs to
+        // the real service on this machine, so its verdict would be about the host, not about the lab. Same
+        // rule the adapter cleanup already follows. A lab that wants to exercise the gate hands in fixtures.
+        if self.cfg.hermetic && self.cfg.pregate_readings.is_none() {
+            status.takeover.step("pregate: skipped (hermetic-run)");
+            self.takeover_line(
+                logs,
+                "step",
+                &[("step", "pregate"), ("result", "skipped"), ("reason", "hermetic-run"), ("source", source)],
+            );
+            return None;
+        }
+        let readings = match self.cfg.pregate_readings.clone() {
+            Some(fixture) => fixture,
+            None => self.gather_pregate(active_core, settings),
+        };
+        let PregateReadings { ours, default_route_device, foreign_tun_device, dns } = readings;
+
+        match pregate::decide(&ours, &default_route_device, &foreign_tun_device, &dns) {
+            pregate::Verdict::Clear => {
+                status.takeover.step("pregate: clear");
+                self.takeover_line(
+                    logs,
+                    "step",
+                    &[("step", "pregate"), ("result", "clear"), ("source", source)],
+                );
+                None
+            }
+            pregate::Verdict::Refuse(refusal) => {
+                let text = refusal.explain();
+                let stamp = local_stamp();
+                status.takeover.set_state(TakeoverState::Standby, &stamp);
+                status.takeover.reason = text.clone();
+                status.takeover.steps.clear();
+                status.takeover.step(format!("pregate: {}", refusal.reason()));
+                self.takeover_line(
+                    logs,
+                    "enter",
+                    &[
+                        ("source", source),
+                        ("result", "blocked"),
+                        ("code", refusal.reason()),
+                        ("device", refusal.device()),
+                        ("reason", &text),
+                    ],
+                );
+                Some(text)
+            }
+        }
+    }
+
+    fn takeover_kill_gate(&self, status: &StatusSnapshot) -> Option<String> {
+        let kill = &status.audit.kill;
+        if kill.state.is_empty() {
+            return None;
+        }
+        // v6.1.2: this string is shown verbatim in the yellow pill on the overview card, so it is written for
+        // the person reading it, never for the log: no device-instance path (`SWD\WINTUN\{...}`), no evidence
+        // codes. A named device is enough to recognise it; the paths stay in status.json for support.
+        match kill.state.as_str() {
+            "offered" => {
+                let who = if kill.device_name.trim().is_empty() { "另一个 TUN" } else { kill.device_name.trim() };
+                Some(format!(
+                    "强杀申请待点头：「{who}」还占着默认路由，点「确认强杀」后才会接管它"
+                ))
+            }
+            "skipped" if matches!(
+                kill.skip_reason.as_str(),
+                "cooling" | "capped" | "silenced" | "upstream-down" | "patching"
+            ) =>
+            {
+                let why = match kill.skip_reason.as_str() {
+                    "cooling" => "刚处理过它，还在冷却期",
+                    "capped" => "本轮自动处理的次数已到上限",
+                    "silenced" => "你之前选了不再动它",
+                    "upstream-down" => "上游还没就绪",
+                    _ => "正在打补丁",
+                };
+                Some(format!("强杀门控未放行：{why}"))
+            }
+            _ => None,
+        }
+    }
+
+    /// Consume one `takeover` or `release` intent, or restore one after restart (`K5`).
+    #[allow(clippy::too_many_arguments)]
+    fn handle_takeover(
+        &self,
+        paths: &AppPaths,
+        settings: &LocalEgressConfig,
+        active_core: CoreKind,
+        status: &mut StatusSnapshot,
+        logs: &Logs,
+        audit: &mut AuditRuntime,
+        core: &mut Option<CoreProcess>,
+        stop: &AtomicBool,
+        tun_baseline: &mut Option<TunnelId>,
+        tun_healed: &mut bool,
+        ledger: &mut Ledger,
+        live_sampler: &mut LiveSampler,
+        request: &TakeoverIntent,
+    ) {
+        let word = request.word();
+        if word.is_empty() {
+            return;
+        }
+        let stamp = local_stamp();
+        let started = Instant::now();
+        let by = if request.requested_by.is_empty() { "gui" } else { &request.requested_by };
+        takeover_io::save_intent(paths, word, by, &stamp);
+        status.takeover.intent = word.to_string();
+        status.takeover.requested_by = by.to_string();
+
+        if word == "release" {
+            self.release_takeover(paths, settings, status, logs, audit, core, active_core, by, started);
+            return;
+        }
+
+        if status.takeover.taken_over() && status.health {
+            status.takeover.step("already-taken-over");
+            self.takeover_line(logs, "step", &[("step", "already-taken-over"), ("result", "noop")]);
+            self.publish(paths, status, logs);
+            return;
+        }
+
+        if let Some(block) = self.takeover_kill_gate(status) {
+            status.takeover.set_state(TakeoverState::Standby, &stamp);
+            status.takeover.reason = block.clone();
+            status.takeover.step(format!("kill-gate: {block}"));
+            self.takeover_line(
+                logs,
+                "enter",
+                &[("source", by), ("result", "blocked"), ("reason", &block)],
+            );
+            self.publish(paths, status, logs);
+            return;
+        }
+
+        // v6.1.1: the same network pre-gate the boot path runs. A click does not override it either — taking
+        // over into a rival's fake-ip pool is the deadlock whether it was asked for or not, and the way out is
+        // written in the reason: delete the other tunnel, then take over.
+        if let Some(block) = self.net_pregate(active_core, settings, status, logs, by) {
+            status.takeover.set_state(TakeoverState::Standby, &stamp);
+            status.takeover.reason = block;
+            self.publish(paths, status, logs);
+            return;
+        }
+
+        let from = status.takeover.state().unwrap_or(TakeoverState::Standby);
+        let Some(next) = takeover_io::transition(from, TakeoverEvent::Enter) else {
+            logs.guard(&format!("takeover refused: illegal transition from {}", from.as_str()));
+            return;
+        };
+        status.takeover.set_state(next, &stamp);
+        status.takeover.reason.clear();
+        status.takeover.steps.clear();
+        status.takeover.verify.clear();
+        status.takeover.verify_at.clear();
+        status.takeover.elapsed_ms = 0;
+        self.takeover_line(logs, "enter", &[("source", by), ("from", from.as_str())]);
+        self.takeover_line(logs, "step", &[("step", "kill-gate"), ("result", "clear")]);
+        status.takeover.step("kill-gate: clear");
+        // v5.1: while the tunnel is up, Windows must stop asking the physical NIC's resolvers in parallel with
+        // the TUN's. The prior state is persisted first and the restore is symmetric (release, rollback, stop,
+        // and the boot sweep below). A failure is a log line, never a blocked takeover.
+        self.suppress_parallel_dns(paths, logs, by);
+        // 6.1.0: and apps must stop finding a public IPv6 path of their own while the tunnel carries v4 only.
+        // Installed before the core spawns, so the verify step already runs on a machine that cannot leak v6.
+        self.guard_public_ipv6(settings, status, logs, by);
+        self.publish(paths, status, logs);
+
+        let budget = Instant::now() + Duration::from_millis(TAKEOVER_TIMEOUT_MS);
+        let heal = self.heal_before_start(paths, settings, logs, "takeover-enter", active_core);
+        *tun_baseline = heal.baseline;
+        *tun_healed = heal.healed;
+        if let Some(reason) = heal.blocked {
+            status.takeover.step("heal: blocked");
+            self.takeover_line(logs, "step", &[("step", "heal"), ("result", "blocked"), ("reason", &reason)]);
+            self.takeover_rollback(paths, status, logs, core, &reason, by, started, false);
+            return;
+        }
+        status.takeover.step("heal: ok");
+        self.takeover_line(logs, "step", &[("step", "heal"), ("result", "ok")]);
+        self.publish(paths, status, logs);
+
+        if Instant::now() >= budget {
+            self.takeover_rollback(paths, status, logs, core, "timeout-30s", by, started, true);
+            return;
+        }
+        if let Some(mut old) = core.take() {
+            old.terminate();
+        }
+        ledger.tun(TunPhase::Starting, "takeover-core-spawn", &logs.watcher);
+        // P0-1 (v5.0.1): the spawned core must be **kept** in `core`. A local `spawned` was dropped when
+        // this function returned, and `Drop for CoreProcess` terminates the job (KILL_ON_JOB_CLOSE), so the
+        // engine died within a second of `verify ok` while the loop's dead-core watchdog saw `core == None`
+        // and stayed silent — "taken-over, no reading, no rollback" with nothing in the logs.
+        *core = self.start_core(paths, status, logs, ledger, active_core);
+        if core.is_none() {
+            status.takeover.step("spawn: failed");
+            self.takeover_line(logs, "step", &[("step", "spawn"), ("result", "failed")]);
+            self.takeover_rollback(paths, status, logs, core, "no-core", by, started, false);
+            return;
+        }
+        status.takeover.step("spawn: ok");
+        self.takeover_line(logs, "step", &[("step", "spawn"), ("result", "ok")]);
+        self.publish(paths, status, logs);
+
+        let core_log_mark = core_proc::log_size(paths.root());
+        let ready = self.wait_for_controller_bounded(paths, stop, status, logs, core.as_ref(), Some(budget))
+            && self.verify_core_ready(
+                stop,
+                core,
+                ReadyCheck {
+                    paths,
+                    core: active_core,
+                    settings,
+                    status,
+                    logs,
+                    log_offset: core_log_mark,
+                    tun_baseline: tun_baseline.clone(),
+                    tun_healed: *tun_healed,
+                    budget: Some(budget),
+                },
+            );
+        if !ready {
+            let reason = if Instant::now() >= budget {
+                "timeout-30s".to_string()
+            } else if status.last_error.is_empty() {
+                "verify-failed".to_string()
+            } else {
+                status.last_error.clone()
+            };
+            let hit = reason == "timeout-30s";
+            self.takeover_rollback(paths, status, logs, core, &reason, by, started, hit);
+            return;
+        }
+
+        ledger.tun(TunPhase::Healthy, "takeover-verify-ok", &logs.watcher);
+        status.controller = true;
+        status.health = true;
+        status.service = "running".to_string();
+        status.recovery_blocked = false;
+        status.recovery_blocked_reason.clear();
+        let done = local_stamp();
+        status.takeover.set_state(TakeoverState::TakenOver, &done);
+        status.takeover.verify = "ok".to_string();
+        status.takeover.verify_at = done.clone();
+        status.takeover.elapsed_ms = started.elapsed().as_millis() as u64;
+        status.takeover.reason.clear();
+        status.takeover.step(format!("verify: ok · {done}"));
+        self.takeover_line(logs, "step", &[("step", "verify"), ("result", "ok"), ("at", &done)]);
+        self.takeover_line(
+            logs,
+            "result",
+            &[("result", "ok"), ("verify", "ok"), ("elapsed_ms", &status.takeover.elapsed_ms.to_string())],
+        );
+        audit.request_recheck("takeover-enter", &logs.watcher);
+        // M: one real beat right here, published together with the taken-over state — the first window that
+        // reads `taken-over` then already has a reading and a whole evidence chain, instead of "no reading"
+        // and a degraded capsule until the next 1 s beat lands.
+        live_sampler.sample(paths, settings, status, stop, active_core);
+        self.publish(paths, status, logs);
+        logs.guard("takeover finished: controller answered and the TUN adapter is up; a re-check was asked for");
+    }
+
+    /// K2 release: stop the core, clear a leftover adapter of ours, then ask for a fresh audit (U4 default on).
+    fn release_takeover(
+        &self,
+        paths: &AppPaths,
+        settings: &LocalEgressConfig,
+        status: &mut StatusSnapshot,
+        logs: &Logs,
+        audit: &mut AuditRuntime,
+        core: &mut Option<CoreProcess>,
+        active_core: CoreKind,
+        by: &str,
+        started: Instant,
+    ) {
+        let stamp = local_stamp();
+        let from = status.takeover.state().unwrap_or(TakeoverState::Standby);
+        let Some(next) = takeover_io::transition(from, TakeoverEvent::Release) else {
+            status.takeover.set_state(TakeoverState::Standby, &stamp);
+            self.publish(paths, status, logs);
+            return;
+        };
+        status.takeover.set_state(next, &stamp);
+        status.takeover.steps.clear();
+        status.takeover.reason.clear();
+        self.takeover_line(logs, "release", &[("source", by), ("from", from.as_str())]);
+        self.publish(paths, status, logs);
+
+        if let Some(mut running) = core.take() {
+            let pid = running.pid();
+            running.terminate();
+            logs.guard(&format!("takeover release: core {pid} terminated"));
+            status.takeover.step(format!("stop: core {pid}"));
+        } else {
+            status.takeover.step("stop: no-core");
+        }
+        self.takeover_line(logs, "step", &[("step", "stop"), ("result", "ok")]);
+        status.mihomo_pid = 0;
+        status.controller = false;
+        status.health = false;
+        status.service = "running".to_string();
+        status.recovery_blocked = false;
+        status.recovery_blocked_reason.clear();
+        self.publish(paths, status, logs);
+
+        let cleared = tun_heal::remove_stale_adapter_detailed(&expected_tun_adapter_name_for(settings, active_core));
+        let clear_word = match cleared.0 {
+            tun_heal::HealOutcome::Removed => "removed",
+            tun_heal::HealOutcome::NotOurs => "none",
+            tun_heal::HealOutcome::Failed(_) => "failed",
+        };
+        status.takeover.step(format!("clear: {clear_word}"));
+        self.takeover_line(logs, "step", &[("step", "clear"), ("result", clear_word)]);
+        // v5.1 P0: the tunnel is gone but the resolver cache still holds the fake-ip answers it produced.
+        // Bounded and non-fatal; the step line is evidence that a release really covered the cache.
+        flush_dns_cache(logs);
+        status.takeover.step("dns: flushed");
+        let done = local_stamp();
+        status.takeover.set_state(TakeoverState::Standby, &done);
+        status.takeover.intent = "release".to_string();
+        status.takeover.elapsed_ms = started.elapsed().as_millis() as u64;
+        status.takeover.reason.clear();
+        status.takeover.step("recheck: asked");
+        // v5.1: the resolver policy goes back exactly as it was, before anything else is announced as done.
+        self.restore_parallel_dns(paths, logs);
+        // 6.1.0: and the public-IPv6 block goes with it — a released machine must be the machine the user had.
+        self.restore_public_ipv6(status, logs);
+        audit.request_recheck("takeover-release", &logs.watcher);
+        self.takeover_line(
+            logs,
+            "result",
+            &[("result", "ok"), ("verify", "released"), ("elapsed_ms", &status.takeover.elapsed_ms.to_string())],
+        );
+        self.publish(paths, status, logs);
+    }
+
+    /// K2 failure / 30 s timeout: stop whatever was spawned, go back to standby, and never pretend success.
+    fn takeover_rollback(
+        &self,
+        paths: &AppPaths,
+        status: &mut StatusSnapshot,
+        logs: &Logs,
+        core: &mut Option<CoreProcess>,
+        reason: &str,
+        by: &str,
+        started: Instant,
+        timeout: bool,
+    ) {
+        if let Some(mut running) = core.take() {
+            running.terminate();
+        }
+        status.mihomo_pid = 0;
+        status.controller = false;
+        status.health = false;
+        let stamp = local_stamp();
+        status.takeover.set_state(TakeoverState::Standby, &stamp);
+        status.takeover.intent = "release".to_string();
+        status.takeover.reason = reason.to_string();
+        status.takeover.verify = if timeout { "timeout-30s".to_string() } else { reason.to_string() };
+        status.takeover.verify_at = stamp.clone();
+        status.takeover.elapsed_ms = started.elapsed().as_millis() as u64;
+        status.takeover.step(format!("rollback: {reason}"));
+        // A rollback lands on standby like a release does, so the resolver policy goes back with it.
+        self.restore_parallel_dns(paths, logs);
+        // 6.1.0: so does the public-IPv6 block — a rollback must not leave a machine with no tunnel and no v6.
+        self.restore_public_ipv6(status, logs);
+        takeover_io::save_intent(paths, "release", by, &stamp);
+        self.takeover_line(logs, "step", &[("step", "rollback"), ("reason", reason)]);
+        self.takeover_line(
+            logs,
+            "result",
+            &[
+                ("result", if timeout { "rolled-back" } else { "failed" }),
+                ("verify", &status.takeover.verify),
+                ("elapsed_ms", &status.takeover.elapsed_ms.to_string()),
+            ],
+        );
+        self.publish(paths, status, logs);
+    }
+
+    /// Execute a consented patch (J4) and record the outcome. Never reached without a request file: the
+    /// window writes one only from an explicit button, so nothing here runs on its own (J6/U6).
+    #[allow(clippy::too_many_arguments)]
+    fn handle_patch(
+        &self,
+        paths: &AppPaths,
+        settings: &LocalEgressConfig,
+        active_core: CoreKind,
+        status: &mut StatusSnapshot,
+        logs: &Logs,
+        audit: &mut AuditRuntime,
+        core: &mut Option<CoreProcess>,
+        stop: &AtomicBool,
+        tun_baseline: &mut Option<TunnelId>,
+        tun_healed: &mut bool,
+        ledger: &mut Ledger,
+        request: &audit_runner::RequestFile,
+    ) {
+        let item = if request.item.trim().is_empty() { "j4.1" } else { request.item.trim() };
+        let by = if request.requested_by.trim().is_empty() { "unknown" } else { request.requested_by.trim() };
+        logs.guard(&format!(
+            "patch requested: item {item} by {by} at {} (consent recorded)",
+            if request.requested_at.trim().is_empty() { "unknown" } else { &request.requested_at }
+        ));
+
+        let publish_with = |status: &StatusSnapshot, audit: &AuditRuntime, logs: &Logs| {
+            let mut snap = status.clone();
+            audit.mirror(&mut snap);
+            self.publish(paths, &mut snap, logs);
+        };
+
+        match item {
+            "j4.1" => {
+                // The gate (2.3.1 field, 07:43): on a v4-only tunnel the takeover starts, verifies, re-checks
+                // the same `p2 leak` and rolls back — after deleting and recreating the shared `Meta` adapter
+                // that the user's other VPN then rebuilds. A known-inert patch is refused, not run.
+                if status.audit.j4_1_blocked_by_v6(settings.ip.ipv6) {
+                    audit.patch_refused(
+                        "j4.1",
+                        "v6-not-carried: the tunnel does not carry IPv6 (ip.ipv6=false), so this takeover would re-check the same P2 leak and roll back; j4.7 is the item that would carry it",
+                        &logs.watcher,
+                    );
+                    publish_with(status, audit, logs);
+                    logs.guard(
+                        "patch j4.1 refused: the tunnel does not carry IPv6, so the takeover cannot clear P2",
+                    );
+                    return;
+                }
+                // The declared mechanism (U10): the consented takeover starts the core exactly like a normal
+                // start — same heal, same verifier — and the re-check decides whether the leak is gone.
+                audit.patch_enter("j4.1", by, &logs.watcher);
+                publish_with(status, audit, logs);
+                logs.watcher
+                    .write_line(&format!(
+                        "patch-before item=j4.1 core={} health={} adapter={}",
+                        if core.is_some() { "running" } else { "none" },
+                        status.health,
+                        status.adapter
+                    ))
+                    .ok();
+                let started = self.apply_tun_patch(
+                    paths,
+                    settings,
+                    active_core,
+                    status,
+                    logs,
+                    core,
+                    stop,
+                    tun_baseline,
+                    tun_healed,
+                    ledger,
+                    "patch-j4.1",
+                );
+                let audit_base = status.clone();
+                let audit_publish = |state: &le_core::audit::AuditStatus| {
+                    let mut snap = audit_base.clone();
+                    snap.audit = state.clone();
+                    self.publish(paths, &mut snap, &logs);
+                };
+                let recovered = started
+                    && audit.recheck_after_patch(
+                        settings,
+                        &logs.watcher,
+                        le_core::audit::ProbeId::P2,
+                        &audit_publish,
+                    );
+                let note = if !started {
+                    "the core did not come up, so nothing was changed"
+                } else if recovered {
+                    "P2 no longer sees the local IPv6 prefix after the takeover"
+                } else {
+                    "the takeover did not clear P2"
+                };
+                if started && !recovered {
+                    // J4's rollback rule: a patch that did not help must leave the machine as it was.
+                    if let Some(mut old) = core.take() {
+                        let pid = old.pid();
+                        old.terminate();
+                        logs.guard(&format!("patch j4.1 rolled back: core {pid} terminated"));
+                    }
+                    status.controller = false;
+                    status.health = false;
+                    status.service = "running".to_string();
+                    status.mihomo_pid = 0;
+                    logs.watcher
+                        .write_line("patch-rollback item=j4.1 core=terminated adapter=released routes=untouched")
+                        .ok();
+                }
+                audit.patch_finish(
+                    "j4.1",
+                    if recovered { "ok" } else { "rolled-back" },
+                    note,
+                    &logs.watcher,
+                    recovered,
+                );
+                publish_with(status, audit, logs);
+            }
+            "j4.3" => {
+                // The residue itself is cleared by the window (it runs in the user's session and can notify
+                // WinINET); the service records the consent and verifies with its own re-check.
+                audit.patch_enter("j4.3", by, &logs.watcher);
+                publish_with(status, audit, logs);
+                let audit_base = status.clone();
+                let audit_publish = |state: &le_core::audit::AuditStatus| {
+                    let mut snap = audit_base.clone();
+                    snap.audit = state.clone();
+                    self.publish(paths, &mut snap, &logs);
+                };
+                let recovered = audit.recheck_after_patch(
+                    settings,
+                    &logs.watcher,
+                    le_core::audit::ProbeId::P6,
+                    &audit_publish,
+                );
+                audit.patch_finish(
+                    "j4.3",
+                    if recovered { "ok" } else { "failed" },
+                    if recovered {
+                        "the dead loopback proxy is gone"
+                    } else {
+                        "P6 still sees a system proxy that does not answer"
+                    },
+                    &logs.watcher,
+                    recovered,
+                );
+                publish_with(status, audit, logs);
+            }
+            other => {
+                audit.patch_enter(other, by, &logs.watcher);
+                audit.patch_refuse(
+                    other,
+                    "this mechanism is a proposal and is not in this build (U10)",
+                    &logs.watcher,
+                );
+                publish_with(status, audit, logs);
+            }
+        }
+    }
+
     /// j4.1's takeover, with the same cleanup and verifier a normal start uses. Returns true only when the
     /// controller answered **and** the tunnel was verified up. `trigger` names the caller in the heal line —
-    /// `patch-j4.1` or `kill-j4.8` — so the log can tell which consent started this spawn.
+    /// `patch-j4.1` or `kill-j4.8` — so the log can tell which consent started this spawn. `active_core` is the
+    /// core the service is actually running, not the boot-time settings copy, so a takeover after a live switch
+    /// spawns and verifies the right one.
     #[allow(clippy::too_many_arguments)]
     fn apply_tun_patch(
         &self,
         paths: &AppPaths,
         settings: &LocalEgressConfig,
+        active_core: CoreKind,
         status: &mut StatusSnapshot,
         logs: &Logs,
         core: &mut Option<CoreProcess>,
@@ -1397,7 +2264,10 @@ impl Supervisor {
         ledger: &mut Ledger,
         trigger: &str,
     ) -> bool {
-        let heal = self.heal_before_start(paths, settings, logs, trigger);
+        let mut live_settings = settings.clone();
+        live_settings.core = active_core;
+        let settings = &live_settings;
+        let heal = self.heal_before_start(paths, settings, logs, trigger, active_core);
         *tun_baseline = heal.baseline;
         *tun_healed = heal.healed;
         if let Some(reason) = heal.blocked {
@@ -1406,7 +2276,7 @@ impl Supervisor {
             return false;
         }
         ledger.tun(TunPhase::Starting, "patch-core-spawn", &logs.watcher);
-        *core = self.start_core(paths, status, logs, ledger);
+        *core = self.start_core(paths, status, logs, ledger, settings.core);
         let log_mark = core_proc::log_size(paths.root());
         if core.is_none() {
             ledger.tun(TunPhase::NotServing, "core-did-not-start", &logs.watcher);
@@ -1421,12 +2291,14 @@ impl Supervisor {
             core,
             ReadyCheck {
                 paths,
+                core: active_core,
                 settings,
                 status,
                 logs,
                 log_offset: log_mark,
                 tun_baseline: tun_baseline.clone(),
                 tun_healed: *tun_healed,
+                budget: None,
             },
         );
         if !ready {
@@ -1443,11 +2315,253 @@ impl Supervisor {
         true
     }
 
-    /// Render `bin\mihomo\config.generated.yaml` from the live config and the live adapter table.
+    /// Service-layer core switch with automatic rollback (N1).
+    ///
+    /// Evidence lines use the same `evidence::line` shape as the rest of the watcher log:
+    /// `core-switch phase=enter from=… to=… reason=…`, then `phase=result result=ok|rolled-back|failed
+    /// reason=…`. The old core is stopped, the residual adapter healed through the existing chain, the
+    /// new config rendered/translated, the new core started and verified; any failure restores the
+    /// previous config and core.
+    #[allow(clippy::too_many_arguments)]
+    fn handle_core_switch(
+        &self,
+        paths: &AppPaths,
+        settings: &LocalEgressConfig,
+        active_core: &mut CoreKind,
+        status: &mut StatusSnapshot,
+        logs: &Logs,
+        core: &mut Option<CoreProcess>,
+        stop: &AtomicBool,
+        tun_baseline: &mut Option<TunnelId>,
+        tun_healed: &mut bool,
+        ledger: &mut Ledger,
+        request: &CoreSwitchRequest,
+    ) {
+        let from = *active_core;
+        let to = request.target;
+        let by = if request.requested_by.trim().is_empty() { "unknown" } else { request.requested_by.trim() };
+        let line = |phase: &str, result: &str, reason: &str| {
+            logs.watcher.write_line(&evidence::line(
+                "core-switch",
+                &[
+                    ("phase", phase),
+                    ("from", from.as_str()),
+                    ("to", to.as_str()),
+                    ("result", result),
+                    ("reason", reason),
+                    ("by", by),
+                ],
+            )).ok();
+        };
+        line("enter", "pending", "core-switch-request");
+        logs.guard(&format!(
+            "core switch requested: {} → {} by {} at {}",
+            from.as_str(),
+            to.as_str(),
+            by,
+            if request.requested_at.trim().is_empty() { "unknown" } else { &request.requested_at }
+        ));
+
+        if from == to {
+            line("result", "ok", "already-active");
+            return;
+        }
+        let backup = read_text(&paths.config_file());
+        let mut next_settings = settings.clone();
+        next_settings.core = to;
+        let config_text = match serde_json::to_string_pretty(&next_settings) {
+            Ok(text) => text,
+            Err(err) => {
+                line("result", "failed", &format!("config-serialize: {err}"));
+                status.last_error = err.to_string();
+                return;
+            }
+        };
+        if let Err(err) = atomic_write(&paths.config_file(), config_text.as_bytes()) {
+            line("result", "failed", &format!("config-write: {err}"));
+            status.last_error = err.to_string();
+            return;
+        }
+
+        // Stop the old core through its job object, then clear any residual adapter with the
+        // same heal chain a normal start uses.
+        if let Some(mut old) = core.take() {
+            let pid = old.pid();
+            old.terminate();
+            logs.guard(&format!("core {pid} ({}) stopped for core switch", from.as_str()));
+        }
+        status.mihomo_pid = 0;
+        status.controller = false;
+        status.health = false;
+        self.publish(paths, status, logs);
+
+        let heal = self.heal_before_start(paths, &next_settings, logs, "core-switch", to);
+        *tun_baseline = heal.baseline;
+        *tun_healed = heal.healed;
+        if let Some(reason) = heal.blocked {
+            line("result", "failed", &format!("heal-blocked: {reason}"));
+            self.record_tun_failure(paths, status, logs, reason);
+            self.rollback_core_switch(
+                paths, settings, from, backup, status, logs, core, stop, tun_baseline, tun_healed,
+                ledger, "heal-blocked",
+            );
+            return;
+        }
+        self.render_configs(paths, &next_settings, to, status, logs);
+        ledger.tun(TunPhase::Starting, "core-switch-spawn", &logs.watcher);
+        *core = self.start_core(paths, status, logs, ledger, to);
+        let log_mark = core_proc::log_size(paths.root());
+        let ready = core.is_some()
+            && self.wait_for_controller(paths, stop, status, logs, core.as_ref())
+            && self.verify_core_ready(
+                stop,
+                core,
+                ReadyCheck {
+                    paths,
+                    core: to,
+                    settings: &next_settings,
+                    status,
+                    logs,
+                    log_offset: log_mark,
+                    tun_baseline: tun_baseline.clone(),
+                    tun_healed: *tun_healed,
+                    budget: None,
+                },
+            );
+        if ready {
+            *active_core = to;
+            status.core_kind = to.as_str().to_string();
+            status.controller = true;
+            status.health = true;
+            status.service = "running".to_string();
+            status.recovery_blocked = false;
+            status.recovery_blocked_reason.clear();
+            ledger.tun(TunPhase::Healthy, "core-switch-verify-ok", &logs.watcher);
+            line("result", "ok", "controller-and-tun-verified");
+            logs.guard(&format!("core switch finished: {} is active", to.as_str()));
+            return;
+        }
+        let reason = status.recovery_blocked_reason.clone();
+        let reason = if reason.is_empty() { "verify-failed".to_string() } else { reason };
+        line("result", "rolled-back", &reason);
+        ledger.tun(TunPhase::NotServing, "core-switch-verify-failed", &logs.watcher);
+        self.rollback_core_switch(
+            paths, settings, from, backup, status, logs, core, stop, tun_baseline, tun_healed,
+            ledger, &reason,
+        );
+    }
+
+    /// Restore the previous core after a failed switch, and verify it came back healthy.
+    #[allow(clippy::too_many_arguments)]
+    fn rollback_core_switch(
+        &self,
+        paths: &AppPaths,
+        settings: &LocalEgressConfig,
+        previous: CoreKind,
+        backup: Option<String>,
+        status: &mut StatusSnapshot,
+        logs: &Logs,
+        core: &mut Option<CoreProcess>,
+        stop: &AtomicBool,
+        tun_baseline: &mut Option<TunnelId>,
+        tun_healed: &mut bool,
+        ledger: &mut Ledger,
+        reason: &str,
+    ) {
+        let mut restored = settings.clone();
+        if let Some(old) = backup {
+            let _ = atomic_write(&paths.config_file(), old.as_bytes());
+            if let Ok(parsed) = LocalEgressConfig::from_json(&old) {
+                restored = parsed;
+            }
+        }
+        restored.core = previous;
+        if let Some(mut failed) = core.take() {
+            let pid = failed.pid();
+            failed.terminate();
+            logs.guard(&format!("failed core {pid} terminated during rollback"));
+        }
+        let heal = self.heal_before_start(paths, &restored, logs, "core-switch-rollback", previous);
+        *tun_baseline = heal.baseline;
+        *tun_healed = heal.healed;
+        if let Some(blocked) = heal.blocked {
+            logs.watcher
+                .write_line(&evidence::line(
+                    "core-switch",
+                    &[("phase", "rollback"), ("result", "failed"), ("reason", &blocked)],
+                ))
+                .ok();
+            self.record_tun_failure(paths, status, logs, blocked);
+            return;
+        }
+        self.render_configs(paths, &restored, previous, status, logs);
+        *core = self.start_core(paths, status, logs, ledger, previous);
+        let log_mark = core_proc::log_size(paths.root());
+        let back = core.is_some()
+            && self.wait_for_controller(paths, stop, status, logs, core.as_ref())
+            && self.verify_core_ready(
+                stop,
+                core,
+                ReadyCheck {
+                    paths,
+                    core: previous,
+                    settings: &restored,
+                    status,
+                    logs,
+                    log_offset: log_mark,
+                    tun_baseline: tun_baseline.clone(),
+                    tun_healed: *tun_healed,
+                    budget: None,
+                },
+            );
+        status.core_kind = previous.as_str().to_string();
+        if back {
+            status.controller = true;
+            status.health = true;
+            status.service = "running".to_string();
+            status.recovery_blocked = false;
+            status.recovery_blocked_reason.clear();
+            status.last_error.clear();
+            ledger.tun(TunPhase::Healthy, "core-switch-rollback-ok", &logs.watcher);
+            logs.watcher
+                .write_line(&evidence::line(
+                    "core-switch",
+                    &[
+                        ("phase", "rollback"),
+                        ("result", "ok"),
+                        ("restored", previous.as_str()),
+                        ("reason", reason),
+                    ],
+                ))
+                .ok();
+            logs.guard(&format!("core switch rolled back to {} ({reason})", previous.as_str()));
+        } else {
+            status.last_error = format!("core-switch rollback to {} failed: {reason}", previous.as_str());
+            logs.watcher
+                .write_line(&evidence::line(
+                    "core-switch",
+                    &[
+                        ("phase", "rollback"),
+                        ("result", "failed"),
+                        ("restored", previous.as_str()),
+                        ("reason", reason),
+                    ],
+                ))
+                .ok();
+            logs.guard(&status.last_error);
+        }
+    }
+
+    /// Render the config for `kind` from the live config and the live adapter table.
+    ///
+    /// `mihomo` writes `bin\mihomo\config.generated.yaml` exactly as 2.3.1 did. `clash-rs` runs the
+    /// same render through [`le_core::clashrs::translate`] and writes `bin\clash-rs\config.generated.yaml`;
+    /// every unsupported field or translation is logged as a warning, never silently discarded.
     fn render_configs(
         &self,
         paths: &AppPaths,
         settings: &LocalEgressConfig,
+        kind: CoreKind,
         status: &mut StatusSnapshot,
         logs: &Logs,
     ) {
@@ -1459,11 +2573,23 @@ impl Supervisor {
                 for dropped in &setup.rendered.dropped {
                     logs.guard(&format!("render dropped {dropped}"));
                 }
-                match setup.commit() {
-                    Ok(()) => logs.guard(&format!(
+                let outcome: Result<(PathBuf, usize), String> = if kind == CoreKind::Mihomo {
+                    setup.commit().map(|()| (setup.target.clone(), setup.rendered.path_lines())).map_err(|err| err.to_string())
+                } else {
+                    let translated = clashrs::translate(&setup.rendered.yaml);
+                    for warning in &translated.warnings {
+                        logs.guard(&format!("clash-rs translate warning: {warning}"));
+                        logs.watcher(&format!("clash-rs-translate warning={warning}"));
+                    }
+                    let target = paths.generated_config_for(kind);
+                    let result = write_translated_config(&target, &translated.yaml);
+                    result.map(|()| (target, translated.yaml.lines().count()))
+                };
+                match outcome {
+                    Ok((target, lines)) => logs.guard(&format!(
                         "rendered {} ({} lines, interface {}, controller {})",
-                        setup.target.display(),
-                        setup.rendered.path_lines(),
+                        target.display(),
+                        lines,
                         setup.rendered.pinned.as_deref().unwrap_or("auto-detect"),
                         setup
                             .controller
@@ -1709,6 +2835,7 @@ impl Supervisor {
         status: &mut StatusSnapshot,
         logs: &Logs,
         ledger: &mut Ledger,
+        kind: CoreKind,
     ) -> Option<CoreProcess> {
         let mut spec = match &self.cfg.core_command {
             Some(command) => match CoreSpec::from_command_line(command, paths.root()) {
@@ -1718,7 +2845,7 @@ impl Supervisor {
                     return None;
                 }
             },
-            None => CoreSpec::default_for(paths.root()),
+            None => CoreSpec::for_core(paths.root(), kind),
         };
         // A lab stub is not chatty, but its output is just as useful when it refuses to bind.
         if spec.log.is_none() {
@@ -1761,6 +2888,19 @@ impl Supervisor {
         logs: &Logs,
         core: Option<&CoreProcess>,
     ) -> bool {
+        self.wait_for_controller_bounded(paths, stop, status, logs, core, None)
+    }
+
+    /// Same probe with an explicit K2 budget: `entering` never outlives the 30 s ceiling.
+    fn wait_for_controller_bounded(
+        &self,
+        paths: &AppPaths,
+        stop: &AtomicBool,
+        status: &mut StatusSnapshot,
+        logs: &Logs,
+        core: Option<&CoreProcess>,
+        budget: Option<Instant>,
+    ) -> bool {
         let client = match ControllerClient::load(&paths.controller_file()) {
             Ok(client) => client,
             Err(err) => {
@@ -1768,7 +2908,10 @@ impl Supervisor {
                 return false;
             }
         };
-        let deadline = Instant::now() + self.cfg.liveness_timeout;
+        let mut deadline = Instant::now() + self.cfg.liveness_timeout;
+        if let Some(budget) = budget {
+            deadline = deadline.min(budget);
+        }
         let mut last = String::from("no attempt made");
         while Instant::now() < deadline {
             if stop.load(Ordering::SeqCst) {
@@ -1827,12 +2970,17 @@ impl Supervisor {
         core: &mut Option<CoreProcess>,
         check: ReadyCheck<'_>,
     ) -> bool {
-        let ReadyCheck { paths, settings, status, logs, log_offset, tun_baseline, tun_healed } = check;
+        let ReadyCheck { paths, core: verifying_core, settings, status, logs, log_offset, tun_baseline, tun_healed, budget } = check;
         // R2/L5: a verifier that stood down must say so and why — a missing line would read as "verified".
+        // The expected adapter name is taken from the core that is being verified: mihomo binds the
+        // configured `tun.adapter_name` (`Meta` by default), while the fork writes `tun.device-id:
+        // LocalEgress-TUN` in its translated YAML and never creates an adapter called `Meta`. Searching
+        // for the wrong core's name can only report a healthy tunnel as absent (or a leftover as serving).
+        let tun_name = expected_tun_adapter_name_for(settings, verifying_core);
+        let core_name = verifying_core.as_str();
         let note = |result: &str, pairs: &[(&str, &str)]| {
-            let mut all: Vec<(&str, &str)> = vec![("result", result)];
-            all.extend_from_slice(pairs);
-            logs.watcher.write_line(&evidence::line("verify", &all)).ok();
+            let line = verify_evidence_line(core_name, &tun_name, result, pairs);
+            logs.watcher.write_line(&line).ok();
         };
         // A hermetic run spawns a stub core: it will never build the tunnel, and the adapter already on the
         // machine belongs to whatever real service is installed. Both rules are about the shipped core.
@@ -1845,7 +2993,6 @@ impl Supervisor {
         // here short-circuited this whole check on every install that never wrote the field — the core was
         // declared healthy within a second of answering 9090, one second before mihomo logged its TUN error.
         // The runtime flag is the only honest answer to "is the tunnel expected right now".
-        let tun_name = settings.tun.adapter_name.trim().to_string();
         if !tun_check_applies(status.hotspot_compat, settings.tun.enabled, &tun_name) {
             let reason = if status.hotspot_compat {
                 "hotspot-yielding"
@@ -1861,7 +3008,10 @@ impl Supervisor {
         // Nothing is accepted as healthy before the settle window ends, and the adapter — however healthy it
         // looks — only counts when it is not the one that was already on the machine before the spawn.
         let verified_from = Instant::now();
-        let deadline = Instant::now() + TUN_SETTLE;
+        let mut deadline = Instant::now() + TUN_SETTLE;
+        if let Some(budget) = budget {
+            deadline = deadline.min(budget);
+        }
         let healthy_at = Instant::now() + TUN_LOG_SETTLE;
         let mut last_core_tun: Option<bool> = None;
         loop {
@@ -2058,7 +3208,12 @@ impl Supervisor {
         settings: &LocalEgressConfig,
         logs: &Logs,
         trigger: &str,
+        core: CoreKind,
     ) -> HealReport {
+        // P0-2 (v5.0.1): the leftover adapter is the one **the core about to run** will create, not whatever
+        // `tun.adapter_name` the app config still carries. A clash-rs run creates `LocalEgress-TUN`, so asking
+        // for `Meta` walked straight into another product's Wintun node (field: `pnputil-remove-device:Meta`).
+        let tun_name = le_core::config::tun_device_name(core, &settings.tun);
         // R2/L2: one entry line naming the trigger and the layers this run actually looked at. The exit line is
         // written at each decision point below, so "clean" always carries the evidence it was decided on.
         let note = |phase: &str, verdict: &str, basis: &str| {
@@ -2076,11 +3231,7 @@ impl Supervisor {
         if self.cfg.hermetic || !has_shipped_core(paths) {
             note("exit", "skipped", if self.cfg.hermetic { "hermetic-run" } else { "no-shipped-core" });
             return HealReport {
-                baseline: if settings.tun.enabled {
-                    tunnel_id(settings.tun.adapter_name.trim())
-                } else {
-                    None
-                },
+                baseline: if settings.tun.enabled { tunnel_id(&tun_name) } else { None },
                 healed: false,
                 blocked: None,
             };
@@ -2089,7 +3240,7 @@ impl Supervisor {
             note("exit", "skipped", "tun-disabled");
             return HealReport::empty();
         }
-        let name = settings.tun.adapter_name.trim().to_string();
+        let name = tun_name;
         if name.is_empty() {
             note("exit", "skipped", "no-adapter-name");
             return HealReport::empty();
@@ -2331,6 +3482,8 @@ impl Supervisor {
     fn stop(
         &self,
         paths: AppPaths,
+        settings: &LocalEgressConfig,
+        active_core: CoreKind,
         lease: &mut Lease,
         core: Option<CoreProcess>,
         status: &mut StatusSnapshot,
@@ -2367,6 +3520,38 @@ impl Supervisor {
         status.controller = false;
         status.service = "stopped".to_string();
         status.lease_phase = LeasePhase::Releasing.as_str().to_string();
+        // v5.1 P0: stopping is the last moment that can leave the machine clean. Killing the core drops its
+        // Wintun instance but **not** the PnP node it registered, so 5.0 stopped with a live
+        // `LocalEgress-TUN` node and a default route nobody carried — "only the internet, no LAN". Release
+        // cleared the adapter and stop did not; now both do, through the same ownership-checked heal, which
+        // refuses every foreign name (`Meta` included) before it touches anything.
+        let cleared = tun_heal::remove_stale_adapter_detailed(&expected_tun_adapter_name_for(settings, active_core));
+        let clear_word = match cleared.0 {
+            tun_heal::HealOutcome::Removed => "removed",
+            tun_heal::HealOutcome::NotOurs => "none",
+            tun_heal::HealOutcome::Failed(_) => "failed",
+        };
+        logs.guard(&format!("stop: adapter clear: {clear_word}"));
+        logs.watcher
+            .write_line(&evidence::line("stop", &[("phase", "clean"), ("adapter", clear_word)]))
+            .ok();
+        // A cached answer outlives the tunnel: without this the first lookup after a stop still reads a
+        // fake-ip that nothing answers for any more. Bounded, and a failure never blocks the stop.
+        flush_dns_cache(logs);
+        // The snapshot must stop claiming a tunnel: `adapter` and `phase` are exactly the two fields the
+        // window reads to draw "已接管", and a stopped service that keeps them is a lie the screen believes.
+        status.adapter = false;
+        if status.takeover.phase != TakeoverState::Standby.as_str() {
+            let stamp = local_stamp();
+            status.takeover.set_state(TakeoverState::Standby, &stamp);
+            status.takeover.reason.clear();
+            status.takeover.step("stop: standby");
+        }
+        // v5.1: a stopped service must not leave a resolver policy behind that it wrote during a takeover.
+        self.restore_parallel_dns(&paths, logs);
+        // 6.1.0: nor the public-IPv6 block — stop, tray quit and shutdown all land here.
+        self.restore_public_ipv6(status, logs);
+        status.live.clear_for_standby();
         self.publish(&paths, status, logs);
 
         if let Err(err) = lease.release() {
@@ -2386,8 +3571,10 @@ impl Supervisor {
 /// window fall back to the default route — which *is* the TUN, so it printed `Meta / 198.18.0.1` and
 /// `route direct` while the tunnel was in fact carrying everything.
 struct LiveState {
-    /// `tun.adapter_name` from the loaded config.
-    tun_name: String,
+    /// `tun` block from the loaded config. The device name is not cached: it is derived from the core that
+    /// is running right now (see [`le_core::config::tun_device_name`]), because a fork run never creates the
+    /// mihomo-era `Meta` adapter the config still names.
+    tun: le_core::config::TunConfig,
     upstream: UpstreamName,
     preset: String,
     /// Last measured physical egress; refreshed slowly because it walks the route table.
@@ -2449,7 +3636,7 @@ impl UpstreamName {
 impl LiveState {
     fn new(settings: &LocalEgressConfig) -> Self {
         Self {
-            tun_name: settings.tun.adapter_name.clone(),
+            tun: settings.tun.clone(),
             upstream: UpstreamName::from_config(settings),
             preset: settings.rules.preset.as_str().to_string(),
             outbound: String::new(),
@@ -2487,7 +3674,7 @@ impl LiveState {
         };
         let upstream = UpstreamName::from_config(&cfg);
         let upstream_changed = upstream != self.upstream;
-        self.tun_name = cfg.tun.adapter_name.clone();
+        self.tun = cfg.tun.clone();
         self.preset = cfg.rules.preset.as_str().to_string();
         self.upstream = upstream;
         if upstream_changed {
@@ -2507,11 +3694,13 @@ impl LiveState {
         paths: &AppPaths,
         settings: &LocalEgressConfig,
         status: &mut StatusSnapshot,
+        core: CoreKind,
     ) -> bool {
         let reloaded = self.refresh(paths);
         status.preset = self.preset.clone();
         status.active_upstream = self.upstream.label();
-        status.adapter = self.tunnel_is_up();
+        // The live core, not the boot-time settings copy, names the device: a switch changes it mid-run.
+        status.adapter = self.tunnel_is_up(core);
 
         // A 20 s cadence for the egress: the answer only changes when a NIC is plugged or a route moves.
         let now = Instant::now();
@@ -2532,8 +3721,9 @@ impl LiveState {
         reloaded
     }
 
-    fn tunnel_is_up(&self) -> bool {
-        let name = self.tun_name.trim();
+    fn tunnel_is_up(&self, core: CoreKind) -> bool {
+        let name = le_core::config::tun_device_name(core, &self.tun);
+        let name = name.trim();
         if name.is_empty() {
             return false;
         }
@@ -2785,6 +3975,9 @@ impl Logs {
 /// argument list stays inside clippy's limit.
 struct ReadyCheck<'a> {
     paths: &'a AppPaths,
+    /// The core being verified. Never the boot-time settings.core copy: a switch or a takeover can run a
+    /// different core than the one the service booted with, and each core names its own TUN device.
+    core: CoreKind,
     settings: &'a LocalEgressConfig,
     status: &'a mut StatusSnapshot,
     logs: &'a Logs,
@@ -2795,17 +3988,122 @@ struct ReadyCheck<'a> {
     tun_baseline: Option<TunnelId>,
     /// True when the cleanup confirmed the old adapter's device node is gone; a same-guid adapter is then new.
     tun_healed: bool,
+    /// K2 ceiling for a takeover attempt; a verify that cannot finish before it rolls back.
+    budget: Option<Instant>,
 }
 
-fn read_settings(paths: &AppPaths) -> LocalEgressConfig {
+/// Where the running core choice came from. Only a default (fresh install or migrated absent field)
+/// triggers H1's automatic rollback to mihomo when the fork fails its first boot; an explicit choice
+/// is the operator's decision and is reported honestly instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoreOrigin {
+    FreshInstall,
+    MigratedDefault,
+    Explicit,
+}
+
+struct LoadedSettings {
+    settings: LocalEgressConfig,
+    migrations: Vec<String>,
+    core_origin: CoreOrigin,
+}
+
+fn read_settings_loaded(paths: &AppPaths) -> LoadedSettings {
     // A missing or unreadable config is normal for a lab root: the defaults are the contract's defaults.
     // The clamp runs on every load, not only when the window writes: a hand edit of `wait_seconds: 0` or
     // `debounce_seconds: 0` must not turn the gate into a spin or a refusal.
-    let mut settings = read_text(&paths.config_file())
-        .and_then(|text| LocalEgressConfig::from_json(&text).ok())
-        .unwrap_or_default();
+    let text = read_text(&paths.config_file());
+    let (mut settings, migrations) = match text.as_deref() {
+        Some(text) => LocalEgressConfig::from_json_with_migrations(text).unwrap_or_default(),
+        None => (LocalEgressConfig::default(), Vec::new()),
+    };
     settings.normalize();
-    settings
+    let core_origin = match text.as_deref() {
+        None => CoreOrigin::FreshInstall,
+        Some(text) => match serde_json::from_str::<serde_json::Value>(text)
+            .ok()
+            .and_then(|value| value.get("core").map(|_| CoreOrigin::Explicit))
+        {
+            Some(origin) => origin,
+            None => CoreOrigin::MigratedDefault,
+        },
+    };
+    LoadedSettings { settings, migrations, core_origin }
+}
+
+fn read_settings(paths: &AppPaths) -> LocalEgressConfig {
+    read_settings_loaded(paths).settings
+}
+
+/// H1: only a fork that was chosen by default rolls back automatically on first-boot failure.
+fn default_core_rollback_needed(origin: CoreOrigin, active_core: CoreKind) -> Option<CoreKind> {
+    matches!(origin, CoreOrigin::FreshInstall | CoreOrigin::MigratedDefault)
+        .then_some(CoreKind::Mihomo)
+        .filter(|_| active_core == CoreKind::ClashRs)
+}
+
+fn default_core_rollback_evidence_line(from: CoreKind, to: CoreKind, reason: &str) -> String {
+    evidence::line(
+        "core-switch",
+        &[
+            ("phase", "default-boot-rollback"),
+            ("from", from.as_str()),
+            ("to", to.as_str()),
+            ("result", "rolled-back"),
+            ("reason", reason),
+        ],
+    )
+}
+
+fn default_core_rollback_notice(target: CoreKind, reason: &str) -> String {
+    format!("已回退 {}（默认 fork 核首启失败）：{}", target.as_str(), reason)
+}
+
+/// `data\core-switch-request.json`: `{"target":"mihomo"|"clash-rs","requestedAt":...,"requestedBy":...}`.
+#[derive(Debug, Clone, Default)]
+struct CoreSwitchRequest {
+    target: CoreKind,
+    requested_by: String,
+    requested_at: String,
+}
+
+impl CoreSwitchRequest {
+    fn from_json(text: &str) -> Option<Self> {
+        let value: serde_json::Value = serde_json::from_str(text).ok()?;
+        let target = value.get("target").and_then(serde_json::Value::as_str)?;
+        let known = matches!(target.trim(), "mihomo" | "clash-rs");
+        if !known {
+            return None;
+        }
+        Some(Self {
+            target: CoreKind::from_str_lossy(target),
+            requested_by: value.get("requestedBy").and_then(serde_json::Value::as_str).unwrap_or_default().to_string(),
+            requested_at: value.get("requestedAt").and_then(serde_json::Value::as_str).unwrap_or_default().to_string(),
+        })
+    }
+}
+
+/// Read and delete `data\core-switch-request.json` exactly once.
+fn take_core_switch_request(path: &Path) -> Option<CoreSwitchRequest> {
+    let text = read_text(path)?;
+    let request = CoreSwitchRequest::from_json(&text);
+    if let Err(err) = fs::remove_file(path) {
+        eprintln!("le-service: could not consume {}: {err}", path.display());
+    }
+    request
+}
+
+/// Write the translated clash-rs config atomically, with the same SYSTEM/Administrators DACL the
+/// mihomo file gets (it contains the controller secret).
+fn write_translated_config(path: &Path, yaml: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
+    }
+    atomic_write(path, yaml.as_bytes()).map_err(|err| err.to_string())?;
+    if let Some(detail) = le_core::win::acl::restrict_to_service_if_possible(path) {
+        return Err(format!("{} was written but its permissions were not restricted: {detail}", path.display()));
+    }
+    Ok(())
 }
 
 /// Read and delete `data\recovery-request.json`. A request that cannot be parsed is still consumed: it was
@@ -2818,6 +4116,28 @@ fn take_recovery_request(path: &Path) -> Option<RecoveryRequest> {
         eprintln!("le-service: could not consume {}: {err}", path.display());
     }
     Some(request)
+}
+
+/// The refusal key K3.3 records: device fingerprint + the leak combination it was refused for.
+fn kill_decline_key(device_name: &str, trigger: &str) -> String {
+    format!("{}|{}", kill_foreign::fingerprint(device_name), trigger)
+}
+
+/// Record the operator's "not this time" for one device + leak combination. Memory only: the `Vec` lives in the
+/// supervisor loop, so a service restart clears it, as the card's "this session" wording promises.
+fn record_kill_refusal(declined: &mut Vec<String>, device_name: &str, trigger: &str) {
+    let key = kill_decline_key(device_name, trigger);
+    if !declined.contains(&key) {
+        declined.push(key);
+    }
+}
+
+/// I1 reoffer: forget the refusals for this leak combination only, so the ordinary gate may decide again. A
+/// refusal recorded for another leak combination (or another device) stays, and cooling / the hourly cap are
+/// not touched here — they are evaluated by `kill_decision` on the next pass.
+fn clear_kill_refusals(declined: &mut Vec<String>, trigger: &str) {
+    let suffix = format!("|{trigger}");
+    declined.retain(|key| !key.ends_with(&suffix));
 }
 
 /// Read and delete `data\kill-request.json` (j4.8). Same contract as the recovery request: an unparseable file
@@ -2841,8 +4161,7 @@ fn now_ms() -> u64 {
 
 /// True when the per-item re-check word says this probe is no longer leaking. `untested` and `missing` are *not*
 /// "cleared": a probe that did not run cannot prove the leak gone (K4.5).
-fn recheck_no_leak(recheck: &str, probe: &str) -> bool {
-    recheck
+fn recheck_no_leak(recheck: &str, probe: &str) -> bool {    recheck
         .split(',')
         .find_map(|entry| {
             let (name, verdict) = entry.split_once(':')?;
@@ -2850,6 +4169,16 @@ fn recheck_no_leak(recheck: &str, probe: &str) -> bool {
         })
         .map(|verdict| verdict == "pass")
         .unwrap_or(false)
+}
+
+/// j4.8's success test (K4.5, corrected in 6.0.2): the takeover holds **only** if the core came up and every
+/// probe that opened this kill reads `pass` in the re-check. Nothing else is consulted.
+///
+/// What it deliberately does *not* do: read the trigger set out of the re-check's own report (that set is empty
+/// exactly when the kill worked), and count a probe that never triggered the kill. A `p2:untested` row — an IPv6
+/// probe that could not run on this machine — must not roll back a `p7` kill that cleared itself.
+fn kill_recovered(started: bool, trigger: &[String], recheck: &str) -> bool {
+    started && !trigger.is_empty() && trigger.iter().all(|probe| recheck_no_leak(recheck, probe))
 }
 
 /// The probes' own evidence for the trigger leaks, `p2:<evidence>; p5:<evidence>` — the card quotes measurements
@@ -2862,6 +4191,7 @@ fn trigger_evidence(status: &le_core::audit::AuditStatus, trigger: &[String]) ->
             let id = match probe.as_str() {
                 "p2" => le_core::audit::ProbeId::P2,
                 "p5" => le_core::audit::ProbeId::P5,
+                "p7" => le_core::audit::ProbeId::P7,
                 _ => return None,
             };
             report
@@ -2917,6 +4247,84 @@ fn tun_error_line(paths: &AppPaths, log_offset: u64) -> Option<String> {
     core_proc::log_since(paths.root(), log_offset)
         .into_iter()
         .find(|line| TUN_START_ERROR_MARKERS.iter().any(|marker| line.contains(marker)))
+}
+
+/// The adapter name a core is expected to create: mihomo renders `tun.interface-name` from the app config
+/// (`Meta` by default, or a user-chosen name); the fork translation always overwrites that key with
+/// `tun.device-id: LocalEgress-TUN`. Verification therefore cannot use one fixed name for both cores, and it
+/// must ask with the core that is actually being verified — after a live switch the boot-time
+/// `settings.core` copy no longer says which core the service runs.
+fn expected_tun_adapter_name_for(settings: &LocalEgressConfig, core: CoreKind) -> String {
+    le_core::config::tun_device_name(core, &settings.tun)
+}
+
+/// How long `ipconfig /flushdns` may take before it is abandoned. A stop is the last thing a user waits on;
+/// a hung child must cost a log line, never the exit.
+const DNS_FLUSH_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// Clear the resolver cache once, bounded and non-fatal (v5.1 P0).
+///
+/// The tunnel's fake-ip answers live in the Windows cache and outlive the adapter: after a stop or a release
+/// the next lookup still reads an address nothing answers for. `ipconfig /flushdns` is the same call the
+/// window already makes for a hot-reload; here it belongs to the **end** of a tunnel, which is why it moved
+/// into the service instead of staying a button.
+#[cfg(windows)]
+fn flush_dns_cache(logs: &Logs) {
+    let mut child = match std::process::Command::new("ipconfig")
+        .arg("/flushdns")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) => {
+            logs.guard(&format!("dns flush skipped: could not start ipconfig ({err})"));
+            return;
+        }
+    };
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let code = status.code().map_or_else(|| "signal".to_string(), |code| code.to_string());
+                logs.guard(&format!("dns cache flushed (ipconfig /flushdns exit {code})"));
+                return;
+            }
+            Ok(None) if started.elapsed() < DNS_FLUSH_TIMEOUT => std::thread::sleep(Duration::from_millis(25)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                logs.guard(&format!(
+                    "dns flush timed out after {} ms; child stopped",
+                    DNS_FLUSH_TIMEOUT.as_millis()
+                ));
+                return;
+            }
+            Err(err) => {
+                logs.guard(&format!("dns flush wait failed: {err}"));
+                return;
+            }
+        }
+    }
+}
+
+/// No resolver cache to clear off Windows; the call stays in the code path so the log still explains itself.
+#[cfg(not(windows))]
+fn flush_dns_cache(logs: &Logs) {
+    logs.guard("dns flush skipped: only implemented on Windows");
+}
+
+/// One `verify` evidence line, with the core and the expected adapter name ahead of the detail pairs so
+/// every reader can see which adapter this core was actually checked against.
+fn verify_evidence_line(
+    core: &str,
+    tun_name: &str,
+    result: &str,
+    pairs: &[(&str, &str)],
+) -> String {
+    let mut all: Vec<(&str, &str)> = vec![("result", result), ("core", core), ("name", tun_name)];
+    all.extend_from_slice(pairs);
+    evidence::line("verify", &all)
 }
 
 /// Whether the tunnel check applies at all to this start.
@@ -2979,27 +4387,32 @@ fn tunnel_id(name: &str) -> Option<TunnelId> {
     }
 }
 
-/// True when this root carries the core binary a shipped install spawns. Only such a root may touch the
+/// True when this root carries either core binary a shipped install spawns. Only such a root may touch the
 /// machine's adapter table: a lab root has no core of its own and would be acting on someone else's tunnel.
 fn has_shipped_core(paths: &AppPaths) -> bool {
-    paths
-        .root()
-        .join("bin")
-        .join("mihomo")
-        .join("mihomo.exe")
-        .is_file()
+    [CoreKind::Mihomo, CoreKind::ClashRs]
+        .iter()
+        .any(|kind| paths.core_dir(*kind).join(match kind {
+            CoreKind::Mihomo => "mihomo.exe",
+            CoreKind::ClashRs => le_core::FORK_CORE_EXE,
+        }).is_file())
 }
 
-/// Live cores of ours: images under this install's `bin\mihomo` whose file name is `mihomo.exe`.
+/// Live cores of ours: images under `bin\mihomo\mihomo.exe` or `bin\clash-rs\LocalEgress-Engine.exe`.
 fn stray_cores(paths: &AppPaths) -> Vec<le_core::journal::ProcessIdentity> {
-    let dir = paths.root().join("bin").join("mihomo");
-    match pids_under(&dir) {
-        Ok(found) => found
-            .into_iter()
-            .filter(|id| id.process_path.to_ascii_lowercase().ends_with("mihomo.exe"))
-            .collect(),
-        Err(_) => Vec::new(),
+    let mut out = Vec::new();
+    for (dir, image) in [
+        (paths.core_dir(CoreKind::Mihomo), "mihomo.exe"),
+        (paths.core_dir(CoreKind::ClashRs), le_core::FORK_CORE_EXE),
+    ] {
+        match pids_under(&dir) {
+            Ok(found) => out.extend(found.into_iter().filter(|id| {
+                id.process_path.to_ascii_lowercase().ends_with(image)
+            })),
+            Err(_) => {}
+        }
     }
+    out
 }
 
 /// Confirm the active `Upstream` node really names the candidate endpoint. `/configs` does not carry the
@@ -3042,6 +4455,131 @@ mod tests {
     use super::*;
     use le_core::fsx::atomic_write;
 
+    /// 6.0.2 (field, image_68691a.png): the trigger was `p7`, the re-check read
+    /// `p2:untested,p5:pass,p7:pass` — a clean kill — and the service rolled itself back with "the takeover did
+    /// not clear the triggering leaks". Cause: the trigger set was computed after the re-check had replaced
+    /// `audit.status.last`, so a leak-free re-check yielded an empty set and `!trigger.is_empty()` read as
+    /// failure. The success test must judge only the probes that opened the gate.
+    #[test]
+    fn a_clean_recheck_of_a_p7_kill_is_not_rolled_back_by_an_unrelated_untested_probe() {
+        let trigger = vec!["p7".to_string()];
+        assert!(
+            kill_recovered(true, &trigger, "p2:untested,p5:pass,p7:pass"),
+            "p7 cleared itself; an untested p2 that never triggered the kill cannot force a rollback"
+        );
+        assert!(
+            kill_recovered(true, &trigger, "p2:leak,p5:pass,p7:pass"),
+            "only the triggering probe is judged, not every probe in the round"
+        );
+        // The two honest failures stay failures.
+        assert!(
+            !kill_recovered(true, &trigger, "p2:untested,p5:pass,p7:leak"),
+            "a triggering probe still leaking must roll back"
+        );
+        assert!(
+            !kill_recovered(true, &trigger, "p2:untested,p5:pass,p7:untested"),
+            "an untested trigger proves nothing (K4.5), so it must roll back"
+        );
+        assert!(!kill_recovered(false, &trigger, "p2:pass,p5:pass,p7:pass"), "no core, no takeover");
+        assert!(
+            !kill_recovered(true, &[], "p2:pass,p5:pass,p7:pass"),
+            "an empty trigger set cannot vouch for a kill"
+        );
+        // A mixed set still judges every member.
+        let both = vec!["p2".to_string(), "p5".to_string()];
+        assert!(kill_recovered(true, &both, "p2:pass,p5:pass,p7:untested"));
+        assert!(
+            kill_recovered(true, &both, "p2:pass,p5:pass,p7:leak"),
+            "p7 is not in this trigger set, so its row is not read"
+        );
+        assert!(!kill_recovered(true, &both, "p2:pass,p5:leak,p7:pass"));
+    }
+
+    /// The boot-time form of the name question (no explicit live core): mihomo takes `tun.adapter_name`,
+    /// the fork always creates `LocalEgress-TUN`.
+    fn expected_tun_adapter_name(settings: &LocalEgressConfig) -> String {
+        expected_tun_adapter_name_for(settings, settings.core)
+    }
+
+    /// P0-1 (v5.0.1): the takeover used to spawn into a local `spawned`, which `Drop for CoreProcess`
+    /// terminates on return — the engine died within a second of `verify ok` while the loop's dead-core
+    /// watchdog saw `core == None` and stayed silent. The slot itself is the contract, so it is pinned here.
+    #[test]
+    fn takeover_keeps_the_spawned_core_in_the_option_slot() {
+        // `include_str!` keeps the checkout's CRLF, so normalise before matching an indented statement.
+        let source = include_str!("supervisor.rs").replace("\r\n", "\n");
+        let takeover = source
+            .split("fn handle_takeover(")
+            .nth(1)
+            .and_then(|rest| rest.split("fn release_takeover(").next())
+            .expect("the takeover block is in this file");
+        assert!(
+            takeover.contains("*core = self.start_core(paths, status, logs, ledger, active_core);"),
+            "the takeover must keep the spawned core in `core`; a local binding is dropped and its job killed"
+        );
+        assert!(
+            !takeover.contains("let spawned = self.start_core("),
+            "a local `spawned` is dropped when handle_takeover returns, and Drop terminates the job"
+        );
+        assert!(
+            takeover.contains("if core.is_none() {"),
+            "the spawn gate must read the same slot the verifier will hold"
+        );
+        assert!(
+            takeover.contains("verify_core_ready(\n                stop,\n                core,"),
+            "verify must be handed the slot that owns the process, not a handle that is about to drop"
+        );
+    }
+
+    /// P0-2 (v5.0.1): heal asked the machine for `settings.tun.adapter_name` while a clash-rs run creates
+    /// `LocalEgress-TUN`, so it removed another product's Wintun node (`pnputil-remove-device:Meta`).
+    #[test]
+    fn heal_asks_for_the_tunnel_name_of_the_core_that_will_run() {
+        let source = include_str!("supervisor.rs").replace("\r\n", "\n");
+        let heal = source
+            .split("fn heal_before_start(")
+            .nth(1)
+            .and_then(|rest| rest.split("fn ").next())
+            .expect("the heal block is in this file");
+        assert!(heal.contains("core: CoreKind,"), "heal must take the core that is about to run");
+        assert!(
+            heal.contains("let tun_name = le_core::config::tun_device_name(core, &settings.tun);"),
+            "heal must ask the core-aware helper, never the raw config field"
+        );
+        assert!(
+            !heal.contains("settings.tun.adapter_name"),
+            "the config field is the mihomo-era name; one core-aware value only"
+        );
+        assert!(heal.contains("let name = tun_name;"), "baseline and name must read one value");
+    }
+
+    /// P0 (v5.1): a stop used to kill the core and nothing else, so the Wintun **node** outlived the process
+    /// and the machine kept a default route nobody carried (`adapter=true`, `phase=taken-over` in a stopped
+    /// snapshot). The body is asserted rather than executed: the real reminder shells out to `pnputil`.
+    #[test]
+    fn a_stop_clears_the_adapter_flushes_the_cache_and_stops_claiming_a_tunnel() {
+        let source = include_str!("supervisor.rs").replace("\r\n", "\n");
+        let stop = source
+            .split("    fn stop(\n")
+            .nth(1)
+            .and_then(|rest| rest.split("RunOutcome::Stopped").next())
+            .expect("the stop body is in this file");
+        assert!(
+            stop.contains("core: CoreKind,"),
+            "stop must know which core's tunnel name to clear, not the boot-time copy"
+        );
+        assert!(
+            stop.contains("tun_heal::remove_stale_adapter_detailed(&expected_tun_adapter_name_for(settings, active_core))"),
+            "the adapter node must be cleared by the same ownership-checked heal release uses"
+        );
+        assert!(stop.contains("flush_dns_cache(logs);"), "the fake-ip answers must not outlive the tunnel");
+        assert!(stop.contains("status.adapter = false;"), "a stopped snapshot may not claim an adapter");
+        assert!(
+            stop.contains("TakeoverState::Standby"),
+            "a stopped snapshot may not keep saying `taken-over`"
+        );
+    }
+
     fn lab(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "le-r2-sup-{tag}-{}-{}",
@@ -3076,7 +4614,14 @@ mod tests {
             // A stub core never builds the tunnel, and the real service may own the same adapter name.
             hermetic: true,
             stop_source: "test",
+            pregate_readings: None,
         }
+    }
+
+    /// Read `status.json` for a lab root, or `None` while the supervisor is between the write and the rename.
+    fn try_read_status(root: &Path) -> Option<StatusSnapshot> {
+        let path = root.join("data").join("status.json");
+        read_text(&path).and_then(|text| StatusSnapshot::from_json(&text).ok())
     }
 
     /// A lab root that should reach core startup must switch the audit gate off: with it on (the shipped
@@ -3106,6 +4651,75 @@ mod tests {
         assert!(!tun_check_applies(true, true, "Meta"));
         assert!(!tun_check_applies(false, false, "Meta"));
         assert!(!tun_check_applies(false, true, "   "));
+    }
+
+    #[test]
+    fn verify_expects_the_adapter_name_of_the_core_it_is_checking() {
+        // mihomo: the configured tun.adapter_name, which ships as Meta.
+        let mut cfg = LocalEgressConfig::default();
+        cfg.core = CoreKind::Mihomo; // explicit test setup; H1's default is now fork
+        assert_eq!(cfg.core, CoreKind::Mihomo);
+        assert_eq!(expected_tun_adapter_name(&cfg), "Meta");
+        // mihomo still follows a user-chosen adapter name rendered into its YAML.
+        cfg.tun.adapter_name = "MyTun".to_string();
+        assert_eq!(expected_tun_adapter_name(&cfg), "MyTun");
+        // fork: always LocalEgress-TUN, whatever tun.adapter_name the app config still carries.
+        cfg.tun.adapter_name = "Meta".to_string();
+        cfg.core = CoreKind::ClashRs;
+        assert_eq!(expected_tun_adapter_name(&cfg), "LocalEgress-TUN");
+    }
+
+    #[test]
+    fn verify_uses_the_core_being_verified_not_the_boot_copy() {
+        // A config that still names mihomo (or was never rewritten) must not make a fork run look for `Meta`:
+        // the device question is answered by the core the service is actually verifying.
+        let mut cfg = LocalEgressConfig::default();
+        cfg.core = CoreKind::Mihomo;
+        assert_eq!(expected_tun_adapter_name_for(&cfg, CoreKind::ClashRs), "LocalEgress-TUN");
+        assert_eq!(expected_tun_adapter_name_for(&cfg, CoreKind::Mihomo), cfg.tun.adapter_name);
+    }
+
+    #[test]
+    fn verify_evidence_names_the_core_and_the_expected_adapter() {
+        let mut cfg = LocalEgressConfig::default();
+        cfg.core = CoreKind::Mihomo; // explicit test setup; H1's default is now fork
+        let line = verify_evidence_line(
+            cfg.core.as_str(),
+            &expected_tun_adapter_name(&cfg),
+            "ok",
+            &[("core-tun", "true"), ("adapter", "if35"), ("baseline", "none"), ("healed", "0")],
+        );
+        assert_eq!(
+            line,
+            "verify result=ok core=mihomo name=Meta core-tun=true adapter=if35 baseline=none healed=0"
+        );
+        println!("SAMPLE {line}");
+
+        cfg.core = CoreKind::ClashRs;
+        let line = verify_evidence_line(
+            cfg.core.as_str(),
+            &expected_tun_adapter_name(&cfg),
+            "ok",
+            &[("core-tun", "true"), ("adapter", "if42"), ("baseline", "none"), ("healed", "0")],
+        );
+        assert_eq!(
+            line,
+            "verify result=ok core=clash-rs name=LocalEgress-TUN core-tun=true adapter=if42 baseline=none healed=0"
+        );
+        println!("SAMPLE {line}");
+
+        // A fork that has not created its adapter is reported against LocalEgress-TUN, not Meta.
+        let line = verify_evidence_line(
+            cfg.core.as_str(),
+            &expected_tun_adapter_name(&cfg),
+            "failed",
+            &[("reason", "not-serving"), ("adapter", "absent")],
+        );
+        assert_eq!(
+            line,
+            "verify result=failed core=clash-rs name=LocalEgress-TUN reason=not-serving adapter=absent"
+        );
+        println!("SAMPLE {line}");
     }
 
     fn tunnel(guid: &str, if_index: u32) -> TunnelId {
@@ -3174,6 +4788,11 @@ mod tests {
         // The first real switch left these at their defaults: the window then fell back to the default
         // route (the TUN) and printed `Meta / 198.18.0.1` with `route direct`.
         let mut cfg = LocalEgressConfig::default();
+        // v6.0.3: pin the core, or the assertion below is decided by the test machine rather than by the
+        // config. `tun_device_name` takes the name from the core that runs, and the fork ignores
+        // `tun.adapter_name` entirely — so with the default fork core this test asked about the *real*
+        // `LocalEgress-TUN` adapter and failed on any machine where our tunnel happened to be up.
+        cfg.core = CoreKind::Mihomo;
         cfg.tun.adapter_name = "le-r8-adapter-that-does-not-exist".to_string();
         cfg.upstream.host = "127.0.0.1".to_string();
         cfg.upstream.port = 1;
@@ -3181,7 +4800,7 @@ mod tests {
         let mut status = StatusSnapshot::default();
         let paths = AppPaths::from_root(lab("live-fields"));
 
-        live.observe(&paths, &cfg, &mut status);
+        live.observe(&paths, &cfg, &mut status, cfg.core);
         assert_eq!(
             status.active_upstream,
             format!("{} {}:{}", cfg.upstream.kind.as_str(), cfg.upstream.host, cfg.upstream.port)
@@ -3204,7 +4823,7 @@ mod tests {
         let mut status = StatusSnapshot::default();
         let paths = AppPaths::from_root(lab("live-reachable"));
 
-        live.observe(&paths, &cfg, &mut status);
+        live.observe(&paths, &cfg, &mut status, cfg.core);
 
         assert!(status.upstream, "a listening socket must read as reachable");
         drop(listener);
@@ -3227,11 +4846,11 @@ mod tests {
         let booted = LocalEgressConfig::default();
         let mut live = LiveState::new(&booted);
         let mut status = StatusSnapshot::default();
-        assert!(live.observe(&paths, &booted, &mut status), "the first beat adopts the file on disk");
+        assert!(live.observe(&paths, &booted, &mut status, booted.core), "the first beat adopts the file on disk");
         assert_eq!(status.active_upstream, "socks5 127.0.0.1:11808");
 
         // No change, no re-read: the stamp is what makes the 2 s heartbeat cheap.
-        assert!(!live.observe(&paths, &booted, &mut status));
+        assert!(!live.observe(&paths, &booted, &mut status, booted.core));
 
         // The window switched upstream. A distinct length keeps the change visible even on a coarse clock.
         atomic_write(
@@ -3239,7 +4858,7 @@ mod tests {
             br#"{"version":1,"upstream":{"type":"http","host":"127.0.0.1","port":57777}}"#,
         )
         .expect("hot-reloaded config");
-        assert!(live.observe(&paths, &booted, &mut status), "the rewrite must be noticed");
+        assert!(live.observe(&paths, &booted, &mut status, booted.core), "the rewrite must be noticed");
         assert_eq!(
             status.active_upstream, "http 127.0.0.1:57777",
             "the heartbeat reports the endpoint the file names now, not the one it booted with"
@@ -3247,7 +4866,7 @@ mod tests {
 
         // A garbage file (an older build's write, a hand edit) must not blank the live facts.
         atomic_write(&paths.config_file(), b"{ not json").expect("broken config");
-        assert!(!live.observe(&paths, &booted, &mut status));
+        assert!(!live.observe(&paths, &booted, &mut status, booted.core));
         assert_eq!(status.active_upstream, "http 127.0.0.1:57777");
         let _ = fs::remove_dir_all(&root);
     }
@@ -3302,21 +4921,26 @@ mod tests {
 
         let outcome = std::thread::scope(|scope| {
             let handle = scope.spawn(|| Supervisor::new(cfg.clone()).run(&stop));
-            // Two ticks are enough: the core cannot start, so the snapshot must say so immediately.
-            std::thread::sleep(Duration::from_millis(300));
+            // v6.1.0: poll for the "no core" verdict instead of trusting one 300 ms read, and stop + join
+            // before asserting — a panic inside `scope` left `stop` false and turned a failure into a hang.
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            let mut status = try_read_status(&root);
+            while !status.as_ref().is_some_and(|s| s.recovery_blocked)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(100));
+                status = try_read_status(&root);
+            }
+            stop.store(true, Ordering::SeqCst);
+            let joined = handle.join().expect("supervisor thread");
 
-            let status = StatusSnapshot::from_json(
-                &read_text(&root.join("data").join("status.json")).expect("status written"),
-            )
-            .expect("parses");
+            let status = status.expect("status.json was readable at some point");
             assert!(status.recovery_blocked, "{status:?}");
             assert!(!status.health, "must not claim health without a core");
             assert!(status.recovery_blocked_reason.contains("core did not start"), "{status:?}");
             assert_eq!(status.lease_id.len(), 32);
             assert_eq!(status.lease_owner, LEASE_OWNER);
-
-            stop.store(true, Ordering::SeqCst);
-            handle.join().expect("supervisor thread")
+            joined
         });
         assert_eq!(outcome, RunOutcome::Stopped);
 
@@ -3341,6 +4965,51 @@ mod tests {
         assert!(!request.exists(), "the drop file is deleted");
         assert!(take_recovery_request(&request).is_none(), "and only consumed once");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn h1_absent_core_migrates_to_fork_while_explicit_mihomo_is_untouched() {
+        let root = lab("h1-migrate");
+        let paths = AppPaths::from_root(&root);
+        fs::create_dir_all(paths.config_file().parent().unwrap()).unwrap();
+        // Missing `core` and missing `dns.agent_compat.enabled`: both migrate to the 3.0 default and log.
+        fs::write(&paths.config_file(), r#"{"version":1,"tun":{"mtu":1400}}"#).unwrap();
+        let loaded = read_settings_loaded(&paths);
+        assert_eq!(loaded.settings.core, CoreKind::ClashRs);
+        assert!(loaded.settings.dns.agent_compat.enabled);
+        assert_eq!(loaded.core_origin, CoreOrigin::MigratedDefault);
+        assert!(loaded.migrations.iter().any(|line| line == "config-migrate field=core from=absent to=clash-rs"));
+        assert!(loaded.migrations.iter().any(|line| line.contains("dns.agent_compat.enabled")));
+
+        // Explicit mihomo (and explicit compat off) is an operator choice: no migration line, no overwrite.
+        fs::write(
+            &paths.config_file(),
+            r#"{"version":1,"core":"mihomo","dns":{"agent_compat":{"enabled":false}}}"#,
+        )
+        .unwrap();
+        let explicit = read_settings_loaded(&paths);
+        assert_eq!(explicit.settings.core, CoreKind::Mihomo);
+        assert!(!explicit.settings.dns.agent_compat.enabled);
+        assert_eq!(explicit.core_origin, CoreOrigin::Explicit);
+        assert!(explicit.migrations.is_empty(), "{:?}", explicit.migrations);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn h1_default_fork_boot_failure_rolls_back_to_mihomo_but_explicit_does_not() {
+        assert_eq!(default_core_rollback_needed(CoreOrigin::FreshInstall, CoreKind::ClashRs), Some(CoreKind::Mihomo));
+        assert_eq!(default_core_rollback_needed(CoreOrigin::MigratedDefault, CoreKind::ClashRs), Some(CoreKind::Mihomo));
+        assert_eq!(default_core_rollback_needed(CoreOrigin::Explicit, CoreKind::ClashRs), None);
+        assert_eq!(default_core_rollback_needed(CoreOrigin::MigratedDefault, CoreKind::Mihomo), None);
+        let line = default_core_rollback_evidence_line(CoreKind::ClashRs, CoreKind::Mihomo, "verify-failed: LocalEgress-TUN absent");
+        assert_eq!(
+            line,
+            "core-switch phase=default-boot-rollback from=clash-rs to=mihomo result=rolled-back reason=verify-failed:_LocalEgress-TUN_absent"
+        );
+        let notice = default_core_rollback_notice(CoreKind::Mihomo, "verify-failed");
+        assert_eq!(notice, "已回退 mihomo（默认 fork 核首启失败）：verify-failed");
+        println!("SAMPLE {line}");
+        println!("SAMPLE {notice}");
     }
 
     #[test]
@@ -3427,19 +5096,269 @@ mod tests {
 
         std::thread::scope(|scope| {
             let handle = scope.spawn(|| Supervisor::new(cfg.clone()).run(&stop));
-            std::thread::sleep(Duration::from_millis(2500));
+            // v6.1.0: the dead upstream is settled by the checker, not by a sleep. A fixed 2.5 s read raced the
+            // check under load, and — worse — a panic in here left `stop` false inside `scope`, so a failed
+            // assertion read as a hang instead of a failure. So: poll (tolerating the moment the file is being
+            // replaced), stop, join, and only then assert. A broken gate now fails fast and says why.
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            let mut status = try_read_status(&root);
+            while !status.as_ref().is_some_and(|s| s.audit.state == "upstream-down")
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(100));
+                status = try_read_status(&root);
+            }
+            stop.store(true, Ordering::SeqCst);
+            let joined = handle.join().expect("supervisor thread");
 
-            let status = StatusSnapshot::from_json(
-                &read_text(&root.join("data").join("status.json")).expect("status written"),
-            )
-            .expect("parses");
+            let status = status.expect("status.json was readable at some point");
             assert_eq!(status.audit.state, "upstream-down", "{status:?}");
             assert!(!status.health);
             assert_eq!(status.mihomo_pid, 0, "a failed gate never spawns a core");
-
-            stop.store(true, Ordering::SeqCst);
-            handle.join().expect("supervisor thread")
+            joined
         });
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// v6.1.1: a hit on the network pre-gate stands by and spawns nothing — the whole point of the gate.
+    #[test]
+    fn a_pregate_hit_stands_by_without_spawning_a_core() {
+        let root = lab("gate-pregate-hit");
+        let mut cfg = lab_cfg(&root, "gate-pregate-hit");
+        audit_off(&root);
+        cfg.pregate_readings = Some(PregateReadings {
+            ours: "LocalEgress-TUN".to_string(),
+            default_route_device: "Meta".to_string(),
+            foreign_tun_device: "Meta".to_string(),
+            dns: vec![
+                ("以太网".to_string(), "192.168.1.1".to_string()),
+                ("Meta".to_string(), "198.18.0.2".to_string()),
+            ],
+        });
+        let stop = AtomicBool::new(false);
+
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(|| Supervisor::new(cfg.clone()).run(&stop));
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            let mut status = try_read_status(&root);
+            while !status.as_ref().is_some_and(|s| !s.takeover.reason.is_empty())
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(100));
+                status = try_read_status(&root);
+            }
+            stop.store(true, Ordering::SeqCst);
+            let joined = handle.join().expect("supervisor thread");
+
+            let status = status.expect("status.json was readable at some point");
+            assert_eq!(status.takeover.phase, "standby", "{status:?}");
+            assert!(status.takeover.reason.contains("先删掉对面 TUN 再接管"), "{}", status.takeover.reason);
+            assert!(
+                status.takeover.steps.iter().any(|step| step == "pregate: foreign-tun-up"),
+                "{:?}",
+                status.takeover.steps
+            );
+            assert!(!status.health, "standby is not health");
+            assert_eq!(status.mihomo_pid, 0, "a pre-gate hit never spawns a core");
+            joined
+        });
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// v6.1.1: the other half of the gate — a clean reading lets the boot path proceed to the spawn (here a
+    /// missing stub, so the run ends in the existing "core did not start" verdict, not in pre-gate standby).
+    #[test]
+    fn a_clear_pregate_lets_the_boot_spawn_proceed() {
+        let root = lab("gate-pregate-clear");
+        let mut cfg = lab_cfg(&root, "gate-pregate-clear");
+        audit_off(&root);
+        cfg.core_command = Some(format!("\"{}\"", root.join("missing-stub.exe").display()));
+        cfg.pregate_readings = Some(PregateReadings {
+            ours: "LocalEgress-TUN".to_string(),
+            default_route_device: "以太网".to_string(),
+            foreign_tun_device: String::new(),
+            dns: vec![("以太网".to_string(), "192.168.1.1".to_string())],
+        });
+        let stop = AtomicBool::new(false);
+
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(|| Supervisor::new(cfg.clone()).run(&stop));
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            let mut status = try_read_status(&root);
+            while !status.as_ref().is_some_and(|s| s.recovery_blocked)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(100));
+                status = try_read_status(&root);
+            }
+            stop.store(true, Ordering::SeqCst);
+            let joined = handle.join().expect("supervisor thread");
+
+            let status = status.expect("status.json was readable at some point");
+            assert!(status.recovery_blocked, "{status:?}");
+            assert!(status.takeover.reason.is_empty(), "no pre-gate reason on a clear reading: {}", status.takeover.reason);
+            assert!(
+                status.takeover.steps.iter().any(|step| step == "pregate: clear"),
+                "{:?}",
+                status.takeover.steps
+            );
+            joined
+        });
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Core-switch requests are consumed once and only a known target is honoured.
+    #[test]
+    fn core_switch_request_is_consumed_once_and_refuses_unknown_targets() {
+        let root = lab("core-switch-request");
+        let paths = AppPaths::from_root(&root);
+        let path = paths.core_switch_request_file();
+        atomic_write(
+            &path,
+            br#"{"target":"clash-rs","requestedBy":"gui","requestedAt":"2026-12-29 09:30:00"}"#,
+        )
+        .expect("write");
+        let first = take_core_switch_request(&path).expect("parses");
+        assert_eq!(first.target, CoreKind::ClashRs);
+        assert_eq!(first.requested_by, "gui");
+        assert_eq!(first.requested_at, "2026-12-29 09:30:00");
+        assert!(take_core_switch_request(&path).is_none(), "consumed exactly once");
+
+        atomic_write(&path, br#"{"target":"unknown-core"}"#).expect("write");
+        assert!(take_core_switch_request(&path).is_none(), "unknown target refused");
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The heal chain recognises an install carrying either core binary.
+    #[test]
+    fn both_core_binaries_count_as_a_shipped_core() {
+        let root = lab("shipped-core");
+        let paths = AppPaths::from_root(&root);
+        assert!(!has_shipped_core(&paths));
+        for kind in [CoreKind::Mihomo, CoreKind::ClashRs] {
+            let dir = paths.core_dir(kind);
+            fs::create_dir_all(&dir).expect("dir");
+            fs::write(dir.join(match kind {
+                CoreKind::Mihomo => "mihomo.exe",
+                CoreKind::ClashRs => le_core::FORK_CORE_EXE,
+            }), b"stub").expect("binary");
+            assert!(has_shipped_core(&paths));
+            fs::remove_dir_all(&dir).expect("cleanup");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// I1: a refusal is memory-only, scoped to one device + leak combination; reoffer clears only this
+    /// leak's refusals so the ordinary gate decides again (another leak's refusal stays put).
+    #[test]
+    fn i1_refusal_is_session_only_and_reoffer_clears_only_this_leak() {
+        let mut declined: Vec<String> = Vec::new();
+        record_kill_refusal(&mut declined, "Meta Tunnel", "p2+p5");
+        record_kill_refusal(&mut declined, "Meta Tunnel", "p2+p5");
+        record_kill_refusal(&mut declined, "Meta Tunnel", "p5");
+        record_kill_refusal(&mut declined, "Tailscale", "p5");
+        assert_eq!(declined.len(), 3, "duplicate refusal for the same pair is recorded once");
+        assert_eq!(declined[0], "meta tunnel|p2+p5");
+
+        // While refused, the gate for p2+p5 closes with `silenced` even when a foreign path device exists.
+        let open = le_core::audit::KillGate {
+            trigger_leaks: vec!["p2".to_string(), "p5".to_string()],
+            foreign_devices: 1,
+            upstream_up: true,
+            ..Default::default()
+        };
+        let silenced = le_core::audit::KillGate { silenced: true, ..open.clone() };
+        assert_eq!(
+            le_core::audit::kill_decision(&silenced),
+            le_core::audit::KillDecision::Skip("silenced")
+        );
+
+        // Re-offer for p2+p5: only that leak's refusals go; the p5-only and other-device records stay.
+        clear_kill_refusals(&mut declined, "p2+p5");
+        assert_eq!(declined, vec!["meta tunnel|p5".to_string(), "tailscale|p5".to_string()]);
+        // And the same gate is open again — cooling / the cap were never bypassed, they were not part of this.
+        assert_eq!(le_core::audit::kill_decision(&open), le_core::audit::KillDecision::Offer);
+
+        // A capped or cooling gate still blocks after reoffer: reoffer does not jump the timers.
+        let cooling = le_core::audit::KillGate { cooling: true, ..open.clone() };
+        assert_eq!(
+            le_core::audit::kill_decision(&cooling),
+            le_core::audit::KillDecision::Skip("cooling")
+        );
+        let capped = le_core::audit::KillGate { capped: true, ..open.clone() };
+        assert_eq!(
+            le_core::audit::kill_decision(&capped),
+            le_core::audit::KillDecision::Skip("capped")
+        );
+    }
+
+    /// I1: the window's four decisions parse from the request file; an approved request keeps the device id
+    /// the offer named so `handle_kill` can refuse anything else as `no-offer-for-this-device`.
+    #[test]
+    fn i1_kill_request_words_round_trip() {
+        for word in ["approved", "rejected", "restore", "reoffer"] {
+            let text = format!(
+                r#"{{"decision":"{word}","device":"SWD\\WINTUN\\m","deviceName":"Meta Tunnel","requestedAt":"2026-12-29 19:30:00","requestedBy":"gui","note":""}}"#
+            );
+            let request = KillRequest::from_json(&text).expect("parse");
+            assert_eq!(request.decision_word(), word);
+            assert_eq!(request.device_name, "Meta Tunnel");
+            assert_eq!(request.requested_by, "gui");
+        }
+        // An unparseable file yields the default (empty decision), which `handle_kill` records as `refused`.
+        let empty = KillRequest::from_json("not json").unwrap_or_default();
+        assert_eq!(empty.decision_word(), "");
+    }
+
+    /// K4: active takeover never bypasses the strong-kill consent or its closed gates.
+    #[test]
+    fn k4_takeover_reuses_the_strong_kill_gate_without_bypassing_it() {
+        let sup = Supervisor::new(SupervisorConfig::for_root(std::env::temp_dir()));
+        let mut status = StatusSnapshot::default();
+        assert!(sup.takeover_kill_gate(&status).is_none(), "no offer means no block");
+
+        status.audit.kill.state = "offered".into();
+        status.audit.kill.device_name = "Meta Tunnel".into();
+        status.audit.kill.device = "SWD\\WINTUN\\{meta}".into();
+        status.audit.kill.evidence = "foreign-holder,route-holds-default".into();
+        let block = sup.takeover_kill_gate(&status).expect("must block on an open offer");
+        assert!(block.contains("Meta Tunnel") && block.contains("强杀申请待点头"));
+        // v6.1.2: the pill that shows this string must not leak the device-instance path or the evidence codes.
+        assert!(!block.contains("SWD"), "no device path in user-facing text: {block}");
+        assert!(!block.contains('{'), "no GUID in user-facing text: {block}");
+        assert!(!block.contains("foreign-holder"), "no evidence codes in user-facing text: {block}");
+
+        for (word, plain) in [
+            ("cooling", "冷却"),
+            ("capped", "上限"),
+            ("silenced", "不再动它"),
+        ] {
+            status.audit.kill.state = "skipped".into();
+            status.audit.kill.skip_reason = word.into();
+            let block = sup.takeover_kill_gate(&status).unwrap_or_else(|| panic!("{word} must block"));
+            assert!(block.contains(plain), "{word} reads as plain text: {block}");
+            assert!(!block.contains(word), "{word} code word must not reach the UI: {block}");
+        }
+        for word in ["no-leak", "no-foreign-device", "foreign-no-default-route", "restored"] {
+            status.audit.kill.skip_reason = word.into();
+            assert!(sup.takeover_kill_gate(&status).is_none(), "{word} lets takeover proceed");
+        }
+    }
+
+    /// K2/K6: the four takeover log lines are the named evidence contract and the ceiling is 30 s.
+    #[test]
+    fn k2_takeover_log_words_and_timeout_ceiling() {
+        assert_eq!(TAKEOVER_TIMEOUT_MS, 30_000);
+        assert_eq!(live::SAMPLE_PERIOD, Duration::from_secs(1));
+        let mut status = StatusSnapshot::default();
+        status.takeover.set_state(TakeoverState::Entering, "20:00:00");
+        assert!(status.takeover.in_flight());
+        assert_eq!(status.takeover.timeout_ms, TAKEOVER_TIMEOUT_MS);
+        status.takeover.set_state(TakeoverState::Standby, "20:00:32");
+        status.takeover.intent = "takeover".into();
+        status.takeover.reason = "timeout-30s".into();
+        assert!(status.takeover.intent_mismatch());
+        assert_eq!(status.takeover.verify, "");
     }
 }
