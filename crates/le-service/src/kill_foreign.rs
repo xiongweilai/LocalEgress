@@ -239,6 +239,17 @@ pub fn fingerprint(device_name: &str) -> String {
     device_name.trim().to_ascii_lowercase()
 }
 
+/// The names this program will never remove, whatever the evidence says (6.0.1 hard guard).
+///
+/// Tailscale, the physical NIC's tunnel helper and our own adapter are not "another VPN that stole the path";
+/// they are the machine's own connectivity. A strong-kill offer may only ever name a device outside this list,
+/// so a classification mistake cannot turn into a removed Tailscale node. The list is matched on the friendly
+/// name and is deliberately short: anything else still has to pass the two-evidence rule in [`classify`].
+pub fn protected_from_removal(friendly_name: &str) -> bool {
+    let name = friendly_name.trim().to_ascii_lowercase();
+    ["tailscale", "以太网", "ethernet", "localegress"].iter().any(|protected| name.contains(protected))
+}
+
 /// Remove one device **by instance id** and wait for its PnP node to go.
 ///
 /// The helper re-checks what it is about to delete: the id must still exist and must still be a Wintun node. A
@@ -736,6 +747,20 @@ mod tests {
         assert!(log.changed("foreign-no-default-route|p5|1|0"));
         log.clear();
         assert!(log.changed("foreign-no-default-route|p5|1|0"));
+    }
+
+    #[test]
+    fn the_machines_own_connectivity_is_never_a_removal_target() {
+        // 6.0.1 hard guard: whatever the evidence table says, these names are refused before the gate is asked.
+        assert!(protected_from_removal("Tailscale"));
+        assert!(protected_from_removal("Tailscale Tunnel"));
+        assert!(protected_from_removal("以太网"));
+        assert!(protected_from_removal("LocalEgress-TUN"));
+        assert!(protected_from_removal("  tailscale "));
+        // The rival this card exists for is not protected, and neither is a null name.
+        assert!(!protected_from_removal("Meta"));
+        assert!(!protected_from_removal("Meta Tunnel"));
+        assert!(!protected_from_removal(""));
     }
 
     #[test]

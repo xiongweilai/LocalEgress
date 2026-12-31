@@ -479,8 +479,16 @@ impl AuditStatus {
         !carry_v6 && self.patchable_when(true).contains(&"j4.1")
     }
 
-    /// j4.8's trigger set (K2.1): only `p2`/`p5` leaks may start a strong-kill, and only from this round's
-    /// report. `untested`, the sentinel and p1/p4/p6/p7-alone are excluded by construction.
+    /// j4.8's trigger set (K2.1): `p2`/`p5` leaks, plus `p7` when its reason is `foreign-fake-ip`, and only
+    /// from this round's report.
+    ///
+    /// `p7|foreign-fake-ip` was added in 6.0.1 (2026-12-31 field): the machine showed "another app's fake-IP
+    /// pool is answering our lookups" on the overview, yet the strong-kill card had nothing to offer — the
+    /// only leak in the round was p7, which K2.1 excluded by construction. That left the operator with a red
+    /// card, a "fix it" entry, and a grey button. The reason is narrow on purpose: `p7|compat-off` (our own
+    /// core answering with fake IPs because the compat switch is off) is repaired by the compat patch, never
+    /// by removing someone else's adapter, so it stays out of this set.
+    /// `untested`, the sentinel and p1/p4/p6 stay excluded.
     pub fn kill_trigger_leaks(&self) -> Vec<String> {
         let Some(report) = self.last.as_ref() else { return Vec::new() };
         let mut leaks = Vec::new();
@@ -489,6 +497,14 @@ impl AuditStatus {
         }
         if report.leaks_at(ProbeId::P5) {
             leaks.push("p5".to_string());
+        }
+        if report.leaks_at(ProbeId::P7)
+            && report
+                .probe(ProbeId::P7)
+                .map(|probe| probe.reason == "foreign-fake-ip")
+                .unwrap_or(false)
+        {
+            leaks.push("p7".to_string());
         }
         leaks
     }
@@ -1014,7 +1030,8 @@ pub struct KillGate {
 
 /// Decide whether j4.8 may be offered. Order matters for the sentence the operator reads:
 ///
-/// * no trigger leak → nothing to kill for (K2.2: `untested`, the sentinel, and p1/p4/p6/p7-alone never trigger);
+/// * no trigger leak → nothing to kill for (K2.2: `untested`, the sentinel, and p1/p4/p6 never trigger; p7
+///   only when its reason is `foreign-fake-ip`, never `compat-off`);
 /// * no foreign device → nothing to remove (K1.5: tell the leak, offer the existing patch items);
 /// * upstream down → recover the upstream first, a kill cannot fix a vanished upstream (K2.1.4);
 /// * already patching → one thing at a time (M5);
@@ -1050,9 +1067,12 @@ pub fn kill_decision(gate: &KillGate) -> KillDecision {
 }
 
 /// The trigger phrase for a set of leaking probes, in the order the card reads them.
+///
+/// 6.0.1: `p7` joined the set because `p7|foreign-fake-ip` now opens the gate on its own; without it the card
+/// would say "trigger: " and name nothing after a foreign fake-IP pool walked it into the offer.
 pub fn kill_trigger_word(leaks: &[String]) -> String {
     let mut parts = Vec::new();
-    for probe in ["p2", "p5"] {
+    for probe in ["p2", "p5", "p7"] {
         if leaks.iter().any(|leak| leak == probe) {
             parts.push(probe);
         }
@@ -1617,7 +1637,7 @@ mod tests {
     }
 
     #[test]
-    fn j4_8_triggers_only_on_a_p2_or_p5_leak_from_this_round() {
+    fn j4_8_triggers_on_a_p2_p5_or_foreign_fake_ip_leak_from_this_round() {
         let report = |probes: Vec<ProbeResult>| AuditReport {
             tier: Some(AuditTier::LeakFound),
             probes,
@@ -1651,6 +1671,31 @@ mod tests {
             ..Default::default()
         };
         assert!(p5_untested.kill_trigger_leaks().is_empty());
+    }
+
+    #[test]
+    fn a_p7_foreign_fake_ip_leak_opens_the_strong_kill_but_a_compat_off_one_does_not() {
+        // 6.0.1 (2026-12-31 field): the round's only leak was "another app's fake-IP pool answers our
+        // lookups" — the overview said fix it, the card offered nothing. The narrow fix: that exact reason
+        // may trigger j4.8, because the remedy is removing the adapter that owns the pool.
+        let with_reason = |reason: &str| AuditStatus {
+            state: "leak-found".to_string(),
+            last: Some(AuditReport {
+                tier: Some(AuditTier::LeakFound),
+                probes: vec![
+                    ProbeResult::leak(ProbeId::P7, reason, "sample=claude.ai=198.18.0.17", 2, "system"),
+                    pass(ProbeId::P1),
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(with_reason("foreign-fake-ip").kill_trigger_leaks(), vec!["p7"]);
+        assert_eq!(kill_trigger_word(&with_reason("foreign-fake-ip").kill_trigger_leaks()), "p7");
+        // Our own core answering with fake IPs is the compat patch's job, never a device removal.
+        assert!(with_reason("compat-off").kill_trigger_leaks().is_empty());
+        // And the reasonless p7 leak of the older tests stays out too.
+        assert!(with_reason("inconsistent").kill_trigger_leaks().is_empty());
     }
 
     #[test]

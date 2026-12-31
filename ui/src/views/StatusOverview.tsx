@@ -132,6 +132,15 @@ export function StatusOverview({
   const advice = firstLeak ? repairCardFor(firstLeak.id, status, config, adviceReason) : null;
   const showAdvice = leaks.length > 0;
 
+  // The headline already names the count ("发现 1 处泄露"); repeating it under the title said nothing. The
+  // sentence under it now says *why* in plain words — the sample address is the evidence a person can check.
+  const leakSample = firstLeak?.evidence.match(/(?:foreign-fake|sample=[^;=]+)=([0-9]{1,3}(?:\.[0-9]{1,3}){3})/)?.[1] ?? "";
+  const heroDesc = firstLeak
+    ? adviceReason === "foreign-fake-ip"
+      ? t("bento.desc.foreignFake", { name: rivalName || t("bento.desc.otherApp"), ip: leakSample || "198.18.x.x" })
+      : t("bento.desc.leak", { n: String(leaks.length) })
+    : conclusion?.text ?? t("zone.noCheck");
+
   const proxyOn = (status?.proxyEnable ?? 0) > 0;
   const downRate = live?.ok ? rateOf(live.downBps) : null;
   const upRate = live?.ok ? rateOf(live.upBps) : null;
@@ -153,7 +162,7 @@ export function StatusOverview({
               {head}
             </h1>
             <p className="mt-2 max-w-[520px] text-[14px] leading-[1.6] text-body">
-              {conclusion?.text ?? t("zone.noCheck")}
+              {heroDesc}
             </p>
           </div>
 
@@ -165,7 +174,7 @@ export function StatusOverview({
               onClick={onCheckNow}
               disabled={checking || !present}
               title={t("zone.checkNow")}
-              className="inline-flex h-9 items-center gap-2 rounded-full border border-line bg-panel px-[18px] text-[13px] font-semibold text-ink transition-transform duration-150 hover:-translate-y-px hover:shadow-[var(--shadow)] disabled:opacity-50"
+              className="inline-flex h-9 items-center gap-2 rounded-full border border-line bg-[var(--row-hover)] px-[18px] text-[13px] font-semibold text-ink transition-transform duration-150 hover:-translate-y-px hover:shadow-[var(--shadow)] disabled:opacity-50"
             >
               {checking ? t("zone.checking") : t("zone.checkNow")}
             </button>

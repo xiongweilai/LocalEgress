@@ -72,7 +72,14 @@ html[data-theme="dark"] .btn-ghost:hover:not(:disabled) {
   color: #f4f4f5;
 }
 html[data-theme="dark"] .btn-ghost.danger {
-  color: var(--bad);
+  /* 6.0.1: rose text on a near-black chip inside the rose-soft advice card was unreadable. A solid dark
+     maroon fill keeps the destructive meaning and lifts the contrast to ~7:1. */
+  background: #3a1f22;
+  color: #ffb8b8;
+}
+html[data-theme="dark"] .btn-ghost.danger:hover:not(:disabled) {
+  background: #48262a;
+  color: #ffd0d0;
 }
 html[data-theme="dark"] .seg-active {
   background: #2a2a31;

@@ -250,10 +250,14 @@ html[data-theme="dark"] .atlas-skeleton {
   box-shadow: 0 0 0 3px var(--bg), 0 0 0 5px var(--clay);
 }
 html[data-theme="dark"] .btn-ghost.atlas-cta {
-  /* The dark primary keeps the palette from index.css (grey text on near-black). */
-  background: #232329;
-  color: #f4f4f5;
-  box-shadow: none;
+  /* 6.0.1: the hero's one action keeps the clay in the night theme too (was near-black on near-black). */
+  background: #eb7e56;
+  color: #1a1411;
+  box-shadow: 0 10px 24px -12px rgba(235, 126, 86, 0.55);
+}
+html[data-theme="dark"] .btn-ghost.atlas-cta:hover:not(:disabled) {
+  background: #f08f6b;
+  color: #1a1411;
 }
 
 /* ============================== 9. status beacon ================================== */

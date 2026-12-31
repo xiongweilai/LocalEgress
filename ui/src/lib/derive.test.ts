@@ -669,8 +669,9 @@ test("I1 strong-kill card is wired live with the 2.3.2 wording and gate words in
   const relay = readFileSync(new URL("../views/RelayCenter.tsx", import.meta.url), "utf8");
   const commands = readFileSync(new URL("../../../crates/le-gui/src/commands.rs", import.meta.url), "utf8");
   const keys = [...i18n.matchAll(/"(ck\.kill[^"]+|ck\.standbyPatchConfirm)":/g)].map((m) => m[1]);
-  // 42 ck.kill* keys + ck.standbyPatchConfirm, each in both dictionaries — the 2.3.2 wording is not rewritten.
-  assert.equal(keys.length, 86, "43 keys in English and 43 in Chinese");
+  // 44 ck.kill* keys + ck.standbyPatchConfirm, each in both dictionaries — the 2.3.2 wording is not rewritten.
+  // 6.0.1 added exactly one (ck.killNoOfferHint: the inventory is readable while no offer is open).
+  assert.equal(keys.length, 88, "44 keys in English and 44 in Chinese");
   assert.ok(i18n.includes('"ck.killTitle": "强杀对面 TUN"'));
   assert.ok(i18n.includes('"ck.killReoffer": "重新申请"'));
   assert.ok(i18n.includes('"ck.killSkip.silenced": "你说过这次不用；本会话不再提这个设备与这个泄露的组合。"'));

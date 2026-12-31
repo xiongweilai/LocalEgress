@@ -186,6 +186,11 @@ export function ForceKillCard({
           {!kill.result && kill.skipReason ? (
             <div className="text-faint">{t(killSkipKey(kill.skipReason))}</div>
           ) : null}
+          {/* 6.0.1: the inventory can be published while no offer is open (a leak the gate does not act on).
+              Say so, so a listed device never reads as a button that is missing its action. */}
+          {!kill.result && !kill.skipReason && (kill.candidates?.length ?? 0) > 0 ? (
+            <div className="text-faint">{t("ck.killNoOfferHint")}</div>
+          ) : null}
           {/* A refusal is session-only, so the manual entry must exist — otherwise the operator has no way
               back short of restarting the service. It clears this leak's refusals and lets the same gate decide. */}
           {!kill.result && kill.skipReason === "silenced" ? (

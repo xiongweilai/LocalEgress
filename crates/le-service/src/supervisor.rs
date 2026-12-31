@@ -878,6 +878,26 @@ impl Supervisor {
         self.stop(paths, &settings, active_core, &mut lease, core, &mut status, &logs, &mut ledger)
     }
 
+    /// The Wintun inventory j4.8 reads: every device classified `own` / `foreign` / `unknown` from the PnP
+    /// table, the foreign-core count and the default-route table. One call site, so the card's list and the
+    /// offer's gate can never be built from two different readings.
+    fn foreign_inventory(
+        &self,
+        paths: &AppPaths,
+        settings: &LocalEgressConfig,
+        active_core: CoreKind,
+        core_running: bool,
+    ) -> Vec<le_core::audit::KillCandidate> {
+        let our_name = expected_tun_adapter_name_for(settings, active_core);
+        let foreign_holders: usize = tun_heal::core_holders(paths.root())
+            .into_iter()
+            .filter(|holder| holder.foreign)
+            .count();
+        let devices = kill_foreign::list_wintun_devices().unwrap_or_default();
+        let default_indexes = kill_foreign::default_route_indexes();
+        kill_foreign::classify(&devices, &our_name, core_running, foreign_holders, &default_indexes)
+    }
+
     /// j4.8 (K2/K6): decide whether a strong-kill may be offered, and publish the offer for the window.
     ///
     /// Called once per finished report. The classification costs two PowerShell calls, so it is only made when
@@ -915,13 +935,23 @@ impl Supervisor {
         if trigger.is_empty() {
             // Nothing to kill for. A finished result stays readable until the next report, but the offer is gone.
             let keep_result = audit.status.kill.result.clone();
+            // 6.0.1 (2026-12-31 field): the inventory is published even when no offer is open. The window used to
+            // read "本轮还没有设备盘点" on a machine whose overview said "another TUN is answering our lookups", so
+            // the operator saw a dead entry. Classifying is two PowerShell calls; it is paid only when the round
+            // actually found a leak, never on a clean round.
+            let inventory = if audit.status.leaks() > 0 {
+                self.foreign_inventory(paths, settings, active_core, core_running)
+            } else {
+                Vec::new()
+            };
             if keep_result.is_empty() {
-                audit.status.kill = le_core::audit::KillStatus::default();
+                audit.status.kill = le_core::audit::KillStatus { candidates: inventory, ..Default::default() };
             } else {
                 audit.status.kill.state = "done".to_string();
                 audit.status.kill.skip_reason = "no-leak".to_string();
                 audit.status.kill.device.clear();
                 audit.status.kill.device_name.clear();
+                audit.status.kill.candidates = inventory;
             }
             *offer_from = None;
             classify_log.clear();
@@ -937,20 +967,7 @@ impl Supervisor {
         }
 
         let now = now_ms();
-        let our_name = expected_tun_adapter_name_for(settings, active_core);
-        let foreign_holders: usize = tun_heal::core_holders(paths.root())
-            .into_iter()
-            .filter(|holder| holder.foreign)
-            .count();
-        let devices = kill_foreign::list_wintun_devices().unwrap_or_default();
-        let default_indexes = kill_foreign::default_route_indexes();
-        let candidates = kill_foreign::classify(
-            &devices,
-            &our_name,
-            core_running,
-            foreign_holders,
-            &default_indexes,
-        );
+        let candidates = self.foreign_inventory(paths, settings, active_core, core_running);
         // 3rd rectification (2026-12-29): the field log repeated the same three `kill-classify` rows and the same
         // `kill-skip` line every ~3 seconds. A row is now written when a device's class/evidence/status changes,
         // once when a node disappears, and never otherwise.
@@ -999,6 +1016,7 @@ impl Supervisor {
         let eligible: Vec<&le_core::audit::KillCandidate> = on_path
             .iter()
             .copied()
+            .filter(|candidate| !kill_foreign::protected_from_removal(&candidate.friendly_name))
             .filter(|candidate| {
                 !declined.contains(&key_of(candidate)) && !book.capped(&candidate.friendly_name, now)
             })
