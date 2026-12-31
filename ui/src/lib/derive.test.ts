@@ -669,9 +669,9 @@ test("I1 strong-kill card is wired live with the 2.3.2 wording and gate words in
   const relay = readFileSync(new URL("../views/RelayCenter.tsx", import.meta.url), "utf8");
   const commands = readFileSync(new URL("../../../crates/le-gui/src/commands.rs", import.meta.url), "utf8");
   const keys = [...i18n.matchAll(/"(ck\.kill[^"]+|ck\.standbyPatchConfirm)":/g)].map((m) => m[1]);
-  // 44 ck.kill* keys + ck.standbyPatchConfirm, each in both dictionaries — the 2.3.2 wording is not rewritten.
-  // 6.0.1 added exactly one (ck.killNoOfferHint: the inventory is readable while no offer is open).
-  assert.equal(keys.length, 88, "44 keys in English and 44 in Chinese");
+  // 47 ck.kill* keys + ck.standbyPatchConfirm, each in both dictionaries — the 2.3.2 wording is not rewritten.
+  // 6.0.1 added one (ck.killNoOfferHint); 6.0.2 added three (ck.killAction / ck.killActionV6 / ck.killDetailFold).
+  assert.equal(keys.length, 94, "47 keys in English and 47 in Chinese");
   assert.ok(i18n.includes('"ck.killTitle": "强杀对面 TUN"'));
   assert.ok(i18n.includes('"ck.killReoffer": "重新申请"'));
   assert.ok(i18n.includes('"ck.killSkip.silenced": "你说过这次不用；本会话不再提这个设备与这个泄露的组合。"'));
@@ -688,6 +688,11 @@ test("I1 strong-kill card is wired live with the 2.3.2 wording and gate words in
   assert.ok(card.includes('kill.state === "offered"'), "five elements are shown on offer");
   assert.ok(card.includes("ck.killIdentity") && card.includes("ck.killTrigger") && card.includes("ck.killCanFix") && card.includes("ck.killConsequence") && card.includes("ck.killQuota"), "all five elements present");
   assert.ok(!card.includes("disabled title={t(\"ck.killApproveTitle\")}"), "no display-only disabled buttons remain");
+  // 6.0.2: the card is two plain lines by default and everything technical lives in a collapsed block; the
+  // IPv6 sentence is gated on a p2 trigger so a p7 (foreign fake-IP pool) kill never contradicts itself.
+  assert.ok(card.includes("triggerHasP2(kill.trigger)"), "the IPv6 sentence is asked about the trigger set first");
+  assert.ok(card.includes('t("ck.killAction")') || card.includes("killConsequenceKey(kill)"), "the card says the action in one line");
+  assert.ok(card.includes("<details") && card.includes('t("ck.killDetailFold")'), "the debug block is folded shut");
   assert.ok(!card.includes("zone.relay.unimplemented"), "card is no longer marked unimplemented");
   assert.ok(!card.includes("killOnlyDisplay") && !i18n.includes("killOnlyDisplay"), "display-only note removed");
   assert.ok(!relay.includes('id: "j4.8"'), "j4.8 is not listed as an unimplemented relay item any more");

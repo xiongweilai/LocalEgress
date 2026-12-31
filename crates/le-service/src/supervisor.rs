@@ -1396,15 +1396,29 @@ impl Supervisor {
             snap.audit = state.clone();
             self.publish(paths, &mut snap, logs);
         };
+        // 6.0.2 field fix: the trigger set must be read from the report that opened this kill, **before** the
+        // re-check replaces `audit.status.last`. Reading it afterwards read the re-check's own verdicts, so a
+        // clean re-check (which is the success case) produced an empty trigger set, `!trigger.is_empty()` then
+        // said "not cleared", and the takeover rolled itself back — the field report was
+        // trigger=p7 with recheck `p2:untested,p5:pass,p7:pass` and a self-rollback.
+        let mut trigger = audit.status.kill_trigger_leaks();
+        if trigger.is_empty() {
+            // The offer recorded the trigger word when the gate opened; it survives any report swap.
+            trigger = audit
+                .status
+                .kill
+                .trigger
+                .split('+')
+                .filter(|probe| matches!(*probe, "p2" | "p5" | "p7"))
+                .map(str::to_string)
+                .collect();
+        }
         let recheck = if started {
             audit.recheck_after_kill(settings, &logs.watcher, &audit_publish)
         } else {
             String::new()
         };
-        let trigger = audit.status.kill_trigger_leaks();
-        let cleared = started
-            && !trigger.is_empty()
-            && trigger.iter().all(|probe| recheck_no_leak(&recheck, probe));
+        let cleared = kill_recovered(started, &trigger, &recheck);
         let (result, note) = if !started {
             (
                 "rolled-back",
@@ -3882,8 +3896,7 @@ fn now_ms() -> u64 {
 
 /// True when the per-item re-check word says this probe is no longer leaking. `untested` and `missing` are *not*
 /// "cleared": a probe that did not run cannot prove the leak gone (K4.5).
-fn recheck_no_leak(recheck: &str, probe: &str) -> bool {
-    recheck
+fn recheck_no_leak(recheck: &str, probe: &str) -> bool {    recheck
         .split(',')
         .find_map(|entry| {
             let (name, verdict) = entry.split_once(':')?;
@@ -3891,6 +3904,16 @@ fn recheck_no_leak(recheck: &str, probe: &str) -> bool {
         })
         .map(|verdict| verdict == "pass")
         .unwrap_or(false)
+}
+
+/// j4.8's success test (K4.5, corrected in 6.0.2): the takeover holds **only** if the core came up and every
+/// probe that opened this kill reads `pass` in the re-check. Nothing else is consulted.
+///
+/// What it deliberately does *not* do: read the trigger set out of the re-check's own report (that set is empty
+/// exactly when the kill worked), and count a probe that never triggered the kill. A `p2:untested` row — an IPv6
+/// probe that could not run on this machine — must not roll back a `p7` kill that cleared itself.
+fn kill_recovered(started: bool, trigger: &[String], recheck: &str) -> bool {
+    started && !trigger.is_empty() && trigger.iter().all(|probe| recheck_no_leak(recheck, probe))
 }
 
 /// The probes' own evidence for the trigger leaks, `p2:<evidence>; p5:<evidence>` — the card quotes measurements
@@ -3903,6 +3926,7 @@ fn trigger_evidence(status: &le_core::audit::AuditStatus, trigger: &[String]) ->
             let id = match probe.as_str() {
                 "p2" => le_core::audit::ProbeId::P2,
                 "p5" => le_core::audit::ProbeId::P5,
+                "p7" => le_core::audit::ProbeId::P7,
                 _ => return None,
             };
             report
@@ -4165,6 +4189,46 @@ fn terminate_pid(pid: u32) {
 mod tests {
     use super::*;
     use le_core::fsx::atomic_write;
+
+    /// 6.0.2 (field, image_68691a.png): the trigger was `p7`, the re-check read
+    /// `p2:untested,p5:pass,p7:pass` — a clean kill — and the service rolled itself back with "the takeover did
+    /// not clear the triggering leaks". Cause: the trigger set was computed after the re-check had replaced
+    /// `audit.status.last`, so a leak-free re-check yielded an empty set and `!trigger.is_empty()` read as
+    /// failure. The success test must judge only the probes that opened the gate.
+    #[test]
+    fn a_clean_recheck_of_a_p7_kill_is_not_rolled_back_by_an_unrelated_untested_probe() {
+        let trigger = vec!["p7".to_string()];
+        assert!(
+            kill_recovered(true, &trigger, "p2:untested,p5:pass,p7:pass"),
+            "p7 cleared itself; an untested p2 that never triggered the kill cannot force a rollback"
+        );
+        assert!(
+            kill_recovered(true, &trigger, "p2:leak,p5:pass,p7:pass"),
+            "only the triggering probe is judged, not every probe in the round"
+        );
+        // The two honest failures stay failures.
+        assert!(
+            !kill_recovered(true, &trigger, "p2:untested,p5:pass,p7:leak"),
+            "a triggering probe still leaking must roll back"
+        );
+        assert!(
+            !kill_recovered(true, &trigger, "p2:untested,p5:pass,p7:untested"),
+            "an untested trigger proves nothing (K4.5), so it must roll back"
+        );
+        assert!(!kill_recovered(false, &trigger, "p2:pass,p5:pass,p7:pass"), "no core, no takeover");
+        assert!(
+            !kill_recovered(true, &[], "p2:pass,p5:pass,p7:pass"),
+            "an empty trigger set cannot vouch for a kill"
+        );
+        // A mixed set still judges every member.
+        let both = vec!["p2".to_string(), "p5".to_string()];
+        assert!(kill_recovered(true, &both, "p2:pass,p5:pass,p7:untested"));
+        assert!(
+            kill_recovered(true, &both, "p2:pass,p5:pass,p7:leak"),
+            "p7 is not in this trigger set, so its row is not read"
+        );
+        assert!(!kill_recovered(true, &both, "p2:pass,p5:leak,p7:pass"));
+    }
 
     /// The boot-time form of the name question (no explicit live core): mihomo takes `tun.adapter_name`,
     /// the fork always creates `LocalEgress-TUN`.

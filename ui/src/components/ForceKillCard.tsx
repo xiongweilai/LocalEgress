@@ -102,20 +102,11 @@ export function ForceKillCard({
 
       {kill.candidates?.length > 0 ? (
         <div className="mt-1 px-2 text-[12px] leading-relaxed text-muted">
-          <div className="text-faint">{t("ck.killDevicesTitle", { n: String(kill.candidates.length) })}</div>
           {kill.candidates.map((candidate: KillCandidateDto) => (
             <div key={candidate.instanceId}>
               <span className="text-ink">{candidate.friendlyName}</span>
-              <span className="text-faint">
-                {" · "}
-                {candidate.class}
-                {" · "}
-                {killEvidenceText(candidate.evidence, t)}
-              </span>
-              {candidate.stale ? (
-                <div className="text-faint">{t("ck.killDeviceStale")}</div>
-              ) : !candidate.carriesDefault && candidate.class === "foreign" ? (
-                <div className="text-faint">{t("ck.killDeviceOffPath")}</div>
+              {!candidate.carriesDefault && candidate.class === "foreign" ? (
+                <span className="text-faint">{" · "}{t("ck.killDeviceOffPath")}</span>
               ) : null}
             </div>
           ))}
@@ -124,26 +115,11 @@ export function ForceKillCard({
 
       {kill.state === "offered" ? (
         <>
-          {/* K3.2: identity · trigger · what it can and cannot fix · what it costs · how often. */}
+          {/* 6.0.2: the card reads as two plain lines — who holds the tunnel, and what clicking costs — and
+              everything an operator does not need at a glance (GUID, `name-not-ours,…` evidence codes, quota,
+              the IPv6 sentence) lives in the collapsed block below. */}
           <div className="mt-1 px-2 text-[12px] leading-relaxed text-muted">
-            <div>
-              {t("ck.killIdentity")
-                .replace("{name}", kill.deviceName)
-                .replace("{instance}", shortInstance(kill.device))}
-            </div>
-            <div className="text-faint">{t("ck.killEvidence").replace("{evidence}", kill.evidence || "—")}</div>
-            <div className="mt-1">
-              {t("ck.killTrigger")
-                .replace("{trigger}", kill.trigger)
-                .replace("{evidence}", kill.triggerEvidence || "—")}
-            </div>
-            <div className="mt-1 text-ink">{kill.carryV6 ? t("ck.killCanFix") : t("ck.killCannotFix")}</div>
-            <div className="mt-1 text-faint">{t("ck.killConsequence")}</div>
-            <div className="text-faint">
-              {t("ck.killQuota")
-                .replace("{used}", String(kill.appliedThisHour))
-                .replace("{limit}", String(kill.limitThisHour))}
-            </div>
+            <div className="text-ink">{t(killConsequenceKey(kill))}</div>
           </div>
           <div className="mt-2 flex flex-wrap items-center gap-1 px-2">
             <GhostButton
@@ -166,6 +142,35 @@ export function ForceKillCard({
               {t("ck.killReject")}
             </GhostButton>
           </div>
+
+          <details className="mt-2 px-2" data-zone="kill-detail-fold">
+            <summary className="cursor-pointer select-none text-[11.5px] text-faint">{t("ck.killDetailFold")}</summary>
+            {/* K3.2 five elements, kept verbatim — instruction, not deletion. */}
+            <div className="mt-1 text-[12px] leading-relaxed text-muted">
+              <div>
+                {t("ck.killIdentity")
+                  .replace("{name}", kill.deviceName)
+                  .replace("{instance}", shortInstance(kill.device))}
+              </div>
+              <div className="text-faint">{t("ck.killEvidence").replace("{evidence}", kill.evidence || "—")}</div>
+              <div className="text-faint">
+                {t("ck.killTrigger")
+                  .replace("{trigger}", kill.trigger)
+                  .replace("{evidence}", kill.triggerEvidence || "—")}
+              </div>
+              {/* 6.0.2: the IPv6 sentence is only true of a p2 leak. On a p7 (foreign fake-IP pool) kill it was
+                  a contradiction, so it is said only when p2 is in this round's trigger set. */}
+              {triggerHasP2(kill.trigger) ? (
+                <div className="text-ink">{kill.carryV6 ? t("ck.killCanFix") : t("ck.killCannotFix")}</div>
+              ) : null}
+              <div className="text-faint">{t("ck.killConsequence")}</div>
+              <div className="text-faint">
+                {t("ck.killQuota")
+                  .replace("{used}", String(kill.appliedThisHour))
+                  .replace("{limit}", String(kill.limitThisHour))}
+              </div>
+            </div>
+          </details>
         </>
       ) : null}
 
@@ -229,4 +234,17 @@ export function ForceKillCard({
 export function shortInstance(instanceId: string): string {
   const tail = instanceId.split("\\").pop() ?? instanceId;
   return tail.length > 12 ? `…${tail.slice(-12)}` : tail;
+}
+
+/** 6.0.2: the IPv6 sentence speaks about a p2 leak only. `p7` (another app's fake-IP pool answering our
+ * lookups) has nothing to do with IPv6, so quoting it there was a contradiction on the card. */
+export function triggerHasP2(trigger: string): boolean {
+  return trigger.split("+").some((probe) => probe.trim() === "p2");
+}
+
+/** The single plain-language line the card shows before the buttons. A kill that cannot carry IPv6 says so
+ * in one clause instead of promising a clean result. */
+export function killConsequenceKey(kill: KillOfferDto): MessageKey {
+  if (triggerHasP2(kill.trigger) && !kill.carryV6) return "ck.killActionV6";
+  return "ck.killAction";
 }
