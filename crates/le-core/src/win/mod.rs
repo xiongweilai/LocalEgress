@@ -29,6 +29,7 @@ pub mod ipv6_guard;
 pub mod listeners;
 pub mod mutex;
 pub mod netinfo;
+pub mod pregate;
 pub mod process;
 pub mod route;
 pub mod service;

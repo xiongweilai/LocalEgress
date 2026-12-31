@@ -118,20 +118,25 @@ impl LiveSampler {
         let ours = adapter::find_by_name(name).ok().flatten();
         status.live.adapter_name = ours.as_ref().map_or_else(|| name.to_string(), |a| a.name.clone());
         status.live.adapter_if_index = ours.as_ref().map_or(0, |a| a.if_index);
-        let default_owner = match route::default_route().ok().flatten() {
-            Some(default) => {
-                let by_index = adapter::by_index(default.interface_index).ok().flatten();
+        // v6.1.1: read the winning internet route from the forwarding table, not from `GetBestRoute2`.
+        // `route::default_route` asked the IP Helper about destination `0.0.0.0` — that is the local host, not
+        // the default route — and on 2027-01-01 it answered with a freshly created tunnel that held **no routes
+        // at all**, so the window said "our tunnel" while every packet left through the rival adapter. Walking
+        // the table is the only reading that names the adapter actually carrying traffic.
+        let default_owner = match route::internet_routes().ok().and_then(|rows| rows.into_iter().next()) {
+            Some(row) => {
+                let by_index = adapter::by_index(row.interface_index).ok().flatten();
                 let owner = by_index.as_ref().map_or_else(
-                    || format!("ifIndex {}", default.interface_index),
+                    || format!("ifIndex {}", row.interface_index),
                     |a| a.name.clone(),
                 );
                 let matches_ours = ours
                     .as_ref()
-                    .is_some_and(|a| a.if_index == default.interface_index && a.is_up);
+                    .is_some_and(|a| a.if_index == row.interface_index && a.is_up);
                 if matches_ours {
-                    format!("{owner} (ifIndex {}) · our tunnel", default.interface_index)
+                    format!("{owner} (ifIndex {}) · our tunnel", row.interface_index)
                 } else {
-                    format!("{owner} (ifIndex {}) · not our tunnel", default.interface_index)
+                    format!("{owner} (ifIndex {}) · not our tunnel", row.interface_index)
                 }
             }
             None => "no default route".to_string(),

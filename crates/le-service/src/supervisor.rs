@@ -31,7 +31,9 @@ use le_core::status::StatusSnapshot;
 use le_core::takeover::{TakeoverEvent, TakeoverIntent, TakeoverState, TAKEOVER_TIMEOUT_MS};
 use le_core::win::adapter;
 use le_core::win::listeners::{list_tcp_listeners, TcpListenerInfo};
+use le_core::win::pregate;
 use le_core::win::process::{path_of, pids_under, start_ticks};
+use le_core::win::route;
 use le_core::{AppPaths, LocalEgressConfig};
 
 use crate::audit_runner::{self, AuditRuntime, Startup};
@@ -103,6 +105,18 @@ pub struct SupervisorConfig {
     /// Who asked this process to stop: `scm`, `console` or `unspecified`. Recorded in the cutover line (R2.7)
     /// so an overlay upgrade's stop request is attributable.
     pub stop_source: &'static str,
+    /// v6.1.1: readings fed to the network pre-gate instead of the live machine. Only a lab sets this (the
+    /// stub-core tests must be able to exercise a refusal without depending on the host's tunnel table).
+    pub pregate_readings: Option<PregateReadings>,
+}
+
+/// The three live facts the network pre-gate judges, gathered together so a test can hand in fixtures.
+#[derive(Debug, Clone)]
+pub struct PregateReadings {
+    pub ours: String,
+    pub default_route_device: String,
+    pub foreign_tun_device: String,
+    pub dns: Vec<(String, String)>,
 }
 
 impl SupervisorConfig {
@@ -122,6 +136,7 @@ impl SupervisorConfig {
             core_command,
             hermetic: false,
             stop_source: "unspecified",
+            pregate_readings: None,
         }
     }
 }
@@ -293,6 +308,24 @@ impl Supervisor {
         } else {
             Startup::Proceed
         };
+        // ---- v6.1.1: the hard network pre-gate, on the boot path too --------------
+        //
+        // The service is `Automatic` and the persisted intent still says "takeover", so a reboot used to walk
+        // straight into the deadlock: a rival TUN holding the fake-ip pool and the default route, our core
+        // spawned anyway, every packet pushed at an address only the rival understands. The gate runs before
+        // `heal_before_start` and before any spawn, so a hit cannot leave a half-started tunnel behind.
+        let startup = match startup {
+            Startup::Proceed => match self.net_pregate(active_core, &settings, &mut status, &logs, "boot-start") {
+                Some(_) => {
+                    status.takeover.verify.clear();
+                    status.takeover.verify_at.clear();
+                    self.publish(&paths, &mut status, &logs);
+                    Startup::Standby
+                }
+                None => Startup::Proceed,
+            },
+            other => other,
+        };
         if startup == Startup::Stop {
             logs.guard("stopped while waiting for the upstream; no TUN was created");
             return self.stop(paths, &settings, active_core, &mut lease, None, &mut status, &logs, &mut ledger);
@@ -431,20 +464,28 @@ impl Supervisor {
                 .as_ref()
                 .and_then(|report| report.tier)
                 .map_or("none", |tier| tier.as_str());
+            // v6.1.1: a hit on the network pre-gate is not the audit's standby. Naming the gate that held the
+            // machine is what lets the operator tell "waiting for the upstream" from "the other TUN is still
+            // holding the pool", which look identical in the state alone.
+            let gate = if status.takeover.reason.is_empty() { "audit-standby" } else { "net-pregate" };
             logs.watcher
                 .write_line(&evidence::line(
                     "tun-state",
                     &[
                         ("to", TunPhase::NotStarted.as_str()),
-                        ("reason", "audit-standby"),
+                        ("reason", gate),
                         ("tier", tier),
                     ],
                 ))
                 .ok();
-            logs.guard(&format!(
-                "audit gate: standing by without a TUN (state {})",
-                if status.audit.state.is_empty() { "checking" } else { &status.audit.state }
-            ));
+            if gate == "net-pregate" {
+                logs.guard(&format!("network pre-gate: standing by without a TUN ({})", status.takeover.reason));
+            } else {
+                logs.guard(&format!(
+                    "audit gate: standing by without a TUN (state {})",
+                    if status.audit.state.is_empty() { "checking" } else { &status.audit.state }
+                ));
+            }
         }
         // Remember when a start ended in a TUN failure, so a recovery asked for seconds later does not spawn
         // straight back into the same wall.
@@ -1615,6 +1656,102 @@ impl Supervisor {
 
     /// K4: never bypass the strong-kill consent. The gate is the service's own `audit.kill` block — the same
     /// five-element offer and the same cooling / hourly cap / session refusal the window already shows.
+    /// Read the three live facts the network pre-gate judges. Split out so the decision logic stays pure and
+    /// a broken read degrades to "empty reading", which the gate treats as clear rather than as a false hit.
+    fn gather_pregate(&self, active_core: CoreKind, settings: &LocalEgressConfig) -> PregateReadings {
+        // The tunnel name this run's core is expected to create — not the raw config field, which still says
+        // `Meta` under the fork while the adapter is `LocalEgress-TUN`.
+        let ours = le_core::config::tun_device_name(active_core, &settings.tun);
+        // The rival probe already skips the configured allow-list and Tailscale by description.
+        let adapters = adapter::list().unwrap_or_default();
+        let foreign_tun_device = adapter::rival_tunnels(&adapters, &ours, &[])
+            .into_iter()
+            .next()
+            .map(|info| info.name.clone())
+            .unwrap_or_default();
+        let dns: Vec<(String, String)> = le_core::win::netinfo::dns_servers()
+            .into_iter()
+            .map(|(name, address)| (name, address.to_string()))
+            .collect();
+        // The winning internet route, read from the forwarding table: `route::default_route` asks
+        // `GetBestRoute2` about `0.0.0.0`, which is the local host, not the default route, and answered with a
+        // freshly created tunnel that held no routes at all on 2027-01-01.
+        let default_route_device = route::internet_routes()
+            .ok()
+            .and_then(|rows| rows.into_iter().next())
+            .and_then(|row| adapter::by_index(row.interface_index).ok().flatten())
+            .map(|info| info.name)
+            .unwrap_or_default();
+        PregateReadings { ours, default_route_device, foreign_tun_device, dns }
+    }
+
+    /// v6.1.1: the read-only network pre-gate shared by the boot path and the takeover path.
+    ///
+    /// It reads three live facts — the rival-tun probe's finding, every up adapter's DNS resolver, and the
+    /// interface holding the winning internet route — and hands them to [`pregate::decide`]. A hit means
+    /// **standby**: no core is spawned, nothing foreign is touched, and `status.takeover.reason` carries the
+    /// sentence the window shows. There is deliberately no switch to override it (user decision, v6.1.1).
+    ///
+    /// `None` means the machine is clear and the caller may proceed.
+    fn net_pregate(
+        &self,
+        active_core: CoreKind,
+        settings: &LocalEgressConfig,
+        status: &mut StatusSnapshot,
+        logs: &Logs,
+        source: &str,
+    ) -> Option<String> {
+        // A hermetic lab run is a stub core against a temp root: the adapter table it would read belongs to
+        // the real service on this machine, so its verdict would be about the host, not about the lab. Same
+        // rule the adapter cleanup already follows. A lab that wants to exercise the gate hands in fixtures.
+        if self.cfg.hermetic && self.cfg.pregate_readings.is_none() {
+            status.takeover.step("pregate: skipped (hermetic-run)");
+            self.takeover_line(
+                logs,
+                "step",
+                &[("step", "pregate"), ("result", "skipped"), ("reason", "hermetic-run"), ("source", source)],
+            );
+            return None;
+        }
+        let readings = match self.cfg.pregate_readings.clone() {
+            Some(fixture) => fixture,
+            None => self.gather_pregate(active_core, settings),
+        };
+        let PregateReadings { ours, default_route_device, foreign_tun_device, dns } = readings;
+
+        match pregate::decide(&ours, &default_route_device, &foreign_tun_device, &dns) {
+            pregate::Verdict::Clear => {
+                status.takeover.step("pregate: clear");
+                self.takeover_line(
+                    logs,
+                    "step",
+                    &[("step", "pregate"), ("result", "clear"), ("source", source)],
+                );
+                None
+            }
+            pregate::Verdict::Refuse(refusal) => {
+                let text = refusal.explain();
+                let stamp = local_stamp();
+                status.takeover.set_state(TakeoverState::Standby, &stamp);
+                status.takeover.reason = text.clone();
+                status.takeover.steps.clear();
+                status.takeover.step(format!("pregate: {}", refusal.reason()));
+                self.takeover_line(
+                    logs,
+                    "enter",
+                    &[
+                        ("source", source),
+                        ("result", "blocked"),
+                        ("code", refusal.reason()),
+                        ("device", refusal.device()),
+                        ("reason", &text),
+                    ],
+                );
+                Some(text)
+            }
+        }
+    }
+
     fn takeover_kill_gate(&self, status: &StatusSnapshot) -> Option<String> {
         let kill = &status.audit.kill;
         if kill.state.is_empty() {
@@ -1686,6 +1823,16 @@ impl Supervisor {
                 "enter",
                 &[("source", by), ("result", "blocked"), ("reason", &block)],
             );
+            self.publish(paths, status, logs);
+            return;
+        }
+
+        // v6.1.1: the same network pre-gate the boot path runs. A click does not override it either — taking
+        // over into a rival's fake-ip pool is the deadlock whether it was asked for or not, and the way out is
+        // written in the reason: delete the other tunnel, then take over.
+        if let Some(block) = self.net_pregate(active_core, settings, status, logs, by) {
+            status.takeover.set_state(TakeoverState::Standby, &stamp);
+            status.takeover.reason = block;
             self.publish(paths, status, logs);
             return;
         }
@@ -4455,6 +4602,7 @@ mod tests {
             // A stub core never builds the tunnel, and the real service may own the same adapter name.
             hermetic: true,
             stop_source: "test",
+            pregate_readings: None,
         }
     }
 
@@ -4955,6 +5103,93 @@ mod tests {
             assert_eq!(status.audit.state, "upstream-down", "{status:?}");
             assert!(!status.health);
             assert_eq!(status.mihomo_pid, 0, "a failed gate never spawns a core");
+            joined
+        });
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// v6.1.1: a hit on the network pre-gate stands by and spawns nothing — the whole point of the gate.
+    #[test]
+    fn a_pregate_hit_stands_by_without_spawning_a_core() {
+        let root = lab("gate-pregate-hit");
+        let mut cfg = lab_cfg(&root, "gate-pregate-hit");
+        audit_off(&root);
+        cfg.pregate_readings = Some(PregateReadings {
+            ours: "LocalEgress-TUN".to_string(),
+            default_route_device: "Meta".to_string(),
+            foreign_tun_device: "Meta".to_string(),
+            dns: vec![
+                ("以太网".to_string(), "192.168.1.1".to_string()),
+                ("Meta".to_string(), "198.18.0.2".to_string()),
+            ],
+        });
+        let stop = AtomicBool::new(false);
+
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(|| Supervisor::new(cfg.clone()).run(&stop));
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            let mut status = try_read_status(&root);
+            while !status.as_ref().is_some_and(|s| !s.takeover.reason.is_empty())
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(100));
+                status = try_read_status(&root);
+            }
+            stop.store(true, Ordering::SeqCst);
+            let joined = handle.join().expect("supervisor thread");
+
+            let status = status.expect("status.json was readable at some point");
+            assert_eq!(status.takeover.phase, "standby", "{status:?}");
+            assert!(status.takeover.reason.contains("先删掉对面 TUN 再接管"), "{}", status.takeover.reason);
+            assert!(
+                status.takeover.steps.iter().any(|step| step == "pregate: foreign-tun-up"),
+                "{:?}",
+                status.takeover.steps
+            );
+            assert!(!status.health, "standby is not health");
+            assert_eq!(status.mihomo_pid, 0, "a pre-gate hit never spawns a core");
+            joined
+        });
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// v6.1.1: the other half of the gate — a clean reading lets the boot path proceed to the spawn (here a
+    /// missing stub, so the run ends in the existing "core did not start" verdict, not in pre-gate standby).
+    #[test]
+    fn a_clear_pregate_lets_the_boot_spawn_proceed() {
+        let root = lab("gate-pregate-clear");
+        let mut cfg = lab_cfg(&root, "gate-pregate-clear");
+        audit_off(&root);
+        cfg.core_command = Some(format!("\"{}\"", root.join("missing-stub.exe").display()));
+        cfg.pregate_readings = Some(PregateReadings {
+            ours: "LocalEgress-TUN".to_string(),
+            default_route_device: "以太网".to_string(),
+            foreign_tun_device: String::new(),
+            dns: vec![("以太网".to_string(), "192.168.1.1".to_string())],
+        });
+        let stop = AtomicBool::new(false);
+
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(|| Supervisor::new(cfg.clone()).run(&stop));
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            let mut status = try_read_status(&root);
+            while !status.as_ref().is_some_and(|s| s.recovery_blocked)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(100));
+                status = try_read_status(&root);
+            }
+            stop.store(true, Ordering::SeqCst);
+            let joined = handle.join().expect("supervisor thread");
+
+            let status = status.expect("status.json was readable at some point");
+            assert!(status.recovery_blocked, "{status:?}");
+            assert!(status.takeover.reason.is_empty(), "no pre-gate reason on a clear reading: {}", status.takeover.reason);
+            assert!(
+                status.takeover.steps.iter().any(|step| step == "pregate: clear"),
+                "{:?}",
+                status.takeover.steps
+            );
             joined
         });
         let _ = fs::remove_dir_all(&root);
