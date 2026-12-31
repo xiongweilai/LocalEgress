@@ -780,6 +780,33 @@ export function takeoverMismatchText(status: StatusSnapshot | null | undefined):
   return `意图接管·实际待机：${takeover.reason || "原因未记录"}`;
 }
 
+/**
+ * v6.0.3 — which line the full-width stage band says while a takeover or a release runs.
+ *
+ * Pure projection of the service's own `takeover.steps` / `phase` / `verify`; the view never invents an
+ * order. Four steps, in the order the service actually walks them: clear what holds the route → start the
+ * tunnel → verify the exit and DNS → done. A run that ended back in `standby` without a verify `ok` is a
+ * failure, and the caller prints the service's own reason next to it.
+ */
+export function takeoverStageKey(
+  status: StatusSnapshot | null | undefined,
+  intent: "takeover" | "release",
+): "kill" | "start" | "verify" | "done" | "failed" {
+  const takeover = status?.takeover;
+  const phase = takeover?.phase ?? "standby";
+  if (intent === "release") return phase === "releasing" ? "start" : "done";
+  if (phase === "taken-over") return "done";
+  if (phase === "standby") {
+    const verify = takeover?.verify ?? "";
+    // An empty verify on a standby machine just means "nothing ran yet", not a failure.
+    return verify !== "" && verify !== "ok" ? "failed" : "start";
+  }
+  const steps = (takeover?.steps ?? []).join(" ");
+  if (/verify/i.test(steps)) return "verify";
+  if (/spawn|heal|core|tun/i.test(steps)) return "start";
+  return "kill";
+}
+
 /** M3: adapter + ifIndex, default-route ownership and a real verify `ok` must all agree. */
 export function takeoverEvidenceOk(status: StatusSnapshot | null | undefined): boolean {
   const live = status?.live;

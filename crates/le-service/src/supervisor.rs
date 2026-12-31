@@ -4516,6 +4516,11 @@ mod tests {
         // The first real switch left these at their defaults: the window then fell back to the default
         // route (the TUN) and printed `Meta / 198.18.0.1` with `route direct`.
         let mut cfg = LocalEgressConfig::default();
+        // v6.0.3: pin the core, or the assertion below is decided by the test machine rather than by the
+        // config. `tun_device_name` takes the name from the core that runs, and the fork ignores
+        // `tun.adapter_name` entirely — so with the default fork core this test asked about the *real*
+        // `LocalEgress-TUN` adapter and failed on any machine where our tunnel happened to be up.
+        cfg.core = CoreKind::Mihomo;
         cfg.tun.adapter_name = "le-r8-adapter-that-does-not-exist".to_string();
         cfg.upstream.host = "127.0.0.1".to_string();
         cfg.upstream.port = 1;

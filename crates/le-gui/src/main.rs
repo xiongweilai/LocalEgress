@@ -353,6 +353,7 @@ fn main() {
             commands::request_kill,
             commands::request_takeover,
             commands::open_root,
+            commands::open_adapter_settings,
             commands::copy_text,
             commands::hide_window,
             commands::note_exit_visible,

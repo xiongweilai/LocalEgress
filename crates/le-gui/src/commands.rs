@@ -806,6 +806,17 @@ pub fn open_root(state: State<'_, AppState>) -> Result<(), String> {
     open_in_explorer(state.paths.root())
 }
 
+/// v6.0.3: hand the operator Windows' own adapter list (`ncpa.cpl`), which is where TCP/IPv6 is switched off.
+///
+/// The IPv6 leak (p2) has no in-app fix while the tunnel is v4-only: offering a takeover there only took over,
+/// re-read the same leak and rolled back, so the button looked dead. This is a `ShellExecuteW` on a system
+/// applet in the user's own session — no argument is parsed by a shell, and nothing on the machine changes
+/// until the operator changes it in Windows.
+#[tauri::command]
+pub fn open_adapter_settings() -> Result<(), String> {
+    open_system_panel("ncpa.cpl")
+}
+
 /// "Check now" (M4). The window only drops the request; the service owns the measurement, so the table can
 /// never show a value the service did not produce.
 #[tauri::command]
@@ -1018,6 +1029,40 @@ fn open_in_explorer(dir: &Path) -> Result<(), String> {
 #[cfg(not(windows))]
 fn open_in_explorer(dir: &Path) -> Result<(), String> {
     Err(format!("opening a directory is only implemented on Windows: {}", dir.display()))
+}
+
+/// Hand a system panel (`ncpa.cpl`, …) to Windows. Same call shape as `open_in_explorer`, one narrower
+/// argument: a fixed applet file name with no path, parameters or working directory.
+#[cfg(windows)]
+fn open_system_panel(target: &str) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let wide: Vec<u16> = std::ffi::OsStr::new(target).encode_wide().chain(std::iter::once(0)).collect();
+    let verb: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: both strings are NUL-terminated and outlive the call; the remaining arguments are null,
+    // which `ShellExecuteW` documents as "no parameters / no directory / no show command override".
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            wide.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result as isize > 32 {
+        Ok(())
+    } else {
+        Err(format!("could not open {target}: ShellExecuteW returned {}", result as isize))
+    }
+}
+
+#[cfg(not(windows))]
+fn open_system_panel(target: &str) -> Result<(), String> {
+    Err(format!("opening a system panel is only implemented on Windows: {target}"))
 }
 
 #[cfg(test)]

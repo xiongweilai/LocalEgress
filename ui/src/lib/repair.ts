@@ -6,7 +6,17 @@ import type { ConfigDto, StatusSnapshot } from "./ipc";
 import type { MessageKey } from "./i18n";
 
 export type RepairTier = 1 | 2 | 3;
-export type RepairAction = "takeover" | "patch:j4.1" | "patch:j4.3" | "compat" | "audit" | "open-relay" | "";
+export type RepairAction =
+  | "takeover"
+  | "patch:j4.1"
+  | "patch:j4.3"
+  | "compat"
+  | "audit"
+  | "open-relay"
+  /** v6.0.3: a v6 leak on a v4-only tunnel has no in-app fix, so the card hands over a real destination
+   *  (Windows' adapter list) instead of a button that would only take over, re-read the same leak and roll back. */
+  | "ipv6-guide"
+  | "";
 
 export interface RepairCardSpec {
   id: string;
@@ -53,12 +63,15 @@ export function repairCardFor(
   }
   if (probe === "p2") {
     const killOffered = status?.audit?.kill?.state === "offered";
+    // 6.0.3: `takeover` used to be the answer here, but a v4-only tunnel cannot clear a v6 leak — the service
+    // took over, re-checked, read the same leak and rolled back, so the button looked dead. With no v6 path the
+    // card now points at the one place that can actually fix it: the adapter's TCP/IPv6 switch.
     const action: RepairAction = killOffered
       ? "open-relay"
       : config?.ipv6
         ? "patch:j4.1"
-        : "takeover";
-    return card("p2", 2, "j4.1 / j4.8", action, action !== "open-relay");
+        : "ipv6-guide";
+    return card("p2", 2, "j4.1 / j4.8", action, action !== "open-relay" && action !== "ipv6-guide");
   }
   if (probe === "upstream") {
     return card("upstream", 3, "", "", false);

@@ -57,6 +57,8 @@ export function RelayCenter({
   const items: {
     id: string;
     label: MessageKey;
+    /** One plain sentence: what this entry actually does. Never an echo of the probe's `k=v` line. */
+    plain: MessageKey;
     probe: ProbeId | null;
     state: "ready" | "gated" | "unimplemented";
     reason: string;
@@ -64,6 +66,7 @@ export function RelayCenter({
     {
       id: "j4.1",
       label: "audit.patch.j4.1",
+      plain: "zone.relay.plain.j41",
       probe: "p2",
       state: auditStandby && patchable.includes("j4.1") ? "ready" : "gated",
       reason: v6Blocked ? t("ck.standbyV6NoPatchTitle") : t("repair.gate.j41"),
@@ -71,6 +74,7 @@ export function RelayCenter({
     {
       id: "j4.3",
       label: "audit.patch.j4.3",
+      plain: "zone.relay.plain.j43",
       probe: "p6",
       state: auditStandby && patchable.includes("j4.3") ? "ready" : "gated",
       reason: t("repair.gate.j43"),
@@ -78,6 +82,7 @@ export function RelayCenter({
     {
       id: "j4.6",
       label: "zone.relay.item.j4.6",
+      plain: "zone.relay.plain.j41",
       probe: null,
       state: "unimplemented",
       reason: "",
@@ -85,11 +90,16 @@ export function RelayCenter({
     {
       id: "j4.7",
       label: "zone.relay.item.j4.7",
+      plain: "zone.relay.plain.j41",
       probe: null,
       state: "unimplemented",
       reason: "",
     },
   ];
+
+  // 6.0.3: a shipped build does not list the entries that are registered but not implemented — they were
+  // "占位卡" on the release review, and a card that can never act is just noise on a fix page.
+  const listed = items.filter((item) => item.state !== "unimplemented");
 
   const run = async (item: string) => {
     setArmed("");
@@ -144,7 +154,7 @@ export function RelayCenter({
         <TakeoverControl status={status} onTakeover={onTakeover} busy={takeoverBusy} />
       </div>
 
-      {items.map((item) => {
+      {listed.map((item) => {
         const evidence = item.probe ? probes.get(item.probe) : null;
         return (
           <section key={item.id} className="card mb-4" data-relay={item.id} data-state={item.state}>
@@ -153,7 +163,6 @@ export function RelayCenter({
                 tone={item.state === "ready" ? "ok" : item.state === "gated" ? "warn" : "idle"}
                 size={6}
               />
-              <span className="font-mono text-[11.5px] text-faint">{item.id}</span>
               <span className="text-ink">{t(item.label)}</span>
               <span className="ml-auto">
                 <Tag
@@ -161,43 +170,19 @@ export function RelayCenter({
                     item.state === "ready" ? "ok" : item.state === "gated" ? "warn" : "neutral"
                   }
                 >
-                  {t(
-                    item.state === "ready"
-                      ? "zone.relay.ready"
-                      : item.state === "gated"
-                        ? "zone.relay.gated"
-                        : "zone.relay.unimplemented",
-                  )}
+                  {t(item.state === "ready" ? "zone.relay.ready" : "zone.relay.gated")}
                 </Tag>
               </span>
             </div>
+            {/* 6.0.3: one plain sentence per entry — what it does, in words a user would use. The j number,
+                the probe verdict and the raw `k=v` readings all moved into the fold below. */}
+            <div className="px-2 pt-1 text-[12px] leading-relaxed text-body">{t(item.plain)}</div>
             {item.reason ? (
               <div className="px-2 pt-1 text-[11.5px] leading-relaxed text-faint">{item.reason}</div>
             ) : null}
-            <div className="mt-1 grid gap-2 px-2 text-[11.5px] leading-relaxed text-muted sm:grid-cols-3">
-              <div>
-                <div className="text-[10.5px] uppercase tracking-[0.08em] text-faint">
-                  {t("zone.relay.before")}
-                </div>
-                <div className="break-words">
-                  {evidence ? `${item.probe} ${evidence.verdict} · ${evidence.evidence}` : t("zone.relay.noEvidence")}
-                </div>
-              </div>
-              <div>
-                <div className="text-[10.5px] uppercase tracking-[0.08em] text-faint">
-                  {t("zone.relay.after")}
-                </div>
-                <div className="break-words">
-                  {report?.finishedAt ? `${formatStamp(report.finishedAt)} · ${auditTierText(report, t)}` : "—"}
-                </div>
-              </div>
-              <div>
-                <div className="text-[10.5px] uppercase tracking-[0.08em] text-faint">
-                  {t("zone.relay.rollback")}
-                </div>
-                <div className="break-words">{rollbackLine || "—"}</div>
-              </div>
-            </div>
+            {rollbackLine ? (
+              <div className="px-2 pt-1 text-[11.5px] text-warn">{t("zone.relay.rolledBack")}</div>
+            ) : null}
             {item.state === "ready" ? (
               <div className="mt-2 px-2">
                 <GhostButton
@@ -209,10 +194,28 @@ export function RelayCenter({
                     ? t("zone.relay.running")
                     : armed === item.id
                       ? t("ck.standbyPatchConfirm")
-                      : `${t("zone.relay.run")} ${item.id}`}
+                      : t("zone.relay.run")}
                 </GhostButton>
               </div>
             ) : null}
+            <details className="px-2 pb-1 pt-1.5" data-zone="relay-detail-fold">
+              <summary className="cursor-pointer select-none text-[11.5px] text-faint">
+                {t("zone.relay.techFold")}
+              </summary>
+              <div className="mt-1 space-y-0.5 text-[11px] leading-relaxed text-faint">
+                <div className="break-words">
+                  {`${item.id} · ${t("zone.relay.before")}: `}
+                  {evidence
+                    ? `${item.probe} ${evidence.verdict} · ${evidence.evidence}`
+                    : t("zone.relay.noEvidence")}
+                </div>
+                <div className="break-words">
+                  {`${t("zone.relay.after")}: `}
+                  {report?.finishedAt ? `${formatStamp(report.finishedAt)} · ${auditTierText(report, t)}` : "—"}
+                </div>
+                <div className="break-words">{`${t("zone.relay.rollback")}: ${rollbackLine || "—"}`}</div>
+              </div>
+            </details>
           </section>
         );
       })}

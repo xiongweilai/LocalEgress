@@ -27,7 +27,6 @@ export function TakeoverControl({
   const intent = takeoverIntent(status);
   const inFlight = takeoverBusy(status);
   const mismatch = takeoverMismatchText(status);
-  const steps = status?.takeover?.steps ?? [];
   const working = busy || inFlight;
 
   return (
@@ -62,16 +61,8 @@ export function TakeoverControl({
       {status?.takeover?.reason && !mismatch ? (
         <span className="text-faint">{t("k.reason")}: {status.takeover.reason}</span>
       ) : null}
-      {inFlight && steps.length > 0 ? (
-        <div className="w-full rounded-lg border border-[var(--stroke)] px-2.5 py-1.5 text-left text-[11px] text-muted">
-          <div className="mb-1 text-[10.5px] uppercase tracking-[0.08em] text-faint">{t("k.steps")}</div>
-          {steps.map((line, index) => (
-            <div key={`${index}-${line}`} className="truncate tabular-nums" title={line}>
-              {line}
-            </div>
-          ))}
-        </div>
-      ) : null}
+      {/* 6.0.3: the raw step log (`kill-gate: clear`, `spawn: ok`) is gone from the surface — the full-width
+          stage band under the nav now says the same thing in four plain sentences. */}
     </div>
   );
 }

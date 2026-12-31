@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { ConfigDto, StatusSnapshot } from "../lib/ipc";
 import { repairCardFor, type RepairAction } from "../lib/repair";
+import { openAdapterSettings } from "../lib/win";
 import { useI18n } from "../lib/i18n";
 import type { MessageKey } from "../lib/i18n";
 import { GhostButton, Tag } from "./Primitives";
@@ -49,6 +50,13 @@ export function RepairCard({
       {open ? (
         <div className="mt-1.5 rounded-lg border border-[var(--stroke)] bg-[var(--card)] px-2.5 py-2 text-[11.5px] text-muted">
           <div className="mb-1 font-medium text-ink">{t(spec.title)}</div>
+          {/* v6.0.3: when no in-app fix exists, the card says so in one sentence first, then offers the two
+              doors that actually work — Windows' adapter list and a re-check. No dead "confirm" button. */}
+          {spec.action === "ipv6-guide" ? (
+            <div className="mb-1.5 rounded-md bg-[var(--row-hover)] px-2 py-1.5 text-[12px] leading-relaxed text-ink">
+              {t("repair.ipv6Guide")}
+            </div>
+          ) : null}
           <div><span className="text-faint">{t("repair.what")}: </span>{t(spec.what)}</div>
           <div><span className="text-faint">{t("repair.why")}: </span>{t(spec.why)}</div>
           <div><span className="text-faint">{t("repair.where")}: </span>{t(spec.where)}</div>
@@ -56,7 +64,15 @@ export function RepairCard({
           {spec.chance ? <div><span className="text-faint">{t("repair.chance")}: </span>{t(spec.chance)}</div> : null}
           {spec.rollback ? <div><span className="text-faint">{t("repair.rollback")}: </span>{t(spec.rollback)}</div> : null}
           <div className="mt-1.5 flex flex-wrap items-center gap-2">
-            {spec.action ? (
+            {spec.action === "ipv6-guide" ? (
+              <GhostButton
+                data-repair-action="ipv6-guide"
+                onClick={() => void openAdapterSettings()}
+                title={t("common.openAdapter")}
+              >
+                {t("common.openAdapter")}
+              </GhostButton>
+            ) : spec.action ? (
               <GhostButton
                 data-repair-action={spec.action}
                 disabled={busy}

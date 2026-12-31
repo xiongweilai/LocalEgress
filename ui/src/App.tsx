@@ -18,11 +18,13 @@ import {
   recoveryOutcome,
   statusZoneState,
   takeoverJustLanded,
+  takeoverStageKey,
   type TakeoverConfirm,
 } from "./lib/derive";
 import { useI18n } from "./lib/i18n";
 import type { Translate } from "./lib/i18n";
 import { usePolled } from "./lib/usePolled";
+import { openAdapterSettings } from "./lib/win";
 import * as ipc from "./lib/ipc";
 import type {
   DiagDto,
@@ -105,6 +107,12 @@ export default function App() {
   /** True while `switch_upstream` is pending: the card shows a spinner and refuses a second click. */
   const [switchBusy, setSwitchBusy] = useState(false);
   const [takeoverBusyState, setTakeoverBusyState] = useState(false);
+  // v6.0.3 — the takeover / release stage band under the zone nav. The window remembers only *that* the
+  // operator asked and *when*; every word it shows is a projection of the service's own steps.
+  const [stageIntent, setStageIntent] = useState<"takeover" | "release" | "">("");
+  /** True while a strong-kill consent is open in the main flow, so nobody has to hunt for it in Relay Center. */
+  const [killConsent, setKillConsent] = useState(false);
+  const [killConsentBusy, setKillConsentBusy] = useState(false);
   /** True while tray Quit is running its 3-second proxy-restore exit animation. */
   const [exiting, setExiting] = useState(false);
   const [exitSeconds, setExitSeconds] = useState(3);
@@ -253,20 +261,69 @@ export default function App() {
     }
   }, []);
 
-  /** K1/K2: one deliberate takeover or release intent; the service owns the whole state machine. */
-  const onTakeover = useCallback(async (intent: "takeover" | "release") => {
+  /**
+   * v6.0.3 — one place that drops a takeover/release request *and* raises the stage band.
+   *
+   * The band is not decoration: it is opened the moment the intent leaves the window and stays until the
+   * service's own phase says the run is over. `stageSawEntering` is what tells a real failure apart from the
+   * stale `verify` an earlier run left on a standby machine.
+   */
+  const stageSawEntering = useRef(false);
+  const requestStageTakeover = useCallback(async (intent: "takeover" | "release") => {
+    setStageIntent(intent);
+    stageSawEntering.current = false;
     setTakeoverBusyState(true);
     try {
       await ipc.requestTakeover(intent);
-      setFeedback({ tone: "ok", text: intent === "takeover" ? "接管请求已发出，等待 verify" : "释放请求已发出" });
       setEpoch((value) => value + 1);
       window.setTimeout(() => setEpoch((value) => value + 1), 3000);
     } catch (err) {
       setFeedback({ tone: "bad", text: ipc.errorText(err) });
+      setStageIntent("");
     } finally {
       setTakeoverBusyState(false);
     }
   }, []);
+
+  /**
+   * K1/K2: one deliberate takeover or release intent; the service owns the whole state machine.
+   *
+   * 6.0.3: a takeover on a machine where another TUN holds the route cannot verify until that TUN is gone, so
+   * the consent for removing it is asked here — in the flow the operator is already in — instead of pointing
+   * at the bottom of another page.
+   */
+  const onTakeover = useCallback(
+    (intent: "takeover" | "release") => {
+      const kill = snapshot?.status.audit?.kill;
+      if (intent === "takeover" && kill?.state === "offered" && kill.device) {
+        setKillConsent(true);
+        return;
+      }
+      void requestStageTakeover(intent);
+    },
+    [requestStageTakeover, snapshot],
+  );
+
+  /** The consent the band asks for: remove the offered device, then start the takeover this click wanted. */
+  const approveKillAndTakeOver = useCallback(async () => {
+    const kill = snapshot?.status.audit?.kill;
+    if (!kill?.device) return;
+    setKillConsentBusy(true);
+    try {
+      await ipc.requestKill("approved", kill.device, kill.deviceName);
+      setKillConsent(false);
+      setEpoch((value) => value + 1);
+      // The service consumes the approval on its next heartbeat and only then lets the takeover enter.
+      window.setTimeout(() => {
+        setEpoch((value) => value + 1);
+        void requestStageTakeover("takeover");
+      }, 3200);
+    } catch (err) {
+      setFeedback({ tone: "bad", text: ipc.errorText(err) });
+    } finally {
+      setKillConsentBusy(false);
+    }
+  }, [requestStageTakeover, snapshot]);
 
   /**
    * v5.1 — the release the 30 s window fires when nobody confirmed.
@@ -302,6 +359,11 @@ export default function App() {
   // Arm on the transition only. A window that opens on an already-taken-over machine must never start a
   // countdown nobody asked for, and leaving `taken-over` (hand release, tray Quit) cancels whatever is open.
   const phaseNow = snapshot?.status.takeover?.phase ?? "";
+  // 6.0.3: `entering`/`releasing` observed at least once is what makes a fall back to standby a real failure
+  // rather than the stale verify an earlier run left behind on an idle machine.
+  useEffect(() => {
+    if (phaseNow === "entering" || phaseNow === "releasing") stageSawEntering.current = true;
+  }, [phaseNow]);
   useEffect(() => {
     if (takeoverJustLanded(phaseSeen.current, phaseNow)) {
       const at = Date.now();
@@ -335,9 +397,19 @@ export default function App() {
       setRepairTab("relay");
       return;
     }
+    // 6.0.3: a v6 leak on a v4-only tunnel has no in-app fix, so the card opens Windows' adapter list — the
+    // one place where TCP/IPv6 is actually switched off. No request is sent, nothing on the machine changes.
+    if (action === "ipv6-guide") {
+      try {
+        await openAdapterSettings();
+      } catch (err) {
+        setFeedback({ tone: "bad", text: ipc.errorText(err) });
+      }
+      return;
+    }
     try {
       if (action === "takeover") {
-        await onTakeover("takeover");
+        onTakeover("takeover");
       } else if (action === "patch:j4.1" || action === "patch:j4.3") {
         await ipc.requestPatch(action.slice("patch:".length));
         setFeedback({ tone: "ok", text: `${action.slice("patch:".length)} · ${t("zone.relay.after")}` });
@@ -588,14 +660,64 @@ export default function App() {
   /**
    * The one full-width stage band under the zone nav. Only long, user-initiated jobs raise it, and each job
    * says where it is working ("DoH · 竞争 TUN · SMHNR") instead of leaving a bare spinner on screen.
+   *
+   * 6.0.3: a takeover has its own band and it outranks the others — it is the one job that changes who owns
+   * the network, and it used to be a single grey line of text waiting on `verify`.
    */
-  const stageLine: { title: string; detail: string; tone: BarTone } | null = checkBusy
-    ? { title: t("stage.check"), detail: t("stage.checkDetail"), tone: "mint" }
-    : busyAction === "reload" || busyAction === "rules" || busyAction === "preset"
-      ? { title: t("stage.rules"), detail: t("stage.rulesDetail"), tone: "default" }
-      : busyAction === "compat"
-        ? { title: t("stage.compat"), detail: t("stage.compatDetail"), tone: "default" }
-        : null;
+  const stagePhaseNow = snapshot?.status.takeover?.phase ?? "";
+  const stageFailed = stageIntent === "takeover" && stageSawEntering.current && stagePhaseNow === "standby";
+  const stageLanded =
+    (stageIntent === "takeover" && stagePhaseNow === "taken-over") ||
+    (stageIntent === "release" && stagePhaseNow === "standby");
+
+  // A landed run says "完成" for a moment, a failed one keeps its reason on screen long enough to read.
+  useEffect(() => {
+    if (!stageLanded && !stageFailed) return;
+    const timer = window.setTimeout(() => setStageIntent(""), stageFailed ? 12000 : 2600);
+    return () => window.clearTimeout(timer);
+  }, [stageLanded, stageFailed]);
+
+  // A request the service never answers must not leave a moving bar on screen for ever: the band gives up
+  // after 45 s and the reason, if there is one, is in the snapshot line next to the control.
+  useEffect(() => {
+    if (!stageIntent) return;
+    const timer = window.setTimeout(() => setStageIntent(""), 45000);
+    return () => window.clearTimeout(timer);
+  }, [stageIntent]);
+
+  const takeoverStageLine: { title: string; detail: string; tone: BarTone } | null = (() => {
+    if (!stageIntent) return null;
+    const key = stageFailed ? "failed" : takeoverStageKey(snapshot?.status ?? null, stageIntent);
+    if (key === "done")
+      return {
+        title: stageIntent === "release" ? t("stage.takeoverStep.released") : t("stage.takeoverStep.done"),
+        detail: "",
+        tone: "mint",
+      };
+    if (key === "failed") {
+      const reason = snapshot?.status.takeover?.reason || snapshot?.status.takeover?.verify || "—";
+      return { title: t("stage.takeoverStep.failed", { reason }), detail: "", tone: "rose" };
+    }
+    if (key === "kill") return { title: t("stage.takeoverStep.kill"), detail: t("stage.takeoverDetail"), tone: "clay" };
+    if (key === "verify") return { title: t("stage.takeoverStep.verify"), detail: t("stage.takeoverDetail"), tone: "mint" };
+    return {
+      title: stageIntent === "release" ? t("stage.takeoverStep.release") : t("stage.takeoverStep.start"),
+      detail: t(stageIntent === "release" ? "stage.releaseDetail" : "stage.takeoverDetail"),
+      tone: "default",
+    };
+  })();
+
+  const stageLine: { title: string; detail: string; tone: BarTone } | null =
+    takeoverStageLine ??
+    (checkBusy
+      ? { title: t("stage.check"), detail: t("stage.checkDetail"), tone: "mint" }
+      : busyAction === "reload" || busyAction === "rules" || busyAction === "preset"
+        ? { title: t("stage.rules"), detail: t("stage.rulesDetail"), tone: "default" }
+        : busyAction === "compat"
+          ? { title: t("stage.compat"), detail: t("stage.compatDetail"), tone: "default" }
+          : null);
+
+  const killOffer = snapshot?.status.audit?.kill ?? null;
 
   const actions = {
     feedback,
@@ -629,6 +751,21 @@ export default function App() {
       ) : null}
       {confirm ? (
         <ConfirmDialog request={confirm} busy={switchBusy} onCancel={() => setConfirm(null)} />
+      ) : null}
+      {/* 6.0.3: the strong-kill consent the takeover needs, asked where the operator already is. */}
+      {killConsent && killOffer ? (
+        <ConfirmDialog
+          busy={killConsentBusy}
+          onCancel={() => setKillConsent(false)}
+          request={{
+            title: t("kill.confirmTitle", { name: killOffer.deviceName }),
+            detail: t("kill.confirmDetail"),
+            confirmLabel: t("kill.confirmRun"),
+            busyLabel: t("ck.killRunning"),
+            holdOpen: true,
+            run: () => void approveKillAndTakeOver(),
+          }}
+        />
       ) : null}
       {confirmWindow && confirmState === "running" ? (
         <TakeoverConfirmBar

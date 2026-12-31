@@ -47,6 +47,7 @@ import {
   takeoverEvidenceOk,
   takeoverIntent,
   takeoverMismatchText,
+  takeoverStageKey,
 } from "./derive.ts";
 import type { AuditReport, ConfigDto, ProbeResult, StatusSnapshot } from "./ipc";
 import type { Translate } from "./i18n";
@@ -1070,4 +1071,74 @@ test("a fault row carries one human next step, and an ok row carries none", () =
   assert.equal(probeNextStep("p3", "untested", "", t), "", "the sentinel explains itself elsewhere");
   assert.equal(probeNextStep("p5", "pass", "", t), "");
   assert.equal(probeNextStep("p2", "leak", "reason=exit-ip", t), "", "a plain leak keeps its repair card");
+});
+
+// ---- v6.0.3: release close-out ----------------------------------------------------------------
+
+test("v6.0.3: a v6 leak on a v4-only tunnel hands over a real destination, never a dead takeover", () => {
+  const v4 = { ipv6: false } as never;
+  const v6 = { ipv6: true } as never;
+  const noOffer = { audit: { kill: { state: "skipped", skipReason: "no-leak" } } } as never;
+  // The old answer here was `takeover`, which the service answered by taking over, re-reading the same leak
+  // and rolling back — the "去修" that looked like it did nothing.
+  const guided = repairCardFor("p2", noOffer, v4);
+  assert.equal(guided.action, "ipv6-guide", "no v6 path means the adapter switch, not a takeover");
+  assert.equal(guided.twoStep, false, "opening a system panel needs no second click");
+  assert.equal(repairCardFor("p2", noOffer, v6).action, "patch:j4.1", "a v6-carrying tunnel still patches");
+  assert.equal(
+    repairCardFor("p2", { audit: { kill: { state: "offered" } } } as never, v4).action,
+    "open-relay",
+    "an open strong-kill offer still wins",
+  );
+
+  // The three views that used to hide or expose developer text.
+  const relay = readFileSync(new URL("../views/RelayCenter.tsx", import.meta.url), "utf8");
+  const overview = readFileSync(new URL("../views/StatusOverview.tsx", import.meta.url), "utf8");
+  const checks = readFileSync(new URL("../views/Checks.tsx", import.meta.url), "utf8");
+  const card = readFileSync(new URL("../components/RepairCard.tsx", import.meta.url), "utf8");
+  const app = readFileSync(new URL("../App.tsx", import.meta.url), "utf8");
+  const i18n = readFileSync(new URL("./i18n.tsx", import.meta.url), "utf8");
+
+  assert.ok(relay.includes('items.filter((item) => item.state !== "unimplemented")'), "placeholder cards are hidden");
+  assert.ok(relay.includes('<details className="px-2 pb-1 pt-1.5"') && relay.includes('t("zone.relay.techFold")'));
+  assert.ok(!relay.includes("font-mono"), "no j-number in mono on the surface any more");
+  assert.ok(!relay.includes("zone.relay.unimplemented"), "the unimplemented tag is gone with the cards");
+  assert.ok(!i18n.includes("2.3.1 真机 07:43"), "the internal field diary is removed from the dictionary");
+  assert.ok(i18n.includes('"common.openAdapter": "打开网络适配器设置"'));
+  assert.ok(card.includes('spec.action === "ipv6-guide"') && card.includes("openAdapterSettings"), "the card opens the adapter list");
+  assert.ok(overview.includes("advice.action === \"ipv6-guide\"") && overview.includes("openAdapterSettings"));
+  assert.ok(overview.includes("rivalUp"), "two TUNs online can never be badged 独占中");
+  assert.ok(checks.includes("openAdapterSettings"), "the v6 row opens the adapter list");
+  assert.ok(!checks.includes("onClick={() => undefined}"), "no dead button is left on the checks page");
+  assert.ok(app.includes("killConsent") && app.includes("approveKillAndTakeOver"), "the kill consent lives in the main flow");
+  assert.ok(i18n.includes('"kill.confirmRun": "删掉它并接管"'));
+  assert.ok(rust("crates/le-gui/src/commands.rs").includes("pub fn open_adapter_settings"));
+  assert.ok(rust("crates/le-gui/src/main.rs").includes("commands::open_adapter_settings"), "GUI command registered");
+});
+
+test("v6.0.3: the stage band walks the service's own steps, and standby after entering is a failure", () => {
+  assert.equal(takeoverStageKey({ takeover: { phase: "standby" } } as never, "takeover"), "start");
+  assert.equal(
+    takeoverStageKey({ takeover: { phase: "standby", verify: "verify-failed" } } as never, "takeover"),
+    "failed",
+    "a verify that did not pass is a failure, not a fresh start",
+  );
+  assert.equal(takeoverStageKey({ takeover: { phase: "entering", steps: ["kill-gate: clear"] } } as never, "takeover"), "kill");
+  assert.equal(
+    takeoverStageKey({ takeover: { phase: "entering", steps: ["kill-gate: clear", "spawn: ok"] } } as never, "takeover"),
+    "start",
+  );
+  assert.equal(
+    takeoverStageKey({ takeover: { phase: "entering", steps: ["kill-gate: clear", "spawn: ok", "verify: ok"] } } as never, "takeover"),
+    "verify",
+  );
+  assert.equal(takeoverStageKey({ takeover: { phase: "taken-over" } } as never, "takeover"), "done");
+  assert.equal(takeoverStageKey({ takeover: { phase: "releasing" } } as never, "release"), "start");
+  assert.equal(takeoverStageKey({ takeover: { phase: "standby" } } as never, "release"), "done");
+  // The band the window raises reads those four sentences, not the raw step log.
+  const app = readFileSync(new URL("../App.tsx", import.meta.url), "utf8");
+  assert.ok(app.includes("takeoverStageKey") && app.includes('t("stage.takeoverStep.verify")'));
+  assert.ok(!app.includes("接管请求已发出"), "the grey one-liner the review flagged is gone");
+  const control = readFileSync(new URL("../components/TakeoverControl.tsx", import.meta.url), "utf8");
+  assert.ok(!control.includes("steps.map"), "raw `kill-gate: …` steps no longer reach the surface");
 });

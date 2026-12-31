@@ -20,6 +20,7 @@ import {
 } from "../lib/derive";
 import { useI18n } from "../lib/i18n";
 import type { MessageKey, Translate } from "../lib/i18n";
+import { openAdapterSettings } from "../lib/win";
 import { Dot, GhostButton } from "../components/Primitives";
 import { ResolveCheck } from "../components/ResolveCheck";
 
@@ -231,16 +232,17 @@ export function Checks({
                   >
                     {armedPatch === standbyItem ? t("ck.standbyPatchConfirm") : t("ck.standbyPatch")}
                   </GhostButton>
-                ) : (
+                ) : cannotCarryV6 ? (
+                  // 6.0.3: no dead buttons on this page. A v6 leak that no patch can carry hands over the one
+                  // place where it can really be fixed; a report with nothing to patch shows no button at all.
                   <GhostButton
-                    onClick={() => undefined}
-                    disabled
-                    title={t(cannotCarryV6 ? "ck.standbyV6NoPatchTitle" : "ck.standbyNoPatchTitle")}
+                    onClick={() => void openAdapterSettings()}
+                    title={t("ck.standbyV6NoPatchTitle")}
                     className="whitespace-nowrap"
                   >
-                    {t(cannotCarryV6 ? "ck.standbyV6NoPatch" : "ck.standbyNoPatch")}
+                    {t("common.openAdapter")}
                   </GhostButton>
-                )
+                ) : null
               ) : check.id === "tun" && check.state === "bad" ? (
                 <GhostButton
                   onClick={onRetryRecovery}

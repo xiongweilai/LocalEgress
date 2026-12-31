@@ -11,6 +11,7 @@ import {
   zoneConclusion,
 } from "../lib/derive";
 import { useI18n } from "../lib/i18n";
+import { openAdapterSettings } from "../lib/win";
 import { Dot, GhostButton, Tag } from "../components/Primitives";
 import { TakeoverControl } from "../components/TakeoverControl";
 import { LiveOverview } from "../components/LiveOverview";
@@ -75,6 +76,10 @@ export function StatusOverview({
   const leaks = rows.filter((row) => row.verdict === "leak");
   const rival = checks.find((item) => item.id === "rival-tun" && item.state === "bad");
   const rivalName = rival ? rival.detail.split("(")[0].trim() || rival.detail : "";
+  // 6.0.3: the advice card's own evidence counts as "another tunnel is up" even when the check row has not
+  // refreshed yet — otherwise the kicker says two TUNs are online while the badge next to it says 独占中.
+  const foreignFake = leaks.some((row) => /reason=foreign-fake-ip/.test(row.evidence));
+  const rivalUp = Boolean(rival) || foreignFake;
 
   // ---- headline: one sentence, plain words, no developer vocabulary.
   const head =
@@ -105,24 +110,26 @@ export function StatusOverview({
         ? "rgba(229, 72, 77, 0.26)"
         : "rgba(43, 127, 255, 0.16)";
   const kicker =
-    leaks.length > 0 || rival
+    leaks.length > 0 || rivalUp
       ? t("bento.kicker.leak")
       : takenOver || zone.key === "safe"
         ? t("bento.kicker.active")
         : t("bento.kicker.standby");
 
-  const owner = takenOver
-    ? t("bento.ownerTun")
-    : rival
-      ? t("bento.ownerRival", { name: rivalName })
+  // 6.0.3: whoever is named first is whoever actually holds the route. A machine with a second TUN up is
+  // never badged 独占中 — that was the contradiction the release review caught.
+  const owner = rivalUp
+    ? t("bento.ownerRival", { name: rivalName || t("bento.desc.otherApp") })
+    : takenOver
+      ? t("bento.ownerTun")
       : status?.upstream && path === "upstream"
         ? t("bento.ownerUpstream")
         : t("bento.ownerNone");
 
-  const ownerBadge = takenOver
-    ? { tone: "ok" as const, text: t("bento.badge.own") }
-    : rival
-      ? { tone: "bad" as const, text: t("bento.badge.rival") }
+  const ownerBadge = rivalUp
+    ? { tone: "bad" as const, text: t("bento.badge.rival") }
+    : takenOver
+      ? { tone: "ok" as const, text: t("bento.badge.own") }
       : { tone: "neutral" as const, text: t("bento.badge.idle") };
 
   // ---- advice: the first unresolved probe decides the card; a leak always names its own fix.
@@ -220,7 +227,7 @@ export function StatusOverview({
             </div>
             <div>
               <div
-                className={`truncate text-[24px] font-bold leading-tight tracking-[-0.02em] ${rival ? "text-warn" : "text-ink"}`}
+                className={`truncate text-[24px] font-bold leading-tight tracking-[-0.02em] ${rivalUp ? "text-warn" : "text-ink"}`}
                 title={rival ? rival.detail : owner}
               >
                 {owner}
@@ -241,11 +248,27 @@ export function StatusOverview({
               {advice ? t(advice.title) : conclusion?.text ?? t("zone.noCheck")}
             </div>
             <div className="text-[12.5px] text-body">
-              {advice ? t(advice.what) : t("bento.adviceLeak", { n: leaks.length })}
+              {advice
+                ? advice.action === "ipv6-guide"
+                  ? t("repair.ipv6Guide")
+                  : t(advice.what)
+                : t("bento.adviceLeak", { n: leaks.length })}
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {advice && advice.action ? (
+            {/* 6.0.3: a v6 leak with a v4-only tunnel used to offer `takeover`, which the service answered by
+                taking over, re-reading the same leak and rolling back — a button that looked dead. The card now
+                offers the two things that do work: Windows' own adapter list and a re-check. */}
+            {advice && advice.action === "ipv6-guide" ? (
+              <>
+                <GhostButton onClick={() => void openAdapterSettings()} title={t("common.openAdapter")}>
+                  {t("common.openAdapter")}
+                </GhostButton>
+                <GhostButton onClick={onCheckNow} disabled={checking}>
+                  {t("repair.recheck")}
+                </GhostButton>
+              </>
+            ) : advice && advice.action ? (
               <GhostButton danger onClick={() => onRepairAction(advice.action)}>
                 {t("bento.openRepair")}
               </GhostButton>
