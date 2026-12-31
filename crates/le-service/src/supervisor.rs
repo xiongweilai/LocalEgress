@@ -1757,17 +1757,29 @@ impl Supervisor {
         if kill.state.is_empty() {
             return None;
         }
+        // v6.1.2: this string is shown verbatim in the yellow pill on the overview card, so it is written for
+        // the person reading it, never for the log: no device-instance path (`SWD\WINTUN\{...}`), no evidence
+        // codes. A named device is enough to recognise it; the paths stay in status.json for support.
         match kill.state.as_str() {
-            "offered" => Some(format!(
-                "强杀申请待点头：{} / {} / {}",
-                kill.device_name, kill.device, kill.evidence
-            )),
+            "offered" => {
+                let who = if kill.device_name.trim().is_empty() { "另一个 TUN" } else { kill.device_name.trim() };
+                Some(format!(
+                    "强杀申请待点头：「{who}」还占着默认路由，点「确认强杀」后才会接管它"
+                ))
+            }
             "skipped" if matches!(
                 kill.skip_reason.as_str(),
                 "cooling" | "capped" | "silenced" | "upstream-down" | "patching"
             ) =>
             {
-                Some(format!("强杀门控未放行：{}", kill.skip_reason))
+                let why = match kill.skip_reason.as_str() {
+                    "cooling" => "刚处理过它，还在冷却期",
+                    "capped" => "本轮自动处理的次数已到上限",
+                    "silenced" => "你之前选了不再动它",
+                    "upstream-down" => "上游还没就绪",
+                    _ => "正在打补丁",
+                };
+                Some(format!("强杀门控未放行：{why}"))
             }
             _ => None,
         }
@@ -5312,12 +5324,21 @@ mod tests {
         status.audit.kill.evidence = "foreign-holder,route-holds-default".into();
         let block = sup.takeover_kill_gate(&status).expect("must block on an open offer");
         assert!(block.contains("Meta Tunnel") && block.contains("强杀申请待点头"));
+        // v6.1.2: the pill that shows this string must not leak the device-instance path or the evidence codes.
+        assert!(!block.contains("SWD"), "no device path in user-facing text: {block}");
+        assert!(!block.contains('{'), "no GUID in user-facing text: {block}");
+        assert!(!block.contains("foreign-holder"), "no evidence codes in user-facing text: {block}");
 
-        for word in ["cooling", "capped", "silenced"] {
+        for (word, plain) in [
+            ("cooling", "冷却"),
+            ("capped", "上限"),
+            ("silenced", "不再动它"),
+        ] {
             status.audit.kill.state = "skipped".into();
             status.audit.kill.skip_reason = word.into();
             let block = sup.takeover_kill_gate(&status).unwrap_or_else(|| panic!("{word} must block"));
-            assert!(block.contains(word));
+            assert!(block.contains(plain), "{word} reads as plain text: {block}");
+            assert!(!block.contains(word), "{word} code word must not reach the UI: {block}");
         }
         for word in ["no-leak", "no-foreign-device", "foreign-no-default-route", "restored"] {
             status.audit.kill.skip_reason = word.into();

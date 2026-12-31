@@ -811,11 +811,32 @@ export function takeoverBusy(status: StatusSnapshot | null | undefined): boolean
   return phase === "entering" || phase === "releasing";
 }
 
+/**
+ * v6.1.2 — a service reason is written for a log first and a person second. Before it reaches a pill on
+ * the overview card, drop what only a log needs: a Windows device-instance path (`SWD\WINTUN\{GUID}`), a
+ * bare GUID, an evidence-code list (`foreign-holder,route-holds-default`). The service side stopped
+ * emitting them in 6.1.2; this keeps an older service's status.json from stretching the card again.
+ */
+export function plainReasonText(reason: string): string {
+  let text = reason ?? "";
+  // An instance path followed by its separator: `SWD\WINTUN\{GUID} / ` or `… / 强杀申请待点头：…`
+  text = text.replace(/\b[A-Za-z0-9_]+\\[A-Za-z0-9_\\]*\{[^}]*\}\s*[/／·]\s*/g, "");
+  text = text.replace(/\b[A-Za-z0-9_]+\\[A-Za-z0-9_\\]*\{[^}]*\}/g, "");
+  // A bare GUID in braces.
+  text = text.replace(/\{?[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}?/g, "");
+  // A comma-separated list of lower-case evidence codes (`foreign-holder,route-holds-default`).
+  text = text.replace(/\s*[/／]\s*([a-z]+(?:-[a-z]+)+(?:\s*,\s*[a-z]+(?:-[a-z]+)+)+)/g, "");
+  // Whatever the removals left behind: doubled separators, stray trailing " / ".
+  text = text.replace(/\s*[/／]\s*[/／]\s*/g, " / ").replace(/\s*[/／]\s*$/, "").replace(/\s{2,}/g, " ");
+  return text.trim();
+}
+
 /** K5: intent says takeover while reality is standby — the window names the reason verbatim. */
 export function takeoverMismatchText(status: StatusSnapshot | null | undefined): string {
   const takeover = status?.takeover;
   if (!takeover || takeover.intent !== "takeover" || takeover.phase !== "standby") return "";
-  return `意图接管·实际待机：${takeover.reason || "原因未记录"}`;
+  const reason = plainReasonText(takeover.reason || "").replace(/[。；;]+$/, "");
+  return `意图接管·实际待机：${reason || "原因未记录"}`;
 }
 
 /**

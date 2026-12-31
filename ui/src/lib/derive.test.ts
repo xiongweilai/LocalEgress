@@ -46,6 +46,7 @@ import {
   liveFreshness,
   takeoverEvidenceOk,
   takeoverIntent,
+  plainReasonText,
   takeoverMismatchText,
   takeoverStageKey,
   guardCoveredLeak,
@@ -863,6 +864,35 @@ test("K4 active takeover never bypasses the strong-kill offer or a closed gate",
   assert.ok(supervisor.includes('request.decision_word() == "rejected"'), "a refusal cancels the pending takeover");
   assert.ok(supervisor.includes("\"cooling\" | \"capped\" | \"silenced\""));
   assert.ok(readFileSync(new URL("../components/ForceKillCard.tsx", import.meta.url), "utf8").includes("requestKill"), "five-element offer still answered via the existing kill channel");
+});
+
+test("v6.1.2: the standby pill speaks plain words, drops device paths and may wrap inside the hero card", () => {
+  const raw =
+    "强杀申请待点头：Meta Tunnel / SWD\\WINTUN\\{010D0380-52C9-0B18-1D42-1D02AE8B4374} / foreign-holder,route-holds-default";
+  const text = plainReasonText(raw);
+  assert.ok(text.includes("Meta Tunnel"), `keeps who holds the route: ${text}`);
+  assert.ok(
+    !text.includes("SWD") && !text.includes("{") && !text.includes("WINTUN") && !text.includes("route-holds-default"),
+    `no device path, GUID or evidence codes reach the pill: ${text}`,
+  );
+  const mismatch = { takeover: { intent: "takeover", phase: "standby", reason: raw } } as never;
+  const pill = takeoverMismatchText(mismatch);
+  assert.ok(pill.startsWith("意图接管·实际待机：") && pill.includes("Meta Tunnel"), pill);
+  assert.ok(!/SWD|WINTUN|\{[0-9A-Fa-f-]+\}|foreign-holder/i.test(pill), pill);
+
+  const primitives = readFileSync(new URL("../components/Primitives.tsx", import.meta.url), "utf8");
+  assert.ok(primitives.includes("className?: string"), "Tag accepts a caller class");
+  const control = readFileSync(new URL("../components/TakeoverControl.tsx", import.meta.url), "utf8");
+  assert.ok(
+    control.includes("whitespace-normal") && control.includes("break-words") && control.includes("max-w-full"),
+    "the long pill wraps inside the card instead of stretching the hero row",
+  );
+
+  // v6.1.2: the takeover after a kill consent is driven by the snapshot, not by one fixed 3.2 s timer.
+  const app = readFileSync(new URL("../App.tsx", import.meta.url), "utf8");
+  assert.ok(app.includes("driveTakeoverAfterKill"), "consent hands over to the snapshot-driven driver");
+  assert.ok(!app.includes("}, 3200)"), "the single 3.2 s timer is gone");
+  assert.ok(app.includes("gateClear") && app.includes('=== "entering"'), "the driver waits for the gate and stops when entering");
 });
 
 test("L1-L5: per-probe repair cards, three tiers, aligned j numbers, no fix-all switch", () => {

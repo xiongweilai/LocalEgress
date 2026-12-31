@@ -156,15 +156,17 @@ export function Metric({
   );
 }
 
-/** A thin pill: a tag, not a badge with a fill. */
+/** A thin pill: a tag, not a badge with a fill. `className` lets a caller allow wrapping for long text. */
 export function Tag({
   children,
   tone = "neutral",
   title,
+  className,
 }: {
   children: ReactNode;
   tone?: "neutral" | "ok" | "warn" | "bad" | "info";
   title?: string;
+  className?: string;
 }) {
   const style =
     tone === "bad"
@@ -177,7 +179,7 @@ export function Tag({
             ? "bg-[var(--blue-soft)] text-info"
             : "bg-hover text-body";
   return (
-    <span className={`pill ${style}`} title={title}>
+    <span className={`pill ${style}${className ? ` ${className}` : ""}`} title={title}>
       {children}
     </span>
   );

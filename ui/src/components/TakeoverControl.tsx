@@ -1,5 +1,5 @@
 import type { StatusSnapshot } from "../lib/ipc";
-import { takeoverBusy, takeoverIntent, takeoverMismatchText } from "../lib/derive";
+import { plainReasonText, takeoverBusy, takeoverIntent, takeoverMismatchText } from "../lib/derive";
 import { useI18n } from "../lib/i18n";
 import { GhostButton, Tag } from "./Primitives";
 
@@ -57,9 +57,17 @@ export function TakeoverControl({
                 : t("k.standby")}
         </Tag>
       )}
-      {mismatch ? <Tag tone="warn">{mismatch}</Tag> : null}
+      {/* v6.1.2: this pill can be a whole sentence — let it wrap inside the card instead of stretching the
+          hero row and pushing the buttons off-centre. */}
+      {mismatch ? (
+        <Tag tone="warn" className="max-w-full whitespace-normal break-words text-left leading-snug">
+          {mismatch}
+        </Tag>
+      ) : null}
       {status?.takeover?.reason && !mismatch ? (
-        <span className="text-faint">{t("k.reason")}: {status.takeover.reason}</span>
+        <span className="max-w-full break-words text-faint">
+          {t("k.reason")}: {plainReasonText(status.takeover.reason)}
+        </span>
       ) : null}
       {/* 6.0.3: the raw step log (`kill-gate: clear`, `spawn: ok`) is gone from the surface — the full-width
           stage band under the nav now says the same thing in four plain sentences. */}

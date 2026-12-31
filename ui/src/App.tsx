@@ -305,6 +305,40 @@ export default function App() {
     [requestStageTakeover, snapshot],
   );
 
+  /**
+   * v6.1.2 — after an approval the service consumes it on its next heartbeat, and that heartbeat can land
+   * before or after any fixed timer. One 3.2 s timer used to land early now and then: the takeover request
+   * met the still-open gate, the service stayed in 待机, and the operator had to click 接管流量 a second
+   * time. So watch the snapshot instead: refresh it every second, and the moment the gate has cleared and
+   * the service is still 待机, send the takeover once; stop as soon as the phase says entering / taken-over
+   * (or after 30 s, which leaves the reason on screen as before).
+   */
+  const killDriveToken = useRef(0);
+  const driveTakeoverAfterKill = useCallback(async () => {
+    const token = ++killDriveToken.current;
+    const startedAt = Date.now();
+    let lastSentAt = 0;
+    while (killDriveToken.current === token && Date.now() - startedAt < 30000) {
+      await new Promise((resolve) => window.setTimeout(resolve, 1000));
+      if (killDriveToken.current !== token) return;
+      let snap: Awaited<ReturnType<typeof ipc.readSnapshot>>;
+      try {
+        snap = await ipc.readSnapshot();
+      } catch {
+        continue;
+      }
+      setEpoch((value) => value + 1);
+      const phase = snap.status.takeover?.phase ?? "";
+      if (phase === "entering" || phase === "taken-over") return;
+      const gate = snap.status.audit?.kill?.state ?? "";
+      const gateClear = gate !== "offered" && gate !== "executing";
+      if (phase === "standby" && gateClear && Date.now() - lastSentAt > 6000) {
+        lastSentAt = Date.now();
+        void requestStageTakeover("takeover");
+      }
+    }
+  }, [requestStageTakeover]);
+
   /** The consent the band asks for: remove the offered device, then start the takeover this click wanted. */
   const approveKillAndTakeOver = useCallback(async () => {
     const kill = snapshot?.status.audit?.kill;
@@ -314,17 +348,13 @@ export default function App() {
       await ipc.requestKill("approved", kill.device, kill.deviceName);
       setKillConsent(false);
       setEpoch((value) => value + 1);
-      // The service consumes the approval on its next heartbeat and only then lets the takeover enter.
-      window.setTimeout(() => {
-        setEpoch((value) => value + 1);
-        void requestStageTakeover("takeover");
-      }, 3200);
+      void driveTakeoverAfterKill();
     } catch (err) {
       setFeedback({ tone: "bad", text: ipc.errorText(err) });
     } finally {
       setKillConsentBusy(false);
     }
-  }, [requestStageTakeover, snapshot]);
+  }, [driveTakeoverAfterKill, snapshot]);
 
   /**
    * v5.1 — the release the 30 s window fires when nobody confirmed.
