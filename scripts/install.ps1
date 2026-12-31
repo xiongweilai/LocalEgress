@@ -155,19 +155,29 @@ if ($Config) {
 }
 
 # --- 3. register the service as Manual (demand) --------------------------------
+# sc.exe is picky about its `name= value` tokens: handing PowerShell an argument array makes it quote each
+# token ("start= demand") and sc rejects the whole line with 1639. One pre-quoted command line through
+# Start-Process is what actually works (verified on this machine: array -> 1639, single line -> 0).
+function Invoke-ScLine([string]$line) {
+    $p = Start-Process -FilePath $sc -ArgumentList $line -Wait -NoNewWindow -PassThru
+    return $p.ExitCode
+}
+
 Write-Step 'register service (StartType Manual)'
 $svcExe = Join-Path $appDir 'LocalEgress.Service.exe'
 $sc = "$env:SystemRoot\System32\sc.exe"
 if ($DryRun) {
     Write-Skip ("would run: sc create {0} binPath= `"{1}`" start= demand DisplayName= `"{2}`"" -f $ServiceName, $svcExe, $DisplayName)
 } else {
-    & $sc create $ServiceName "binPath= `"$svcExe`"" "start= demand" "DisplayName= $DisplayName" | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "sc create failed with exit code $LASTEXITCODE" }
-    & $sc description $ServiceName 'LocalEgress full-machine egress supervisor (start on demand)' | Out-Null
-    & $sc failure $ServiceName reset= 86400 actions= restart/60000/restart/60000/restart/60000 | Out-Null
-    $cfgOut = (& $sc qc $ServiceName | Out-String)
-    if ($cfgOut -notmatch 'DEMAND_START') { throw "service was created but StartType is not DEMAND_START: $cfgOut" }
-    Write-Ok "service registered: start= demand (Manual)"
+    $code = Invoke-ScLine ("create {0} binPath= `"{1}`" start= demand `"DisplayName= {2}`"" -f $ServiceName, $svcExe, $DisplayName)
+    if ($code -ne 0) { throw "sc create failed with exit code $code" }
+    [void](Invoke-ScLine ("description {0} `"LocalEgress full-machine egress supervisor (start on demand)`"" -f $ServiceName))
+    [void](Invoke-ScLine ("failure {0} reset= 86400 actions= restart/60000/restart/60000/restart/60000" -f $ServiceName))
+    # Locale-safe check through CIM: SCM's own StartMode word is 'Manual' for a demand-start service.
+    $registered = Get-CimInstance Win32_Service -Filter "Name='$ServiceName'" -ErrorAction SilentlyContinue
+    if (-not $registered) { throw 'service was created but SCM does not list it' }
+    if ($registered.StartMode -ne 'Manual') { throw "service StartMode is '$($registered.StartMode)', expected 'Manual'" }
+    Write-Ok ("service registered: StartMode={0} (demand start)" -f $registered.StartMode)
 }
 
 # --- 4. start once -------------------------------------------------------------
