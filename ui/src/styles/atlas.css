@@ -321,6 +321,15 @@ html[data-theme="dark"] .btn-ghost.atlas-cta:hover:not(:disabled) {
 html[data-theme="dark"] .atlas-advice {
   border-color: rgba(255, 107, 107, 0.3) !important;
 }
+/* 6.1.0: the ghost chips inside the rose advice card sat at ~3:1 in the light theme (a 12 % rose wash behind
+   clay / red text). Darkening the ink to #a8431f / #a8201a puts both above 4.5:1 without turning a secondary
+   action into a solid button; the dark theme keeps its own, already-fixed pair in index.css. */
+.atlas-advice .btn-ghost {
+  color: #a8431f;
+}
+.atlas-advice .btn-ghost.danger {
+  color: #a8201a;
+}
 
 /* ============================== 11b. live status dot ============================== */
 .dot-pulse {

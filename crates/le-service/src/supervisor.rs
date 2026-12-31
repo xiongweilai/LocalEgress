@@ -255,6 +255,9 @@ impl Supervisor {
         // undo it. The backup file is the only proof we wrote it, so the first thing a new instance does is put
         // it back; a boot that then takes over seals it again on purpose.
         self.restore_parallel_dns(&paths, &logs);
+        // 6.1.0: same reason, one layer down — a crash during a v4-only takeover leaves the public-IPv6 block
+        // behind with nobody left to remove it. The rule is ours by name, so a new instance deletes it first.
+        self.restore_public_ipv6(&mut status, &logs);
 
         // The file the core is started with is rendered here, not shipped: a stale config from the previous
         // install would otherwise run with rules nobody asked for. A failed render is reported and does not
@@ -1516,6 +1519,100 @@ impl Supervisor {
         }
     }
 
+    /// 6.1.0: while a v4-only tunnel carries the machine, Windows must stop offering apps a public IPv6 path
+    /// of its own — that is the `2409:8a50:…` connection that made Gemini skip the tunnel entirely while every
+    /// v4 packet was going through it (`image_2720fe`).
+    ///
+    /// The block is one outbound firewall rule on `2000::/3` (global unicast). Loopback, link-local and
+    /// unique-local — Tailscale's `fd7a:115c:a1e0::/48` included — are outside that prefix by construction, so
+    /// nothing local is touched and no adapter binding is flipped (there is no binding state to get wrong).
+    ///
+    /// When the tunnel *does* carry v6 (`ip.ipv6=true`) there is nothing to block: the record says `off`, and
+    /// the evidence line says why. A failure is a log line and a `failed:` record — never a blocked takeover,
+    /// because the audit already names the v6 leak on its own.
+    fn guard_public_ipv6(
+        &self,
+        settings: &LocalEgressConfig,
+        status: &mut StatusSnapshot,
+        logs: &Logs,
+        by: &str,
+    ) {
+        if settings.ip.ipv6 {
+            status.takeover.ipv6_guard = "off".to_string();
+            logs.watcher
+                .write_line(&evidence::line(
+                    "ipv6-guard",
+                    &[("action", "skip"), ("reason", "tunnel-carries-v6"), ("by", by)],
+                ))
+                .ok();
+            return;
+        }
+        // 6.1.0 red line: a machine with no global IPv6 address has nothing to leak, so it gets no rule at all —
+        // zero footprint on a v4-only host. Read from the adapter walk, never from a setting or a site list.
+        if !le_core::win::ipv6_guard::public_v6_present() {
+            status.takeover.ipv6_guard = "off".to_string();
+            logs.watcher
+                .write_line(&evidence::line(
+                    "ipv6-guard",
+                    &[("action", "skip"), ("reason", "no-public-v6"), ("by", by)],
+                ))
+                .ok();
+            return;
+        }
+        match le_core::win::ipv6_guard::apply() {
+            Ok(outcome) => {
+                status.takeover.ipv6_guard = "blocked".to_string();
+                status.takeover.step(format!("v6: {}", outcome.word()));
+                logs.watcher
+                    .write_line(&evidence::line(
+                        "ipv6-guard",
+                        &[
+                            ("action", "apply"),
+                            ("result", outcome.word()),
+                            ("scope", le_core::win::ipv6_guard::PUBLIC_V6),
+                            ("rule", le_core::win::ipv6_guard::RULE_NAME),
+                            ("by", by),
+                        ],
+                    ))
+                    .ok();
+            }
+            Err(err) => {
+                status.takeover.ipv6_guard = format!("failed: {err}");
+                status.takeover.step("v6: failed");
+                logs.watcher
+                    .write_line(&evidence::line(
+                        "ipv6-guard",
+                        &[("action", "apply"), ("result", "failed"), ("error", &err.to_string())],
+                    ))
+                    .ok();
+                logs.guard(&format!("public-IPv6 block skipped: {err} (takeover continues)"));
+            }
+        }
+    }
+
+    /// The symmetric half: delete the rule by name. Idempotent, so release, rollback, stop and the boot sweep
+    /// can all call it unconditionally; `absent` is the common case and stays out of the evidence stream.
+    fn restore_public_ipv6(&self, status: &mut StatusSnapshot, logs: &Logs) {
+        match le_core::win::ipv6_guard::clear() {
+            Ok(outcome) => {
+                status.takeover.ipv6_guard = "off".to_string();
+                if !matches!(outcome, le_core::win::ipv6_guard::Cleared::Absent) {
+                    status.takeover.step(format!("v6: {}", outcome.word()));
+                    logs.watcher
+                        .write_line(&evidence::line(
+                            "ipv6-guard",
+                            &[("action", "clear"), ("result", outcome.word())],
+                        ))
+                        .ok();
+                }
+            }
+            Err(err) => {
+                status.takeover.ipv6_guard = format!("failed: {err}");
+                logs.guard(&format!("public-IPv6 block removal failed: {err}"));
+            }
+        }
+    }
+
     /// K4: never bypass the strong-kill consent. The gate is the service's own `audit.kill` block — the same
     /// five-element offer and the same cooling / hourly cap / session refusal the window already shows.
     fn takeover_kill_gate(&self, status: &StatusSnapshot) -> Option<String> {
@@ -1611,6 +1708,9 @@ impl Supervisor {
         // the TUN's. The prior state is persisted first and the restore is symmetric (release, rollback, stop,
         // and the boot sweep below). A failure is a log line, never a blocked takeover.
         self.suppress_parallel_dns(paths, logs, by);
+        // 6.1.0: and apps must stop finding a public IPv6 path of their own while the tunnel carries v4 only.
+        // Installed before the core spawns, so the verify step already runs on a machine that cannot leak v6.
+        self.guard_public_ipv6(settings, status, logs, by);
         self.publish(paths, status, logs);
 
         let budget = Instant::now() + Duration::from_millis(TAKEOVER_TIMEOUT_MS);
@@ -1771,6 +1871,8 @@ impl Supervisor {
         status.takeover.step("recheck: asked");
         // v5.1: the resolver policy goes back exactly as it was, before anything else is announced as done.
         self.restore_parallel_dns(paths, logs);
+        // 6.1.0: and the public-IPv6 block goes with it — a released machine must be the machine the user had.
+        self.restore_public_ipv6(status, logs);
         audit.request_recheck("takeover-release", &logs.watcher);
         self.takeover_line(
             logs,
@@ -1808,6 +1910,8 @@ impl Supervisor {
         status.takeover.step(format!("rollback: {reason}"));
         // A rollback lands on standby like a release does, so the resolver policy goes back with it.
         self.restore_parallel_dns(paths, logs);
+        // 6.1.0: so does the public-IPv6 block — a rollback must not leave a machine with no tunnel and no v6.
+        self.restore_public_ipv6(status, logs);
         takeover_io::save_intent(paths, "release", by, &stamp);
         self.takeover_line(logs, "step", &[("step", "rollback"), ("reason", reason)]);
         self.takeover_line(
@@ -3286,6 +3390,8 @@ impl Supervisor {
         }
         // v5.1: a stopped service must not leave a resolver policy behind that it wrote during a takeover.
         self.restore_parallel_dns(&paths, logs);
+        // 6.1.0: nor the public-IPv6 block — stop, tray quit and shutdown all land here.
+        self.restore_public_ipv6(status, logs);
         status.live.clear_for_standby();
         self.publish(&paths, status, logs);
 
@@ -4352,6 +4458,12 @@ mod tests {
         }
     }
 
+    /// Read `status.json` for a lab root, or `None` while the supervisor is between the write and the rename.
+    fn try_read_status(root: &Path) -> Option<StatusSnapshot> {
+        let path = root.join("data").join("status.json");
+        read_text(&path).and_then(|text| StatusSnapshot::from_json(&text).ok())
+    }
+
     /// A lab root that should reach core startup must switch the audit gate off: with it on (the shipped
     /// default) a root with no upstream stands by by design, so the core never starts.
     fn audit_off(root: &Path) {
@@ -4649,21 +4761,26 @@ mod tests {
 
         let outcome = std::thread::scope(|scope| {
             let handle = scope.spawn(|| Supervisor::new(cfg.clone()).run(&stop));
-            // Two ticks are enough: the core cannot start, so the snapshot must say so immediately.
-            std::thread::sleep(Duration::from_millis(300));
+            // v6.1.0: poll for the "no core" verdict instead of trusting one 300 ms read, and stop + join
+            // before asserting — a panic inside `scope` left `stop` false and turned a failure into a hang.
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            let mut status = try_read_status(&root);
+            while !status.as_ref().is_some_and(|s| s.recovery_blocked)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(100));
+                status = try_read_status(&root);
+            }
+            stop.store(true, Ordering::SeqCst);
+            let joined = handle.join().expect("supervisor thread");
 
-            let status = StatusSnapshot::from_json(
-                &read_text(&root.join("data").join("status.json")).expect("status written"),
-            )
-            .expect("parses");
+            let status = status.expect("status.json was readable at some point");
             assert!(status.recovery_blocked, "{status:?}");
             assert!(!status.health, "must not claim health without a core");
             assert!(status.recovery_blocked_reason.contains("core did not start"), "{status:?}");
             assert_eq!(status.lease_id.len(), 32);
             assert_eq!(status.lease_owner, LEASE_OWNER);
-
-            stop.store(true, Ordering::SeqCst);
-            handle.join().expect("supervisor thread")
+            joined
         });
         assert_eq!(outcome, RunOutcome::Stopped);
 
@@ -4819,18 +4936,26 @@ mod tests {
 
         std::thread::scope(|scope| {
             let handle = scope.spawn(|| Supervisor::new(cfg.clone()).run(&stop));
-            std::thread::sleep(Duration::from_millis(2500));
+            // v6.1.0: the dead upstream is settled by the checker, not by a sleep. A fixed 2.5 s read raced the
+            // check under load, and — worse — a panic in here left `stop` false inside `scope`, so a failed
+            // assertion read as a hang instead of a failure. So: poll (tolerating the moment the file is being
+            // replaced), stop, join, and only then assert. A broken gate now fails fast and says why.
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            let mut status = try_read_status(&root);
+            while !status.as_ref().is_some_and(|s| s.audit.state == "upstream-down")
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(100));
+                status = try_read_status(&root);
+            }
+            stop.store(true, Ordering::SeqCst);
+            let joined = handle.join().expect("supervisor thread");
 
-            let status = StatusSnapshot::from_json(
-                &read_text(&root.join("data").join("status.json")).expect("status written"),
-            )
-            .expect("parses");
+            let status = status.expect("status.json was readable at some point");
             assert_eq!(status.audit.state, "upstream-down", "{status:?}");
             assert!(!status.health);
             assert_eq!(status.mihomo_pid, 0, "a failed gate never spawns a core");
-
-            stop.store(true, Ordering::SeqCst);
-            handle.join().expect("supervisor thread")
+            joined
         });
         let _ = fs::remove_dir_all(&root);
     }

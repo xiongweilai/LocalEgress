@@ -159,6 +159,44 @@ export function webrtcLeakSentence(evidence: string, t: Translate): string {
  */
 export type ZoneState = "safe" | "partial" | "checking" | "leak" | "down" | "unknown";
 
+/**
+ * 6.1.0: the temporary public-IPv6 block is on because we are the ones carrying a v4-only tunnel.
+ *
+ * The service owns the word (`takeover.ipv6Guard`): `blocked` only after the firewall rule was really
+ * installed, `off` when the tunnel carries v6 itself. The window never infers it from "taken-over" — a
+ * takeover whose rule failed must not be described as blocked.
+ */
+export function publicV6Guarded(status: StatusSnapshot | null | undefined): boolean {
+  const takeover = status?.takeover;
+  if (!takeover) return false;
+  return takeover.ipv6Guard === "blocked" && takeover.phase === "taken-over";
+}
+
+/**
+ * 6.1.0: the one reading the block itself explains.
+ *
+ * A `p2` leak names a direct-IPv6 path. With the public space blocked that path cannot complete, so the
+ * hero must not keep offering "untick TCP/IPv6 on the adapter" for a fix we already applied — while the
+ * check table keeps the row and its own verdict. Only a lone `p2` is covered: a leak beside it
+ * (`p7`, `p3`, …) is somebody else's problem and stays visible.
+ */
+export function guardCoveredLeak(leakIds: string[], guarded: boolean): boolean {
+  return guarded && leakIds.length === 1 && leakIds[0] === "p2";
+}
+
+/**
+ * The same question asked of a whole snapshot, for the title-bar orb: the one `p2` leak a guarded takeover
+ * itself explains. Every other zone word (leak beside it, upstream down, checking) stays the orb's own.
+ */
+export function guardCoversLeaks(status: StatusSnapshot | null | undefined): boolean {
+  if (!publicV6Guarded(status)) return false;
+  const report = auditState(status)?.last ?? null;
+  const ids = auditRows(report)
+    .filter((row) => row.verdict === "leak")
+    .map((row) => row.id);
+  return guardCoveredLeak(ids, true);
+}
+
 export function statusZoneState(status: StatusSnapshot | null | undefined): {
   key: ZoneState;
   tone: Tone;

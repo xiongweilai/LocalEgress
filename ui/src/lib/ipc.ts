@@ -128,6 +128,8 @@ export interface TakeoverStatus {
   verifyAt: string;
   timeoutMs: number;
   requestedBy: string;
+  /** 6.1.0: `blocked` while the temporary public-IPv6 block is on, `off`, `skipped:…` or `failed:…`. */
+  ipv6Guard?: string;
 }
 
 /** M: one real 1 s controller sample; gaps are omitted, never interpolated. */

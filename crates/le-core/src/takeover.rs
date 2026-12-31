@@ -114,6 +114,10 @@ pub struct TakeoverStatus {
     pub timeout_ms: u64,
     /// `gui` when the request came from the window; `boot` when restored after a service restart.
     pub requested_by: String,
+    /// 6.1.0: what the temporary public-IPv6 block is doing right now — `blocked` while our firewall rule is
+    /// in place, `off` when the tunnel carries IPv6 itself, `skipped:…` / `failed:…` when it could not be
+    /// installed. Empty before the first takeover of this run.
+    pub ipv6_guard: String,
 }
 
 impl Default for TakeoverStatus {
@@ -134,6 +138,7 @@ impl Default for TakeoverStatus {
             verify_at: String::new(),
             timeout_ms: TAKEOVER_TIMEOUT_MS,
             requested_by: String::new(),
+            ipv6_guard: String::new(),
         }
     }
 }

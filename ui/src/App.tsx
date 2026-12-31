@@ -14,6 +14,7 @@ import {
   beginConfirm,
   confirmVerdict,
   formatStamp,
+  guardCoversLeaks,
   presetLabel,
   recoveryOutcome,
   statusZoneState,
@@ -640,8 +641,12 @@ export default function App() {
   // v6.0 B3: the title-bar orb reports the machine, not the page: mint = carried, rose = conflict/leak,
   // grey = standby. It reads the same status.json the overview does, so the two can never disagree.
   const orbZone = statusZoneState(snapshot?.status ?? null);
-  const orbTone: "safe" | "bad" | "idle" =
-    orbZone.key === "leak" || orbZone.key === "down"
+  // 6.1.0: a guarded takeover blocks the public IPv6 path itself, so the single `p2` row it explains must not
+  // keep the orb rose while the overview already says 安全接管中 — one machine, one colour.
+  const orbGuarded = guardCoversLeaks(snapshot?.status ?? null);
+  const orbTone: "safe" | "bad" | "idle" = orbGuarded
+    ? "safe"
+    : orbZone.key === "leak" || orbZone.key === "down"
       ? "bad"
       : snapshot?.status?.takeover?.phase === "taken-over"
         ? "safe"

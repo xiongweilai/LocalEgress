@@ -25,6 +25,7 @@ pub mod acl;
 pub mod adapter;
 pub mod dns_policy;
 pub mod firewall;
+pub mod ipv6_guard;
 pub mod listeners;
 pub mod mutex;
 pub mod netinfo;

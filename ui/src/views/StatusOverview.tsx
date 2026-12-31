@@ -7,6 +7,8 @@ import {
   egressAdapter,
   egressPath,
   formatStamp,
+  guardCoveredLeak,
+  publicV6Guarded,
   statusZoneState,
   zoneConclusion,
 } from "../lib/derive";
@@ -74,6 +76,12 @@ export function StatusOverview({
 
   const rows = auditRows(report);
   const leaks = rows.filter((row) => row.verdict === "leak");
+  // 6.1.0: a v4-only takeover installs the public-IPv6 block, so the direct-v6 path the `p2` row names can no
+  // longer complete. The row keeps its verdict in the check table; the hero stops selling a fix already
+  // applied, and says "安全接管中 · 公网 IPv6 已临时屏蔽" instead of "发现 1 处泄露".
+  const guarded = publicV6Guarded(status);
+  const coveredLeak = guardCoveredLeak(leaks.map((row) => row.id), guarded);
+  const visibleLeaks = coveredLeak ? [] : leaks;
   const rival = checks.find((item) => item.id === "rival-tun" && item.state === "bad");
   const rivalName = rival ? rival.detail.split("(")[0].trim() || rival.detail : "";
   // 6.0.3: the advice card's own evidence counts as "another tunnel is up" even when the check row has not
@@ -87,21 +95,23 @@ export function StatusOverview({
       ? t("bento.head.checking")
       : serviceDown
         ? t("bento.head.down")
-        : leaks.length > 0
-          ? t("bento.head.leak", { n: leaks.length })
-          : takenOver
-            ? t("bento.head.takenOver")
-            : zone.key === "safe"
-              ? t("bento.head.safe")
-              : zone.key === "down"
-                ? t("bento.head.down")
-                : rival
-                  ? t("bento.head.standbyOther")
-                  : present
-                    ? t("bento.head.standby")
-                    : t("bento.head.unknown");
+        : visibleLeaks.length > 0
+          ? t("bento.head.leak", { n: visibleLeaks.length })
+          : guarded
+            ? t("bento.head.guarded")
+            : takenOver
+              ? t("bento.head.takenOver")
+              : zone.key === "safe"
+                ? t("bento.head.safe")
+                : zone.key === "down"
+                  ? t("bento.head.down")
+                  : rival
+                    ? t("bento.head.standbyOther")
+                    : present
+                      ? t("bento.head.standby")
+                      : t("bento.head.unknown");
 
-  const headTone = leaks.length > 0 || serviceDown || zone.key === "down" ? "bad" : takenOver || zone.key === "safe" ? "ok" : "idle";
+  const headTone = visibleLeaks.length > 0 || serviceDown || zone.key === "down" ? "bad" : takenOver || zone.key === "safe" ? "ok" : "idle";
   // The hero's corner wash follows the same tone the dot does, so the two can never disagree.
   const heroGlow =
     headTone === "ok"
@@ -110,11 +120,13 @@ export function StatusOverview({
         ? "rgba(229, 72, 77, 0.26)"
         : "rgba(43, 127, 255, 0.16)";
   const kicker =
-    leaks.length > 0 || rivalUp
-      ? t("bento.kicker.leak")
-      : takenOver || zone.key === "safe"
-        ? t("bento.kicker.active")
-        : t("bento.kicker.standby");
+    guarded && visibleLeaks.length === 0
+      ? t("bento.kicker.guarded")
+      : visibleLeaks.length > 0 || rivalUp
+        ? t("bento.kicker.leak")
+        : takenOver || zone.key === "safe"
+          ? t("bento.kicker.active")
+          : t("bento.kicker.standby");
 
   // 6.0.3: whoever is named first is whoever actually holds the route. A machine with a second TUN up is
   // never badged 独占中 — that was the contradiction the release review caught.
@@ -133,20 +145,24 @@ export function StatusOverview({
       : { tone: "neutral" as const, text: t("bento.badge.idle") };
 
   // ---- advice: the first unresolved probe decides the card; a leak always names its own fix.
-  const firstLeak = leaks[0];
+  const firstLeak = visibleLeaks[0];
   const adviceReason =
     firstLeak && /reason=foreign-fake-ip/.test(firstLeak.evidence) ? "foreign-fake-ip" : "";
   const advice = firstLeak ? repairCardFor(firstLeak.id, status, config, adviceReason) : null;
-  const showAdvice = leaks.length > 0;
+  const showAdvice = visibleLeaks.length > 0;
 
   // The headline already names the count ("发现 1 处泄露"); repeating it under the title said nothing. The
   // sentence under it now says *why* in plain words — the sample address is the evidence a person can check.
   const leakSample = firstLeak?.evidence.match(/(?:foreign-fake|sample=[^;=]+)=([0-9]{1,3}(?:\.[0-9]{1,3}){3})/)?.[1] ?? "";
-  const heroDesc = firstLeak
-    ? adviceReason === "foreign-fake-ip"
-      ? t("bento.desc.foreignFake", { name: rivalName || t("bento.desc.otherApp"), ip: leakSample || "198.18.x.x" })
-      : t("bento.desc.leak", { n: String(leaks.length) })
-    : conclusion?.text ?? t("zone.noCheck");
+  const heroDesc =
+    guarded && visibleLeaks.length === 0
+      ? // 6.1.0: the one sentence a user needs after a guarded takeover — what is off, and when it comes back.
+        t("bento.desc.guarded")
+      : firstLeak
+        ? adviceReason === "foreign-fake-ip"
+          ? t("bento.desc.foreignFake", { name: rivalName || t("bento.desc.otherApp"), ip: leakSample || "198.18.x.x" })
+          : t("bento.desc.leak", { n: String(visibleLeaks.length) })
+        : conclusion?.text ?? t("zone.noCheck");
 
   const proxyOn = (status?.proxyEnable ?? 0) > 0;
   const downRate = live?.ok ? rateOf(live.downBps) : null;
@@ -252,7 +268,7 @@ export function StatusOverview({
                 ? advice.action === "ipv6-guide"
                   ? t("repair.ipv6Guide")
                   : t(advice.what)
-                : t("bento.adviceLeak", { n: leaks.length })}
+                : t("bento.adviceLeak", { n: visibleLeaks.length })}
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">

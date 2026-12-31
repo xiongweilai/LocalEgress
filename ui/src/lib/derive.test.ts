@@ -48,6 +48,9 @@ import {
   takeoverIntent,
   takeoverMismatchText,
   takeoverStageKey,
+  guardCoveredLeak,
+  guardCoversLeaks,
+  publicV6Guarded,
 } from "./derive.ts";
 import type { AuditReport, ConfigDto, ProbeResult, StatusSnapshot } from "./ipc";
 import type { Translate } from "./i18n";
@@ -1141,4 +1144,62 @@ test("v6.0.3: the stage band walks the service's own steps, and standby after en
   assert.ok(!app.includes("接管请求已发出"), "the grey one-liner the review flagged is gone");
   const control = readFileSync(new URL("../components/TakeoverControl.tsx", import.meta.url), "utf8");
   assert.ok(!control.includes("steps.map"), "raw `kill-gate: …` steps no longer reach the surface");
+});
+
+test("v6.1.0: a guarded takeover blocks public IPv6 only, says so, and restores on every exit", () => {
+  // The window reads the service's word, never its own guess.
+  assert.equal(publicV6Guarded({ takeover: { phase: "taken-over", ipv6Guard: "blocked" } } as never), true);
+  assert.equal(publicV6Guarded({ takeover: { phase: "standby", ipv6Guard: "blocked" } } as never), false, "standby is not guarded");
+  assert.equal(publicV6Guarded({ takeover: { phase: "taken-over", ipv6Guard: "failed:com" } } as never), false, "a failed rule is not 'blocked'");
+  assert.equal(publicV6Guarded({ takeover: { phase: "taken-over", ipv6Guard: "off" } } as never), false, "a v6-carrying tunnel has no block");
+  // Only the single reading the block itself explains is folded away; a second leak stays visible.
+  assert.equal(guardCoveredLeak(["p2"], true), true);
+  assert.equal(guardCoveredLeak(["p2", "p7"], true), false);
+  assert.equal(guardCoveredLeak(["p2"], false), false);
+  assert.equal(guardCoversLeaks({ takeover: { phase: "taken-over", ipv6Guard: "blocked" }, audit: { state: "leak-found", last: { probes: [] } } } as never), false, "an empty report covers nothing");
+
+  // Rust: the block is one named outbound rule on 2000::/3, and the three local ranges are excluded by shape.
+  const guard = rust("crates/le-core/src/win/ipv6_guard.rs");
+  assert.ok(guard.includes('pub const PUBLIC_V6: &str = "2000::/3"'), "global unicast only");
+  assert.ok(guard.includes('pub const RULE_NAME: &str = "LocalEgress-Block-IPv6-Temp"'));
+  for (const range of ["::1", "fe80::", "fc00::"]) {
+    assert.ok(guard.includes(`("${range}"`), `${range} is on the protected list`);
+  }
+  assert.ok(guard.includes("NET_FW_RULE_DIR_OUT") && guard.includes("NET_FW_ACTION_BLOCK"), "outbound block, not a binding flip");
+  assert.ok(!guard.includes("ms_tcpip6"), "no adapter binding is touched (there is no binding state to restore)");
+  assert.ok(guard.includes("a_live_block_stops_a_public_v6_handshake"), "the live proof is part of the module");
+  assert.ok(guard.includes("#[ignore"), "and it never fires during a normal gate");
+
+  // Service: applied on enter when the tunnel carries v4 only, cleared on release, rollback, stop and boot.
+  const supervisor = rust("crates/le-service/src/supervisor.rs");
+  assert.ok(supervisor.includes("fn guard_public_ipv6(") && supervisor.includes("fn restore_public_ipv6("));
+  assert.ok(supervisor.includes("if settings.ip.ipv6 {"), "a v6-carrying tunnel is left alone");
+  assert.ok(supervisor.includes("self.guard_public_ipv6(settings, status, logs, by)"), "installed on enter");
+  assert.equal(
+    (supervisor.match(/self\.restore_public_ipv6\(/g) ?? []).length,
+    4,
+    "release, rollback, stop and the boot sweep all remove it",
+  );
+  assert.ok(supervisor.includes('("action", "clear")'), "the removal is in the evidence stream");
+
+  // UI: the overview and the orb both read the same flag, and the copy is one plain sentence.
+  const overview = readFileSync(new URL("../views/StatusOverview.tsx", import.meta.url), "utf8");
+  const app = readFileSync(new URL("../App.tsx", import.meta.url), "utf8");
+  const i18n = readFileSync(new URL("./i18n.tsx", import.meta.url), "utf8");
+  assert.ok(overview.includes("publicV6Guarded(status)") && overview.includes('t("bento.head.guarded")'));
+  assert.ok(overview.includes('t("bento.desc.guarded")'), "the plain sentence says what is off and when it returns");
+  assert.ok(app.includes("guardCoversLeaks(snapshot?.status") && app.includes("orbGuarded"), "one machine, one colour");
+  assert.ok(i18n.includes('"bento.head.guarded": "安全接管中 · 公网 IPv6 已临时屏蔽"'));
+  assert.ok(i18n.includes('"bento.desc.guarded": "接管期间临时屏蔽公网 IPv6（本机回环、局域网和各类 VPN 内网都不受影响），你一退出就自动恢复。"'));
+  // Red line: no machine, no site, no product name may be baked into the guard's production half. The test
+  // half names them on purpose (it proves their absence), so the split happens at `#[cfg(test)]`.
+  const guardProduction = guard.split("#[cfg(test)]")[0];
+  for (const banned of ["fd7a", "2409", "198.18", "SpeedLink", "xray", "11808", "Meta"]) {
+    assert.ok(!guardProduction.includes(banned), `${banned} must not be baked into the guard`);
+  }
+  assert.ok(guard.includes("pub fn public_v6_present()") && supervisor.includes('("reason", "no-public-v6")'), "a v4-only host is skipped");
+
+  // The AA fix the v6.0.3 receipt promised: the advice-card chips are darker ink in the light theme.
+  const css = readFileSync(new URL("../styles/atlas.css", import.meta.url), "utf8");
+  assert.ok(css.includes(".atlas-advice .btn-ghost.danger") && css.includes("#a8201a"), "the 去修 chip passes AA in daylight");
 });
