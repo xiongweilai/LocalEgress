@@ -12,6 +12,7 @@ import {
   serviceStoppedHeadline,
   snapshotClock,
   statusZoneState,
+  takeoverEvidenceDegraded,
   zoneConclusion,
 } from "../lib/derive";
 import { useI18n } from "../lib/i18n";
@@ -83,6 +84,9 @@ export function StatusOverview({
   const staleClock = snapshotClock(snapshot);
   const serviceDown = !present || !status?.service || status.service !== "running";
   const takenOver = phase === "taken-over" || phase === "entering";
+  // v6.1.4: a landed takeover with a broken evidence chain is amber everywhere — the hero, the title orb
+  // and the ownership badge may not stay green while the bottom chain card is warning.
+  const evidenceDegraded = takeoverEvidenceDegraded(status);
 
   const rows = auditRows(report);
   const leaks = rows.filter((row) => row.verdict === "leak");
@@ -108,43 +112,51 @@ export function StatusOverview({
         ? t("bento.head.down")
         : visibleLeaks.length > 0
           ? t("bento.head.leak", { n: visibleLeaks.length })
-          : guarded
-            ? t("bento.head.guarded")
-            : takenOver
-              ? t("bento.head.takenOver")
-              : zone.key === "safe"
-                ? t("bento.head.safe")
-                : zone.key === "down"
-                  ? t("bento.head.down")
-                  : rival
-                    ? t("bento.head.standbyOther")
-                    : present
-                      ? t("bento.head.standby")
-                      : t("bento.head.unknown"));
+          : evidenceDegraded
+            ? t("bento.head.evidence")
+            : guarded
+              ? t("bento.head.guarded")
+              : takenOver
+                ? t("bento.head.takenOver")
+                : zone.key === "safe"
+                  ? t("bento.head.safe")
+                  : zone.key === "down"
+                    ? t("bento.head.down")
+                    : rival
+                      ? t("bento.head.standbyOther")
+                      : present
+                        ? t("bento.head.standby")
+                        : t("bento.head.unknown"));
 
-  const headTone =
+  const headTone: "ok" | "warn" | "bad" | "idle" =
     serviceStopped || visibleLeaks.length > 0 || serviceDown || zone.key === "down"
       ? "bad"
-      : takenOver || zone.key === "safe"
-        ? "ok"
-        : "idle";
+      : evidenceDegraded
+        ? "warn"
+        : takenOver || zone.key === "safe"
+          ? "ok"
+          : "idle";
   // The hero's corner wash follows the same tone the dot does, so the two can never disagree.
   const heroGlow =
     headTone === "ok"
       ? "rgba(18, 184, 134, 0.24)"
       : headTone === "bad"
         ? "rgba(229, 72, 77, 0.26)"
-        : "rgba(43, 127, 255, 0.16)";
+        : headTone === "warn"
+          ? "rgba(245, 159, 0, 0.22)"
+          : "rgba(43, 127, 255, 0.16)";
   const kicker =
     serviceStopped
       ? t("bento.kicker.serviceStopped")
-      : guarded && visibleLeaks.length === 0
-        ? t("bento.kicker.guarded")
-        : visibleLeaks.length > 0 || rivalUp
-          ? t("bento.kicker.leak")
-          : takenOver || zone.key === "safe"
-            ? t("bento.kicker.active")
-            : t("bento.kicker.standby");
+      : evidenceDegraded
+        ? t("bento.kicker.evidence")
+        : guarded && visibleLeaks.length === 0
+          ? t("bento.kicker.guarded")
+          : visibleLeaks.length > 0 || rivalUp
+            ? t("bento.kicker.leak")
+            : takenOver || zone.key === "safe"
+              ? t("bento.kicker.active")
+              : t("bento.kicker.standby");
 
   // 6.0.3: whoever is named first is whoever actually holds the route. A machine with a second TUN up is
   // never badged 独占中 — that was the contradiction the release review caught.
@@ -158,9 +170,11 @@ export function StatusOverview({
 
   const ownerBadge = rivalUp
     ? { tone: "bad" as const, text: t("bento.badge.rival") }
-    : takenOver
-      ? { tone: "ok" as const, text: t("bento.badge.own") }
-      : { tone: "neutral" as const, text: t("bento.badge.idle") };
+    : takenOver && evidenceDegraded
+      ? { tone: "warn" as const, text: t("bento.badge.unverified") }
+      : takenOver
+        ? { tone: "ok" as const, text: t("bento.badge.own") }
+        : { tone: "neutral" as const, text: t("bento.badge.idle") };
 
   // ---- advice: the first unresolved probe decides the card; a leak always names its own fix.
   const firstLeak = visibleLeaks[0];
@@ -175,9 +189,11 @@ export function StatusOverview({
   const heroDesc =
     serviceStopped
       ? t("bento.desc.serviceStopped", { time: staleClock })
-      : guarded && visibleLeaks.length === 0
-        ? // 6.1.0: the one sentence a user needs after a guarded takeover — what is off, and when it comes back.
-          t("bento.desc.guarded")
+      : evidenceDegraded
+        ? t("bento.desc.evidence")
+        : guarded && visibleLeaks.length === 0
+          ? // 6.1.0: the one sentence a user needs after a guarded takeover — what is off, and when it comes back.
+            t("bento.desc.guarded")
         : firstLeak
           ? adviceReason === "foreign-fake-ip"
             ? t("bento.desc.foreignFake", { name: rivalName || t("bento.desc.otherApp"), ip: leakSample || "198.18.x.x" })
@@ -274,7 +290,7 @@ export function StatusOverview({
             </div>
             <div>
               <div
-                className={`truncate text-[24px] font-bold leading-tight tracking-[-0.02em] ${rivalUp ? "text-warn" : "text-ink"}`}
+                className={`truncate text-[24px] font-bold leading-tight tracking-[-0.02em] ${rivalUp || evidenceDegraded ? "text-warn" : "text-ink"}`}
                 title={rival ? rival.detail : owner}
               >
                 {owner}

@@ -170,6 +170,81 @@ pub fn default_route() -> Result<Option<DefaultRoute>, RouteError> {
     }))
 }
 
+/// Public destinations used to ask Windows where traffic would actually leave right now.
+///
+/// These are stable public resolver addresses, not machine-specific values: the question is "which interface
+/// does the forwarding table pick for ordinary internet traffic", and a literal public address answers it
+/// through the same longest-prefix-match path an application uses. Both probes must agree before the evidence
+/// chain calls the route ours.
+pub const PUBLIC_EGRESS_PROBES: [Ipv4Addr; 2] =
+    [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)];
+
+/// The real longest-prefix-match route to one public destination, as opposed to the literal `/0` row.
+pub fn best_route_to(destination: Ipv4Addr) -> Result<Option<DefaultRoute>, RouteError> {
+    let target = sockaddr(destination);
+    let mut row = MIB_IPFORWARD_ROW2::default();
+    let mut source = SOCKADDR_INET::default();
+    // SAFETY: all out-pointers are valid for the duration of the call; a null interface/source means
+    // "unspecified", which is what asks for the best route to the destination.
+    let code = unsafe {
+        GetBestRoute2(
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            &target,
+            0,
+            &mut row,
+            &mut source,
+        )
+    };
+    if code != NO_ERROR {
+        return Err(RouteError::Win(WinError::new(
+            code,
+            format!("GetBestRoute2({destination})"),
+        )));
+    }
+    if row.InterfaceIndex == 0 {
+        return Ok(None);
+    }
+    let gateway = sockaddr_inet_ipv4(&row.NextHop).unwrap_or(Ipv4Addr::UNSPECIFIED);
+    Ok(Some(DefaultRoute {
+        interface_index: row.InterfaceIndex,
+        gateway,
+        prefix_len: row.DestinationPrefix.PrefixLength,
+    }))
+}
+
+/// One probe answer: the public destination and the route Windows actually chooses for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicEgressProbe {
+    pub destination: Ipv4Addr,
+    pub route: DefaultRoute,
+}
+
+/// Ask Windows what route each public probe takes. Unlike [`internet_routes`], this is the real
+/// longest-prefix-match answer: a core that installs split routes (`0.0.0.0/5`, `8.0.0.0/7`, …) is visible
+/// here even though it leaves no literal `0.0.0.0/0` row on its adapter.
+pub fn public_egress_probes() -> Result<Vec<PublicEgressProbe>, RouteError> {
+    let mut out = Vec::with_capacity(PUBLIC_EGRESS_PROBES.len());
+    for destination in PUBLIC_EGRESS_PROBES {
+        let Some(route) = best_route_to(destination)? else {
+            return Ok(Vec::new());
+        };
+        out.push(PublicEgressProbe { destination, route });
+    }
+    Ok(out)
+}
+
+/// The first probe only when every public probe chose the same interface. A split answer is not proof
+/// that our tunnel carries internet traffic, so the evidence chain must treat it as "not our tunnel".
+pub fn unanimous_public_route(probes: &[PublicEgressProbe]) -> Option<&PublicEgressProbe> {
+    let first = probes.first()?;
+    probes
+        .iter()
+        .all(|probe| probe.route.interface_index == first.route.interface_index)
+        .then_some(first)
+}
+
 /// One forwarding-table row that could carry internet traffic, as far as the renderer is concerned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InternetRoute {
@@ -540,6 +615,36 @@ mod tests {
         assert!(!is_virtual_adapter("WLAN", "Intel(R) Wi-Fi 6 AX201 160MHz"));
         // The tunnel is excluded by its configured name, not by a pattern: a user may call it anything.
         assert!(!is_virtual_adapter("Meta", "Mihomo"));
+    }
+
+    #[test]
+    fn public_egress_probes_read_the_longest_prefix_match_not_only_the_default_row() {
+        // Read-only. The probe list is public and generic; whether the machine currently has a route is
+        // environment-dependent, but any returned row must be a plausible best route.
+        let probes = public_egress_probes().expect("GetBestRoute2 succeeds");
+        if !probes.is_empty() {
+            assert_eq!(probes.len(), PUBLIC_EGRESS_PROBES.len());
+            for probe in &probes {
+                assert_ne!(probe.route.interface_index, 0);
+                assert!(probe.route.prefix_len <= 32);
+            }
+        }
+        let row = |if_index: u32, prefix_len: u8, gateway: &str| PublicEgressProbe {
+            destination: Ipv4Addr::new(1, 1, 1, 1),
+            route: DefaultRoute {
+                interface_index: if_index,
+                gateway: gateway.parse().expect("gateway"),
+                prefix_len,
+            },
+        };
+        let both_same = vec![row(54, 5, "0.0.0.0"), row(54, 5, "0.0.0.0")];
+        assert_eq!(
+            unanimous_public_route(&both_same).map(|probe| probe.route.interface_index),
+            Some(54)
+        );
+        let split = vec![row(54, 5, "0.0.0.0"), row(9, 0, "192.0.2.1")];
+        assert!(unanimous_public_route(&split).is_none(), "split public routes are not our tunnel");
+        assert!(unanimous_public_route(&[]).is_none());
     }
 
     #[test]

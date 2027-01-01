@@ -685,10 +685,13 @@ export function serviceStoppedHeadline(
 /** The title-bar orb reads the live SCM answer first: a stopped service is grey, never green. */
 export function titleOrbTone(
   snapshot: SnapshotDto | null | undefined,
-): "safe" | "bad" | "idle" | "stopped" {
+): "safe" | "bad" | "idle" | "stopped" | "warn" {
   if (!snapshot || !snapshot.serviceRunning) return "stopped";
   const status = snapshot.status ?? null;
   const zone = statusZoneState(status);
+  // v6.1.4: a taken-over claim whose evidence chain (adapter, route ownership, verify ok) disagrees is
+  // amber, never green — the bottom warning and the top mark must tell the same story.
+  if (takeoverEvidenceDegraded(status)) return "warn";
   if (guardCoversLeaks(status)) return "safe";
   if (zone.key === "leak" || zone.key === "down") return "bad";
   if (status?.takeover?.phase === "taken-over") return "safe";
@@ -963,6 +966,14 @@ export function takeoverEvidenceOk(status: StatusSnapshot | null | undefined): b
     live.defaultRouteOwner.endsWith("· our tunnel") &&
     live.verifyResult === "ok"
   );
+}
+
+/**
+ * v6.1.4: only a landed takeover whose M3 chain disagrees is "evidence degraded". Entering/standby are
+ * separate states and must not borrow this amber warning; they are already shown as standby/checking.
+ */
+export function takeoverEvidenceDegraded(status: StatusSnapshot | null | undefined): boolean {
+  return status?.takeover?.phase === "taken-over" && !takeoverEvidenceOk(status);
 }
 
 // ---- v5.1: the 30 s confirmation window that follows a takeover landing ----

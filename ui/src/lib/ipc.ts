@@ -130,6 +130,8 @@ export interface TakeoverStatus {
   requestedBy: string;
   /** 6.1.0: `blocked` while the temporary public-IPv6 block is on, `off`, `skipped:…` or `failed:…`. */
   ipv6Guard?: string;
+  /** 6.1.4: `blocked` while the private/link-local DNS bypass rule is on, `off` or `failed:…`. */
+  dnsGuard?: string;
 }
 
 /** M: one real 1 s controller sample; gaps are omitted, never interpolated. */

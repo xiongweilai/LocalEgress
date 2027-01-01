@@ -118,6 +118,10 @@ pub struct TakeoverStatus {
     /// in place, `off` when the tunnel carries IPv6 itself, `skipped:…` / `failed:…` when it could not be
     /// installed. Empty before the first takeover of this run.
     pub ipv6_guard: String,
+    /// 6.1.4: what the temporary private/link-local DNS bypass block is doing right now — `blocked` while
+    /// both protocol entries of our firewall rule are installed, `off` after every exit path cleared them,
+    /// `failed:…` when the firewall refused. Empty before the first takeover of this run.
+    pub dns_guard: String,
 }
 
 impl Default for TakeoverStatus {
@@ -139,6 +143,7 @@ impl Default for TakeoverStatus {
             timeout_ms: TAKEOVER_TIMEOUT_MS,
             requested_by: String::new(),
             ipv6_guard: String::new(),
+            dns_guard: String::new(),
         }
     }
 }

@@ -76,6 +76,11 @@ const en = {
   "stage.takeoverStep": "step {step}/3",
   "bento.head.takenOver": "Tunnel is carrying it",
   "bento.head.guarded": "Safely carried · public IPv6 blocked",
+  "bento.head.evidence": "Taken over, but the evidence chain disagrees",
+  "bento.kicker.evidence": "The takeover claim does not match the route and adapter evidence",
+  "bento.desc.evidence":
+    "The evidence chain below shows the default route, adapter or verify result is not confirmed on our tunnel, so this screen no longer calls the connection safe.",
+  "bento.badge.unverified": "Unverified",
   "bento.kicker.guarded": "Taken over, and the public IPv6 path is temporarily blocked",
   "bento.desc.guarded": "Public IPv6 is blocked while this tunnel is up (loopback, the LAN and VPN internal ranges are untouched); it comes back the moment you release.",
   "bento.head.safe": "Nothing is leaking",
@@ -951,6 +956,11 @@ const zhCN: Record<MessageKey, string> = {
   "stage.takeoverStep": "第 {step}/3 步",
   "bento.head.takenOver": "安全接管中",
   "bento.head.guarded": "安全接管中 · 公网 IPv6 已临时屏蔽",
+  "bento.head.evidence": "已接管，但证据链未对齐",
+  "bento.kicker.evidence": "接管状态和路由/网卡证据对不上",
+  "bento.desc.evidence":
+    "底部证据链显示默认路由、网卡或 verify 校验尚未确认流量在隧道上，所以这里不再报安全。",
+  "bento.badge.unverified": "待核实",
   "bento.kicker.guarded": "已经接管，公网 IPv6 这条旁路临时关掉了",
   "bento.desc.guarded": "接管期间临时屏蔽公网 IPv6（本机回环、局域网和各类 VPN 内网都不受影响），你一退出就自动恢复。",
   "bento.head.safe": "检查通过 · 当前没有泄露",

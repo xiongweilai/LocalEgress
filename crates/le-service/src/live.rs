@@ -118,29 +118,16 @@ impl LiveSampler {
         let ours = adapter::find_by_name(name).ok().flatten();
         status.live.adapter_name = ours.as_ref().map_or_else(|| name.to_string(), |a| a.name.clone());
         status.live.adapter_if_index = ours.as_ref().map_or(0, |a| a.if_index);
-        // v6.1.1: read the winning internet route from the forwarding table, not from `GetBestRoute2`.
-        // `route::default_route` asked the IP Helper about destination `0.0.0.0` — that is the local host, not
-        // the default route — and on 2027-01-01 it answered with a freshly created tunnel that held **no routes
-        // at all**, so the window said "our tunnel" while every packet left through the rival adapter. Walking
-        // the table is the only reading that names the adapter actually carrying traffic.
-        let default_owner = match route::internet_routes().ok().and_then(|rows| rows.into_iter().next()) {
-            Some(row) => {
-                let by_index = adapter::by_index(row.interface_index).ok().flatten();
-                let owner = by_index.as_ref().map_or_else(
-                    || format!("ifIndex {}", row.interface_index),
-                    |a| a.name.clone(),
-                );
-                let matches_ours = ours
-                    .as_ref()
-                    .is_some_and(|a| a.if_index == row.interface_index && a.is_up);
-                if matches_ours {
-                    format!("{owner} (ifIndex {}) · our tunnel", row.interface_index)
-                } else {
-                    format!("{owner} (ifIndex {}) · not our tunnel", row.interface_index)
-                }
-            }
-            None => "no default route".to_string(),
-        };
+        // v6.1.4: ask Windows for the longest-prefix-match route to public probe destinations instead of
+        // filtering the table for `/0` or `/1` rows. clash-rs carries public IPv4 with split routes
+        // (`0.0.0.0/5`, `8.0.0.0/7`, …) whose next hop is on-link `0.0.0.0`; the old table walk skipped those
+        // rows and always named the leftover physical default row, which made an active tunnel look like
+        // "not our tunnel". The probe answer is the route packets actually take; only a unanimous answer on
+        // our adapter may be reported as ours.
+        let probes = route::public_egress_probes().unwrap_or_default();
+        let default_owner = describe_default_owner(ours.as_ref(), &probes, |index| {
+            adapter::by_index(index).ok().flatten().map(|a| a.name)
+        });
         status.live.default_route_owner = default_owner;
         status.live.verify_result = status.takeover.verify.clone();
         status.live.verify_at = if status.takeover.verify_at.is_empty() {
@@ -178,6 +165,36 @@ fn clock_time(stamp: &str) -> String {
     }
 }
 
+/// Format the M3 route-owner sentence. Only a unanimous public-probe route on our adapter that is up is
+/// allowed to say `our tunnel`; split answers and a route anywhere else are `not our tunnel`.
+fn describe_default_owner(
+    ours: Option<&adapter::AdapterInfo>,
+    probes: &[route::PublicEgressProbe],
+    adapter_name: impl Fn(u32) -> Option<String>,
+) -> String {
+    match route::unanimous_public_route(probes) {
+        Some(probe) => {
+            let index = probe.route.interface_index;
+            let owner = adapter_name(index).unwrap_or_else(|| format!("ifIndex {index}"));
+            let matches_ours = ours.is_some_and(|a| a.if_index == index && a.is_up);
+            if matches_ours {
+                format!("{owner} (ifIndex {index}) · our tunnel")
+            } else {
+                format!("{owner} (ifIndex {index}) · not our tunnel")
+            }
+        }
+        None if probes.is_empty() => "no public route".to_string(),
+        None => {
+            let detail = probes
+                .iter()
+                .map(|probe| format!("{}→ifIndex {}", probe.destination, probe.route.interface_index))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("public routes disagree ({detail}) · not our tunnel")
+        }
+    }
+}
+
 fn recent_rows(rows: &[le_core::connections::ConnectionRow]) -> Vec<LiveConnection> {
     rows.iter()
         .take(le_core::takeover::MAX_LIVE_ROWS)
@@ -207,6 +224,53 @@ mod tests {
     fn rate_fallback_never_underflows_or_guesses() {
         assert_eq!(measured_rate(100, 200, 1.0), 0);
         assert_eq!(measured_rate(1500, 500, 2.0), 500);
+    }
+
+    #[test]
+    fn route_owner_only_says_our_tunnel_when_public_probes_agree_on_our_adapter() {
+        let ours = adapter::AdapterInfo {
+            name: "LocalEgress-TUN".to_string(),
+            description: "Wintun Userspace Tunnel".to_string(),
+            guid: "{00000000-0000-0000-0000-000000000054}".to_string(),
+            if_index: 54,
+            is_up: true,
+            is_wireless: false,
+            ipv4: Some(std::net::Ipv4Addr::new(100, 99, 0, 1)),
+            prefix_len: 30,
+            gateway: None,
+        };
+        let probe = |destination: [u8; 4], if_index: u32, prefix_len: u8, gateway: &str| {
+            route::PublicEgressProbe {
+                destination: std::net::Ipv4Addr::from(destination),
+                route: route::DefaultRoute {
+                    interface_index: if_index,
+                    gateway: gateway.parse().expect("gateway"),
+                    prefix_len,
+                },
+            }
+        };
+        let both_ours = vec![
+            probe([1, 1, 1, 1], 54, 5, "0.0.0.0"),
+            probe([8, 8, 8, 8], 54, 5, "0.0.0.0"),
+        ];
+        let text = describe_default_owner(Some(&ours), &both_ours, |_| Some("LocalEgress-TUN".to_string()));
+        assert_eq!(text, "LocalEgress-TUN (ifIndex 54) · our tunnel");
+
+        let ethernet = vec![
+            probe([1, 1, 1, 1], 9, 0, "192.0.2.1"),
+            probe([8, 8, 8, 8], 9, 0, "192.0.2.1"),
+        ];
+        let text = describe_default_owner(Some(&ours), &ethernet, |_| Some("Physical NIC".to_string()));
+        assert_eq!(text, "Physical NIC (ifIndex 9) · not our tunnel");
+
+        let split = vec![
+            probe([1, 1, 1, 1], 54, 5, "0.0.0.0"),
+            probe([8, 8, 8, 8], 9, 0, "192.0.2.1"),
+        ];
+        let text = describe_default_owner(Some(&ours), &split, |_| Some("NIC".to_string()));
+        assert!(text.ends_with("· not our tunnel"), "{text}");
+        assert!(text.contains("disagree"), "{text}");
+        assert_eq!(describe_default_owner(Some(&ours), &[], |_| None), "no public route");
     }
 
     #[test]

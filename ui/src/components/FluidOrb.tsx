@@ -11,7 +11,7 @@ import { useId } from "react";
  * `busy` is the only state that changes tempo: rotation drops to 2.2 s / 1.7 s and the orb scales to 1.06,
  * which reads as "working" without a spinner. `prefers-reduced-motion` freezes both groups (atlas.css).
  */
-export type OrbTone = "safe" | "bad" | "idle" | "stopped";
+export type OrbTone = "safe" | "bad" | "idle" | "stopped" | "warn";
 
 export function FluidOrb({
   tone = "idle",
@@ -32,7 +32,17 @@ export function FluidOrb({
       data-tone={tone}
       style={{ width: size, height: size }}
       role="img"
-      aria-label={tone === "safe" ? "safe" : tone === "bad" ? "conflict" : tone === "stopped" ? "service stopped" : "standby"}
+      aria-label={
+        tone === "safe"
+          ? "safe"
+          : tone === "bad"
+            ? "conflict"
+            : tone === "stopped"
+              ? "service stopped"
+              : tone === "warn"
+                ? "needs verification"
+                : "standby"
+      }
     >
       <svg viewBox="0 0 32 32" fill="none" aria-hidden>
         <defs>

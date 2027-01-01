@@ -69,6 +69,10 @@
   --orb-idle-a: #98e0c7;
   --orb-idle-b: #3ca986;
   --orb-idle-c: #1e6e58;
+  /* v6.1.4: taken-over claim whose evidence chain disagrees — amber, never mint. */
+  --orb-warn-a: #ffd27a;
+  --orb-warn-b: #f59f00;
+  --orb-warn-c: #b86e00;
 }
 
 html[data-theme="dark"] {
@@ -390,6 +394,12 @@ html[data-theme="dark"] .atlas-advice {
   --fo-b: #8b939c;
   --fo-c: #5b636d;
   filter: drop-shadow(0 3px 8px rgba(17, 19, 23, 0.18));
+}
+.fluid-orb[data-tone="warn"] {
+  --fo-a: var(--orb-warn-a);
+  --fo-b: var(--orb-warn-b);
+  --fo-c: var(--orb-warn-c);
+  filter: drop-shadow(0 4px 10px rgba(245, 159, 0, 0.30));
 }
 .fluid-orb svg {
   width: 100%;

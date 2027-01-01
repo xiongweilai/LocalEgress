@@ -273,6 +273,9 @@ impl Supervisor {
         // 6.1.0: same reason, one layer down — a crash during a v4-only takeover leaves the public-IPv6 block
         // behind with nobody left to remove it. The rule is ours by name, so a new instance deletes it first.
         self.restore_public_ipv6(&mut status, &logs);
+        // 6.1.4: same for the private/link-local DNS bypass block — a crash during takeover leaves the rule
+        // behind with nobody left to remove it, so a new instance clears it by name first.
+        self.restore_dns_bypass(&mut status, &logs);
 
         // The file the core is started with is rendered here, not shipped: a stale config from the previous
         // install would otherwise run with rules nobody asked for. A failed render is reported and does not
@@ -863,8 +866,10 @@ impl Supervisor {
                 hotspot.tick(&mut status, &logs);
                 // A running core whose tunnel went away is not healthy, whatever the controller says. The
                 // `adapter` flag in this same snapshot is the measurement (live.observe just took it), so
-                // this costs no extra IO; it lifts again by itself when the adapter comes back.
-                if status.service == "running" && settings.tun.enabled && !status.hotspot_compat {
+                // this costs no extra IO; it lifts again by itself when the adapter comes back. A standby
+                // service that never spawned a core stays unhealthy even if a TUN with our name is already
+                // up (e.g. another instance, or a leftover adapter): an adapter alone is not a live tunnel.
+                if core.is_some() && status.service == "running" && settings.tun.enabled && !status.hotspot_compat {
                     status.health = status.adapter;
                 }
                 self.tick_follow(&paths, &mut follow, &mut status, &logs);
@@ -1654,6 +1659,70 @@ impl Supervisor {
         }
     }
 
+    /// 6.1.4: while the tunnel carries the machine, browsers must not keep resolving through a LAN
+    /// router's private or link-local DNS server and bypass the TUN that way. The rule filters UDP/TCP 53
+    /// only to the RFC 1918 / link-local ranges the TUN routes deliberately leave on-link; loopback, the
+    /// tunnel's own resolver, overlay MagicDNS and public resolver traffic are outside that scope. A failure
+    /// is logged and recorded as `failed:…`, never a blocked takeover.
+    fn guard_dns_bypass(&self, status: &mut StatusSnapshot, logs: &Logs, by: &str) {
+        match le_core::win::dns_guard::apply() {
+            Ok(outcome) => {
+                status.takeover.dns_guard = "blocked".to_string();
+                status.takeover.step(format!("dns: {}", outcome.word()));
+                let scope = le_core::win::dns_guard::shipped_scope();
+                logs.watcher
+                    .write_line(&evidence::line(
+                        "dns-guard",
+                        &[
+                            ("action", "apply"),
+                            ("result", outcome.word()),
+                            ("scope", &scope),
+                            ("port", le_core::win::dns_guard::DNS_PORT),
+                            ("rule", le_core::win::dns_guard::RULE_NAME),
+                            ("rule-tcp", le_core::win::dns_guard::RULE_NAME_TCP),
+                            ("by", by),
+                        ],
+                    ))
+                    .ok();
+            }
+            Err(err) => {
+                status.takeover.dns_guard = format!("failed: {err}");
+                status.takeover.step("dns: failed");
+                let detail = err.to_string();
+                logs.watcher
+                    .write_line(&evidence::line(
+                        "dns-guard",
+                        &[("action", "apply"), ("result", "failed"), ("error", &detail)],
+                    ))
+                    .ok();
+                logs.guard(&format!("DNS bypass block skipped: {err} (takeover continues)"));
+            }
+        }
+    }
+
+    /// The symmetric half of [`Self::guard_dns_bypass`]: delete every rule entry with our name. Idempotent,
+    /// so release, rollback, stop and the boot sweep call it unconditionally.
+    fn restore_dns_bypass(&self, status: &mut StatusSnapshot, logs: &Logs) {
+        match le_core::win::dns_guard::clear() {
+            Ok(outcome) => {
+                status.takeover.dns_guard = "off".to_string();
+                if !matches!(outcome, le_core::win::dns_guard::Cleared::Absent) {
+                    status.takeover.step(format!("dns: {}", outcome.word()));
+                    logs.watcher
+                        .write_line(&evidence::line(
+                            "dns-guard",
+                            &[("action", "clear"), ("result", outcome.word())],
+                        ))
+                        .ok();
+                }
+            }
+            Err(err) => {
+                status.takeover.dns_guard = format!("failed: {err}");
+                logs.guard(&format!("DNS bypass block removal failed: {err}"));
+            }
+        }
+    }
+
     /// K4: never bypass the strong-kill consent. The gate is the service's own `audit.kill` block — the same
     /// five-element offer and the same cooling / hourly cap / session refusal the window already shows.
     /// Read the three live facts the network pre-gate judges. Split out so the decision logic stays pure and
@@ -1870,6 +1939,8 @@ impl Supervisor {
         // 6.1.0: and apps must stop finding a public IPv6 path of their own while the tunnel carries v4 only.
         // Installed before the core spawns, so the verify step already runs on a machine that cannot leak v6.
         self.guard_public_ipv6(settings, status, logs, by);
+        // 6.1.4: close the DNS bypass through on-link private/link-local resolvers before the core spawns.
+        self.guard_dns_bypass(status, logs, by);
         self.publish(paths, status, logs);
 
         let budget = Instant::now() + Duration::from_millis(TAKEOVER_TIMEOUT_MS);
@@ -2032,6 +2103,8 @@ impl Supervisor {
         self.restore_parallel_dns(paths, logs);
         // 6.1.0: and the public-IPv6 block goes with it — a released machine must be the machine the user had.
         self.restore_public_ipv6(status, logs);
+        // 6.1.4: and the DNS bypass block leaves with the tunnel; released machines get their LAN resolvers back.
+        self.restore_dns_bypass(status, logs);
         audit.request_recheck("takeover-release", &logs.watcher);
         self.takeover_line(
             logs,
@@ -2071,6 +2144,8 @@ impl Supervisor {
         self.restore_parallel_dns(paths, logs);
         // 6.1.0: so does the public-IPv6 block — a rollback must not leave a machine with no tunnel and no v6.
         self.restore_public_ipv6(status, logs);
+        // 6.1.4: a rollback must not leave the DNS bypass rule behind either.
+        self.restore_dns_bypass(status, logs);
         takeover_io::save_intent(paths, "release", by, &stamp);
         self.takeover_line(logs, "step", &[("step", "rollback"), ("reason", reason)]);
         self.takeover_line(
@@ -3551,6 +3626,8 @@ impl Supervisor {
         self.restore_parallel_dns(&paths, logs);
         // 6.1.0: nor the public-IPv6 block — stop, tray quit and shutdown all land here.
         self.restore_public_ipv6(status, logs);
+        // 6.1.4: nor the DNS bypass block — stop, tray quit and shutdown all land here.
+        self.restore_dns_bypass(status, logs);
         status.live.clear_for_standby();
         self.publish(&paths, status, logs);
 

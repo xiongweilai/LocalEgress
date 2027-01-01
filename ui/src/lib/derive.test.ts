@@ -44,6 +44,7 @@ import {
   capsuleGold,
   curveSegments,
   liveFreshness,
+  takeoverEvidenceDegraded,
   takeoverEvidenceOk,
   takeoverIntent,
   plainReasonText,
@@ -960,7 +961,11 @@ test("v6.1.3: a stopped service outranks a stale checking snapshot in the headli
     serviceRunning: false,
     status: snapshot({ takeover: { phase: "taken-over" } as never }),
   });
-  assert.equal(titleOrbTone({ ...takenOver, serviceRunning: true }), "safe");
+  assert.equal(
+    titleOrbTone({ ...takenOver, serviceRunning: true }),
+    "warn",
+    "v6.1.4: a taken-over snapshot without an agreeing evidence chain is amber, not green",
+  );
   assert.equal(titleOrbTone(takenOver), "stopped", "the old taken-over snapshot cannot keep a green orb");
 
   const app = readFileSync(new URL("../App.tsx", import.meta.url), "utf8");
@@ -1367,4 +1372,86 @@ test("v6.1.0: a guarded takeover blocks public IPv6 only, says so, and restores 
   // The AA fix the v6.0.3 receipt promised: the advice-card chips are darker ink in the light theme.
   const css = readFileSync(new URL("../styles/atlas.css", import.meta.url), "utf8");
   assert.ok(css.includes(".atlas-advice .btn-ghost.danger") && css.includes("#a8201a"), "the 去修 chip passes AA in daylight");
+});
+
+test("v6.1.4: a private/link-local DNS bypass guard is named, symmetric and carries no machine constants", () => {
+  const guard = rust("crates/le-core/src/win/dns_guard.rs");
+  assert.ok(guard.includes('pub const RULE_NAME: &str = "LocalEgress-Block-DNS-Temp"'));
+  assert.ok(guard.includes('pub const RULE_NAME_TCP: &str = "LocalEgress-Block-DNS-Temp-TCP"'));
+  assert.ok(guard.includes("pub fn is_active("), "both protocol entries can be checked without touching them");
+  assert.ok(guard.includes('pub const DNS_PORT: &str = "53"'));
+  for (const range of ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10"]) {
+    assert.ok(guard.includes(`"${range}"`), `${range} is in the generic bypass scope`);
+  }
+  assert.ok(guard.includes("NET_FW_IP_PROTOCOL_UDP") && guard.includes("NET_FW_IP_PROTOCOL_TCP"));
+  assert.ok(guard.includes("NET_FW_RULE_DIR_OUT") && guard.includes("NET_FW_ACTION_BLOCK"));
+  assert.ok(guard.includes("CALL_BUDGET") && guard.includes("from_secs(5)"), "the same 5 s firewall budget");
+  assert.ok(guard.includes("fn the_shipped_guard_carries_no_machine_specific_value"), "include_str! red-line test");
+  const production = guard.split("#[cfg(test)]")[0];
+  for (const banned of ["192.168.1.1", "192.168.1.44", "以太", "Ethernet", "ifIndex", "2409", "SpeedLink", "xray", "mihomo", "11808"]) {
+    assert.ok(!production.includes(banned), `${banned} must not be baked into the DNS guard`);
+  }
+
+  const supervisor = rust("crates/le-service/src/supervisor.rs");
+  assert.ok(supervisor.includes("fn guard_dns_bypass(") && supervisor.includes("fn restore_dns_bypass("));
+  assert.ok(supervisor.includes("self.guard_dns_bypass(status, logs, by)"), "installed on takeover enter");
+  assert.equal(
+    (supervisor.match(/self\.restore_dns_bypass\(/g) ?? []).length,
+    4,
+    "release, rollback, stop and the boot sweep all clear it",
+  );
+  assert.ok(supervisor.includes('"dns-guard"') && supervisor.includes('("action", "clear")'));
+
+  const takeover = rust("crates/le-core/src/takeover.rs");
+  assert.ok(takeover.includes("pub dns_guard: String"));
+});
+
+test("v6.1.4: public route probes recognise split TUN routes and degrade the hero, orb and badge together", () => {
+  const route = rust("crates/le-core/src/win/route.rs");
+  assert.ok(route.includes("pub const PUBLIC_EGRESS_PROBES"));
+  assert.ok(route.includes("1, 1, 1, 1") && route.includes("8, 8, 8, 8"));
+  assert.ok(route.includes("pub fn best_route_to(") && route.includes("GetBestRoute2("));
+  assert.ok(route.includes("pub fn public_egress_probes()") && route.includes("pub fn unanimous_public_route("));
+  const live = rust("crates/le-service/src/live.rs");
+  assert.ok(live.includes("route::public_egress_probes()") && live.includes("route::unanimous_public_route("));
+  assert.ok(!live.includes("route::internet_routes()"), "the old /0-/1 table walk no longer decides the owner");
+
+  const base = {
+    takeover: { phase: "taken-over", verify: "ok", ipv6Guard: "blocked" },
+    live: {
+      ok: true,
+      adapterName: "LocalEgress-TUN",
+      adapterIfIndex: 54,
+      defaultRouteOwner: "LocalEgress-TUN (ifIndex 54) · our tunnel",
+      verifyResult: "ok",
+      updatedAt: "2026-01-01 16:09:18",
+    },
+    audit: { state: "passed", expired: false, last: { tier: "passed-with-untested" } },
+  } as never as StatusSnapshot;
+  const degraded = {
+    ...base,
+    live: { ...base.live, defaultRouteOwner: "Ethernet (ifIndex 9) · not our tunnel" },
+  } as never as StatusSnapshot;
+
+  assert.equal(takeoverEvidenceDegraded(base), false);
+  assert.equal(takeoverEvidenceDegraded(degraded), true);
+  assert.equal(takeoverEvidenceDegraded({ ...base, takeover: { ...base.takeover, phase: "standby" } } as never), false);
+  assert.equal(titleOrbTone(snapshotDto({ serviceRunning: true, status: base })), "safe");
+  assert.equal(titleOrbTone(snapshotDto({ serviceRunning: true, status: degraded })), "warn");
+  assert.equal(titleOrbTone(snapshotDto({ serviceRunning: false, status: degraded })), "stopped");
+
+  const overview = readFileSync(new URL("../views/StatusOverview.tsx", import.meta.url), "utf8");
+  assert.ok(overview.includes("takeoverEvidenceDegraded(status)"));
+  assert.ok(overview.includes('t("bento.head.evidence")') && overview.includes('t("bento.kicker.evidence")'));
+  assert.ok(overview.includes('t("bento.desc.evidence")'));
+  assert.ok(overview.includes('t("bento.badge.unverified")'), "the Exclusive badge degrades to Unverified");
+  assert.ok(overview.includes('headTone: "ok" | "warn" | "bad" | "idle"'));
+  assert.ok(overview.includes(": evidenceDegraded") && overview.includes('? "warn"'), "evidence degradation sets the hero to warn");
+  const orb = readFileSync(new URL("../components/FluidOrb.tsx", import.meta.url), "utf8");
+  const css = readFileSync(new URL("../styles/atlas.css", import.meta.url), "utf8");
+  const i18n = readFileSync(new URL("./i18n.tsx", import.meta.url), "utf8");
+  assert.ok(orb.includes('"warn"') && css.includes('data-tone="warn"') && css.includes("--orb-warn-a"));
+  assert.ok(i18n.includes('"bento.head.evidence": "已接管，但证据链未对齐"'));
+  assert.ok(i18n.includes('"bento.badge.unverified": "待核实"'));
+  assert.ok(i18n.includes('"bento.head.evidence": "Taken over, but the evidence chain disagrees"'));
 });
