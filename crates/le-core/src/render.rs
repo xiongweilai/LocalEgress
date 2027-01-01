@@ -26,7 +26,7 @@ use std::fmt;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
-use crate::config::{LocalEgressConfig, RulesPreset, UpstreamConfig};
+use crate::config::{CoreKind, LocalEgressConfig, RulesPreset, UpstreamConfig};
 use crate::fsx::atomic_write;
 use crate::rules::{parse_list, CustomRule};
 
@@ -37,6 +37,15 @@ pub const BASE_EXCLUDE_CIDRS: [&str; 5] =
 
 /// The same four `DIRECT` ranges the shipped rule block spells out individually (in this order).
 pub const L1_DIRECT_CIDRS: [&str; 4] = ["127.0.0.0/8", "192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12"];
+
+/// v6.1.5: generic Tailscale/overlay coexistence bypass.
+///
+/// These are protocol-level constants (RFC 6598 shared space, MagicDNS, the public `ts.net` suffix), not
+/// machine-specific values: no adapter name, peer address, or concrete tailnet name is ever written here.
+pub const TAILSCALE_CGNAT_CIDR: &str = "100.64.0.0/10";
+pub const TAILSCALE_POLICY_DOMAIN: &str = "+.ts.net";
+pub const TAILSCALE_RULE_SUFFIX: &str = "ts.net";
+pub const TAILSCALE_MAGIC_DNS: &str = "100.100.100.100";
 
 /// Layer 3 pins these to the single `PROXY` group *before* any `GEOSITE,cn` / `GEOIP,CN` rule, so a CN
 /// geo match can never drag Gemini traffic direct.
@@ -292,16 +301,33 @@ pub fn render(input: &RenderInput<'_>) -> Rendered {
     } else {
         Vec::new()
     };
+    // v6.1.5: the RFC 6598 tailnet range is excluded from the TUN route and pinned DIRECT, except for
+    // the active core's own fake-IP pool (clash-rs uses 100.99.0.0/16 inside 100.64.0.0/10). The pool is
+    // subtracted so TUN routing and fake-IP answers keep working on both cores.
+    let tailscale_bypass = tailscale_bypass_cidrs(cfg);
 
     // Explicitly pin blacklist mode: listed names keep real public IPs and everything else still gets a
     // fake-ip. Stating it keeps the filter's meaning stable even if the core's default mode ever drifts.
     out.push_str("  fake-ip-filter-mode: blacklist\n");
     out.push_str("  fake-ip-filter:\n");
+    let mut tailscale_filter_emitted = false;
     for entry in &cfg.dns.fake_ip_filter {
+        if entry.trim() == TAILSCALE_POLICY_DOMAIN {
+            tailscale_filter_emitted = true;
+        }
         out.push_str(&format!("    - \"{}\"\n", yaml_escape(entry)));
     }
     for domain in &compat_domains {
+        if domain == TAILSCALE_POLICY_DOMAIN && tailscale_filter_emitted {
+            continue;
+        }
+        if domain == TAILSCALE_POLICY_DOMAIN {
+            tailscale_filter_emitted = true;
+        }
         out.push_str(&format!("    - \"{}\"\n", yaml_escape(domain)));
+    }
+    if !tailscale_filter_emitted {
+        out.push_str(&format!("    - \"{}\"\n", yaml_escape(TAILSCALE_POLICY_DOMAIN)));
     }
     out.push_str("  nameserver:\n");
     // v5.1: what is **not** domestic resolves through DoH bound to `PROXY` (see [`FOREIGN_DOH`]), so an
@@ -328,7 +354,13 @@ pub fn render(input: &RenderInput<'_>) -> Rendered {
     for entry in &domestic {
         out.push_str(&format!("      - \"{}\"\n", yaml_escape(entry)));
     }
+    // v6.1.5: MagicDNS stays on the tailnet adapter's resolver, never on 100.99.0.2 or overseas DoH.
+    out.push_str(&format!("    \"{}\":\n", yaml_escape(TAILSCALE_POLICY_DOMAIN)));
+    out.push_str(&format!("      - \"{}\"\n", yaml_escape(TAILSCALE_MAGIC_DNS)));
     for domain in &compat_domains {
+        if domain == TAILSCALE_POLICY_DOMAIN {
+            continue;
+        }
         out.push_str(&format!("    \"{}\":\n", yaml_escape(domain)));
         for doh in AGENT_COMPAT_DOH {
             out.push_str(&format!("      - \"{}\"\n", doh));
@@ -374,6 +406,9 @@ pub fn render(input: &RenderInput<'_>) -> Rendered {
     for cidr in BASE_EXCLUDE_CIDRS {
         out.push_str(&format!("    - {cidr}\n"));
     }
+    for cidr in &tailscale_bypass {
+        out.push_str(&format!("    - {cidr}\n"));
+    }
     for cidr in &dynamic {
         out.push_str(&format!("    - {cidr}\n"));
     }
@@ -407,6 +442,12 @@ pub fn render(input: &RenderInput<'_>) -> Rendered {
     out.push('\n');
 
     out.push_str("rules:\n");
+    // v6.1.5: keep tailnet names and RFC 6598 peers off the proxy and outside the TUN route, while
+    // leaving the local core's fake-IP /16 captured by the tunnel (the split above excludes only that /16).
+    out.push_str(&format!("  - DOMAIN-SUFFIX,{TAILSCALE_RULE_SUFFIX},DIRECT\n"));
+    for cidr in &tailscale_bypass {
+        out.push_str(&format!("  - IP-CIDR,{cidr},DIRECT,no-resolve\n"));
+    }
     // ---- Layer 1 ---------------------------------------------------------
     for process in &cfg.rules.direct_processes {
         match sanitise_process(process) {
@@ -784,14 +825,15 @@ pub fn check(yaml: &str) -> Vec<String> {
 
     // dns.nameserver-policy (v5.1): an encrypted resolver must name the outbound it dials through, so
     // `respect-rules` can never route a DoH dial DIRECT; a plaintext resolver is allowed only under the one
-    // key the renderer itself classifies as domestic, because keeping those names off the overseas DoH is the
-    // whole point of that block.
+    // key the renderer itself classifies as domestic, or the single MagicDNS key for the tailnet suffix
+    // (v6.1.5), because those names must resolve on the overlay resolver instead of overseas DoH.
     //
     // Every plaintext literal there is also collected: the rule block has to pin it `DIRECT`, or the query
     // itself follows the tail and leaves through the proxy (see the pins in `render`).
     let mut domestic_literals: Vec<String> = Vec::new();
     if let Some(at) = lines.iter().position(|line| line.trim() == "nameserver-policy:") {
         let mut under_domestic_key = false;
+        let mut under_tailscale_key = false;
         for line in &lines[at + 1..] {
             if line.trim().is_empty() {
                 continue;
@@ -801,7 +843,9 @@ pub fn check(yaml: &str) -> Vec<String> {
             }
             let trimmed = line.trim();
             if let Some(key) = trimmed.strip_suffix(':') {
-                under_domestic_key = key.trim_matches('"') == DOMESTIC_POLICY_KEY;
+                let key = key.trim_matches('"');
+                under_domestic_key = key == DOMESTIC_POLICY_KEY;
+                under_tailscale_key = key == TAILSCALE_POLICY_DOMAIN;
                 continue;
             }
             let Some(entry) = trimmed.strip_prefix("- ") else { continue };
@@ -810,9 +854,14 @@ pub fn check(yaml: &str) -> Vec<String> {
             if encrypted && !entry.contains('#') {
                 violations.push(format!("policy resolver {entry} must be bound to an outbound (`#PROXY`)"));
             }
-            if !encrypted && !under_domestic_key {
+            if !encrypted && !under_domestic_key && !under_tailscale_key {
                 violations.push(format!(
                     "policy resolver {entry} is plaintext outside the domestic block; overseas names must use DoH"
+                ));
+            }
+            if under_tailscale_key && !encrypted && entry != TAILSCALE_MAGIC_DNS {
+                violations.push(format!(
+                    "policy resolver {entry} under {TAILSCALE_POLICY_DOMAIN} must be {TAILSCALE_MAGIC_DNS}"
                 ));
             }
             if under_domestic_key && entry.parse::<Ipv4Addr>().is_ok() {
@@ -1190,6 +1239,75 @@ fn boolean(value: bool) -> &'static str {
     }
 }
 
+/// v6.1.5: RFC 6598 bypass pieces, minus whichever fake-IP /16 the active core will actually use.
+///
+/// `render()` runs before [`crate::clashrs::translate`] rewrites mihomo's `198.18.0.1/16` into the fork's
+/// `100.99.0.1/16`, so the overlap must be computed against the **effective** pool of `cfg.core`, not just
+/// the raw config field. The result is canonical, sorted CIDRs (at most a handful) that cover 100.64.0.0/10
+/// without touching the fake-IP pool; if the pool lies outside the range this is simply the whole /10.
+fn tailscale_bypass_cidrs(cfg: &LocalEgressConfig) -> Vec<String> {
+    let base = parse_ipv4_cidr(TAILSCALE_CGNAT_CIDR).expect("built-in tailnet CIDR is valid");
+    let raw_fake = match cfg.core {
+        CoreKind::ClashRs => crate::clashrs::FORK_FAKE_IP_RANGE,
+        CoreKind::Mihomo => cfg.dns.fake_ip_range.as_str(),
+    };
+    match parse_ipv4_cidr(raw_fake) {
+        Some(hole) => subtract_ipv4_cidr(base, hole),
+        None => vec![format_ipv4_cidr(base.0, base.1)],
+    }
+}
+
+fn parse_ipv4_cidr(text: &str) -> Option<(u32, u8)> {
+    let (addr, bits) = text.trim().split_once('/')?;
+    let addr: Ipv4Addr = addr.trim().parse().ok()?;
+    let bits: u8 = bits.trim().parse().ok()?;
+    if bits > 32 {
+        return None;
+    }
+    Some((u32::from(addr) & ipv4_mask(bits), bits))
+}
+
+fn ipv4_mask(bits: u8) -> u32 {
+    if bits == 0 {
+        0
+    } else {
+        u32::MAX << (32 - bits)
+    }
+}
+
+fn cidr_range(base: u32, bits: u8) -> (u64, u64) {
+    let start = (base & ipv4_mask(bits)) as u64;
+    let size = 1u64 << (32 - bits);
+    (start, start + size - 1)
+}
+
+fn format_ipv4_cidr(base: u32, bits: u8) -> String {
+    format!("{}/{}", Ipv4Addr::from(base & ipv4_mask(bits)), bits)
+}
+
+fn subtract_ipv4_cidr(base: (u32, u8), hole: (u32, u8)) -> Vec<String> {
+    let (hole_start, hole_end) = cidr_range(hole.0, hole.1);
+    let mut out = Vec::new();
+    fn walk(base: u32, bits: u8, hole_start: u64, hole_end: u64, out: &mut Vec<String>) {
+        let (start, end) = cidr_range(base, bits);
+        if hole_end < start || hole_start > end {
+            out.push(format_ipv4_cidr(base, bits));
+            return;
+        }
+        if hole_start <= start && end <= hole_end {
+            return;
+        }
+        if bits == 32 {
+            return;
+        }
+        let half = 1u32 << (31 - bits);
+        walk(base, bits + 1, hole_start, hole_end, out);
+        walk(base + half, bits + 1, hole_start, hole_end, out);
+    }
+    walk(base.0, base.1, hole_start, hole_end, &mut out);
+    out
+}
+
 enum Cidr {
     Keep(String),
     DropPoison(String),
@@ -1315,6 +1433,17 @@ mod tests {
             .iter()
             .filter(|line| line.trim_start().starts_with("- "))
             .map(|line| line.trim_start().trim_start_matches("- ").to_string())
+            .collect()
+    }
+
+    fn route_excludes(rendered: &Rendered) -> Vec<String> {
+        let lines: Vec<&str> = rendered.yaml.lines().collect();
+        let start = lines.iter().position(|line| line.trim() == "route-exclude-address:").expect("exclude block");
+        lines[start + 1..]
+            .iter()
+            .take_while(|line| line.starts_with("    "))
+            .filter_map(|line| line.trim().strip_prefix("- "))
+            .map(|line| line.trim_matches('"').to_string())
             .collect()
     }
 
@@ -1530,7 +1659,10 @@ mod tests {
         let (yaml, rules) = preset_render(RulesPreset::Direct);
         assert!(yaml.starts_with("mode: rule\n"));
         assert!(!rules.iter().any(|rule| rule.contains("PROXY")), "{rules:?}");
-        assert!(!rules.iter().any(|rule| rule.starts_with("DOMAIN-SUFFIX,")), "{rules:?}");
+        assert!(
+            !rules.iter().any(|rule| rule.starts_with("DOMAIN-SUFFIX,") && rule.ends_with(",PROXY")),
+            "{rules:?}"
+        );
         assert!(rules.iter().any(|rule| rule == "PROCESS-NAME,xray.exe,DIRECT"), "{rules:?}");
         assert_eq!(rules.last().map(String::as_str), Some("MATCH,DIRECT"));
         assert!(check(&yaml).is_empty(), "{:?}", check(&yaml));
@@ -1807,6 +1939,117 @@ mod tests {
         let rendered = render_with(&cfg, None);
         assert!(rendered.yaml.contains("      - \"1.1.1.1\"\n"));
         assert!(!rendered.warnings.iter().any(|w| w.contains("direct_dns")));
+    }
+
+    /// v6.1.5: generic Tailscale coexistence bypass. On the default clash-rs core the fork's fake-IP
+    /// pool lives at 100.99.0.0/16 inside CGNAT, so the bypass must split around it; on mihomo the pool is
+    /// 198.18.0.0/16, so the whole /10 is safe. The split must stay canonical and exact, or either Tailscale
+    /// peers or the fake-IP pool loses its route.
+    #[test]
+    fn tailscale_bypass_splits_around_the_active_fake_ip_pool() {
+        let cfg = sample_cfg();
+        let rendered = render_with(&cfg, None);
+        let yaml = &rendered.yaml;
+        assert!(check(yaml).is_empty(), "{:?}", check(yaml));
+        assert_eq!(yaml.matches("    - \"+.ts.net\"\n").count(), 1, "{yaml}");
+        assert!(
+            yaml.contains(&format!("    \"{TAILSCALE_POLICY_DOMAIN}\":\n      - \"{TAILSCALE_MAGIC_DNS}\"\n")),
+            "{yaml}"
+        );
+        let rules = rule_lines(&rendered);
+        assert_eq!(rules.first().map(String::as_str), Some("DOMAIN-SUFFIX,ts.net,DIRECT"), "{rules:?}");
+
+        let expected = [
+            "100.64.0.0/11",
+            "100.96.0.0/15",
+            "100.98.0.0/16",
+            "100.100.0.0/14",
+            "100.104.0.0/13",
+            "100.112.0.0/12",
+        ];
+        let excluded = route_excludes(&rendered);
+        for cidr in expected {
+            assert!(excluded.iter().any(|entry| entry == cidr), "{cidr} missing from {excluded:?}");
+            assert!(
+                rules.iter().any(|rule| rule == &format!("IP-CIDR,{cidr},DIRECT,no-resolve")),
+                "{cidr} missing from rules: {rules:?}"
+            );
+        }
+        assert!(!excluded.iter().any(|entry| entry == TAILSCALE_CGNAT_CIDR), "{excluded:?}");
+        assert!(!rules.iter().any(|rule| rule == "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve"), "{rules:?}");
+
+        let covers = |entries: &[String], ip: Ipv4Addr| {
+            let ip = u32::from(ip) as u64;
+            entries.iter().any(|entry| {
+                let (base, bits) = parse_ipv4_cidr(entry).expect("valid CIDR");
+                let (start, end) = cidr_range(base, bits);
+                (start..=end).contains(&ip)
+            })
+        };
+        let direct_cidrs: Vec<String> = rules
+            .iter()
+            .filter_map(|rule| rule.strip_prefix("IP-CIDR,").and_then(|rest| rest.strip_suffix(",DIRECT,no-resolve")))
+            .map(str::to_string)
+            .collect();
+        for ip in ["100.64.0.1", "100.98.255.254", "100.100.100.100", "100.127.255.254"] {
+            let ip: Ipv4Addr = ip.parse().expect("ip");
+            assert!(covers(&excluded, ip), "{ip} must be excluded from TUN");
+            assert!(covers(&direct_cidrs, ip), "{ip} must be pinned DIRECT");
+        }
+        // The local fake-IP pool remains inside the tunnel; only the tailnet range around it is bypassed.
+        let fake_ip: Ipv4Addr = "100.99.0.5".parse().expect("ip");
+        assert!(!covers(&excluded, fake_ip), "{excluded:?}");
+        assert!(!covers(&direct_cidrs, fake_ip), "{direct_cidrs:?}");
+
+        // Mihomo uses 198.18.0.0/16, outside CGNAT: no split is needed and the whole /10 is bypassed.
+        let mut mihomo = sample_cfg();
+        mihomo.core = CoreKind::Mihomo;
+        let rendered = render_with(&mihomo, None);
+        assert!(check(&rendered.yaml).is_empty(), "{:?}", check(&rendered.yaml));
+        assert!(route_excludes(&rendered).iter().any(|entry| entry == "100.64.0.0/10"), "{}", rendered.yaml);
+        assert!(
+            rule_lines(&rendered).iter().any(|rule| rule == "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve"),
+            "{}",
+            rendered.yaml
+        );
+
+        // A mihomo user pool that overlaps CGNAT gets the same subtraction (generic, not a fixed /16).
+        mihomo.dns.fake_ip_range = "100.96.0.1/16".to_string();
+        let rendered = render_with(&mihomo, None);
+        assert!(check(&rendered.yaml).is_empty(), "{:?}", check(&rendered.yaml));
+        let excluded = route_excludes(&rendered);
+        assert!(!excluded.iter().any(|entry| entry == "100.64.0.0/10"), "{excluded:?}");
+        let fake_ip: Ipv4Addr = "100.96.0.5".parse().expect("ip");
+        let fake = u64::from(u32::from(fake_ip));
+        assert!(
+            !excluded.iter().any(|entry| {
+                let (base, bits) = parse_ipv4_cidr(entry).expect("cidr");
+                let (start, end) = cidr_range(base, bits);
+                (start..=end).contains(&fake)
+            }),
+            "{excluded:?}"
+        );
+    }
+
+    /// The one plaintext policy exception outside the domestic block is the exact MagicDNS key. A different
+    /// key or a different plaintext resolver under that key is still refused.
+    #[test]
+    fn the_tailscale_policy_exception_is_exactly_magic_dns() {
+        let rendered = render_with(&sample_cfg(), None);
+        let clean = &rendered.yaml;
+        assert!(check(clean).is_empty(), "{:?}", check(clean));
+        let wrong_key = clean.replace("\"+.ts.net\":", "\"+.example.com\":");
+        assert!(
+            check(&wrong_key).iter().any(|v| v.contains("plaintext outside the domestic block")),
+            "{:?}",
+            check(&wrong_key)
+        );
+        let wrong_dns = clean.replace("      - \"100.100.100.100\"\n", "      - \"223.5.5.5\"\n");
+        assert!(
+            check(&wrong_dns).iter().any(|v| v.contains("must be 100.100.100.100")),
+            "{:?}",
+            check(&wrong_dns)
+        );
     }
 
     /// v5.1: the whole point of the DNS change is that a plaintext resolver cannot come back as the main one,

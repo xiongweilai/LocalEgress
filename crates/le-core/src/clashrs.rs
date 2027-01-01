@@ -439,9 +439,16 @@ mod tests {
             "GEOSITE,cn,DIRECT",
             "PROCESS-NAME,",
             "MATCH,PROXY",
+            // v6.1.5: the generic Tailscale bypass survives translation unchanged, split around the
+            // fork's 100.99.0.0/16 pool so the pool stays inside the TUN.
+            "+.ts.net",
+            "100.100.100.100",
+            "DOMAIN-SUFFIX,ts.net,DIRECT",
+            "100.100.0.0/14",
         ] {
             assert!(translated.yaml.contains(marker), "missing {marker}");
         }
+        assert!(!translated.yaml.contains("    - 100.64.0.0/10\n"), "{}", translated.yaml);
         // v5.1: the domestic resolvers are pinned, and the QUIC reject sits below the user's own DIRECT app.
         for pin in ["  - IP-CIDR,223.5.5.5/32,DIRECT,no-resolve", "  - IP-CIDR,119.29.29.29/32,DIRECT,no-resolve"] {
             assert!(translated.yaml.contains(pin), "missing {pin}");
