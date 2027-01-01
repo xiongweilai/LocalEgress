@@ -8,6 +8,7 @@ import type {
   ProbeId,
   ProbeResult,
   LiveSample,
+  SnapshotDto,
   StatusSnapshot,
   Verdict,
 } from "./ipc";
@@ -656,6 +657,92 @@ export function formatStamp(raw: string): string {
     `${parsed.getFullYear()}-${pad(parsed.getMonth() + 1)}-${pad(parsed.getDate())} ` +
     `${pad(parsed.getHours())}:${pad(parsed.getMinutes())}:${pad(parsed.getSeconds())}`
   );
+}
+
+// ---------------------------------------------------------------------------
+// v6.1.3 — live service state, stale snapshots and the bounded takeover driver
+// ---------------------------------------------------------------------------
+
+/** Time-of-day (`HH:MM:SS`) of the snapshot; the date is deliberately left out of the short banner. */
+export function snapshotClock(snapshot: SnapshotDto | null | undefined): string {
+  const raw = snapshot?.status?.time?.trim() ?? "";
+  const match = /(\d{2}:\d{2}:\d{2})/.exec(raw);
+  return match ? match[1] : "—";
+}
+
+/**
+ * The banner that outranks `audit.state === "checking"` and the old `service` word. A stopped service
+ * cannot be checking, probing or taken over, no matter what the last status.json says.
+ */
+export function serviceStoppedHeadline(
+  snapshot: SnapshotDto | null | undefined,
+  t: Translate,
+): string | null {
+  if (!snapshot || snapshot.serviceRunning) return null;
+  return t("bento.head.serviceStopped", { time: snapshotClock(snapshot) });
+}
+
+/** The title-bar orb reads the live SCM answer first: a stopped service is grey, never green. */
+export function titleOrbTone(
+  snapshot: SnapshotDto | null | undefined,
+): "safe" | "bad" | "idle" | "stopped" {
+  if (!snapshot || !snapshot.serviceRunning) return "stopped";
+  const status = snapshot.status ?? null;
+  const zone = statusZoneState(status);
+  if (guardCoversLeaks(status)) return "safe";
+  if (zone.key === "leak" || zone.key === "down") return "bad";
+  if (status?.takeover?.phase === "taken-over") return "safe";
+  if (zone.key === "safe") return "safe";
+  return "idle";
+}
+
+/** Blocks takeover/release before the old strong-kill offer can open a modal over a dead service. */
+export function takeoverServiceGate(
+  snapshot: SnapshotDto | null | undefined,
+  t: Translate,
+): string | null {
+  if (!snapshot?.serviceRunning) return t("ov.serviceNotRunning");
+  return null;
+}
+
+/** Signature of the fields the post-kill driver actually reacts to; unchanged means no epoch bump. */
+export function snapshotDriveSignature(snapshot: SnapshotDto | null | undefined): string {
+  if (!snapshot) return "";
+  return [
+    snapshot.status?.takeover?.phase ?? "",
+    snapshot.status?.audit?.kill?.state ?? "",
+    snapshot.status?.time ?? "",
+    snapshot.serviceRunning ? "1" : "0",
+  ].join("|");
+}
+
+export const TAKEOVER_DRIVE_MAX_MS = 30000;
+export const TAKEOVER_DRIVE_UNCHANGED_MS = 7000;
+export const TAKEOVER_DRIVE_MAX_FAILURES = 3;
+
+export type TakeoverDriveExit =
+  | "service-stopped"
+  | "snapshot-failed"
+  | "unchanged"
+  | "timeout";
+
+/**
+ * Pure exit decision for `driveTakeoverAfterKill()`. Order matters: a dead service is reported before
+ * anything else, repeated snapshot failures break out after three tries, a pending request with a
+ * completely frozen snapshot exits after seven seconds, and thirty seconds stays the hard ceiling.
+ */
+export function takeoverDriveExit(input: {
+  serviceRunning: boolean;
+  failures: number;
+  elapsedMs: number;
+  unchangedMs: number;
+  requestPending: boolean;
+}): TakeoverDriveExit | null {
+  if (!input.serviceRunning) return "service-stopped";
+  if (input.failures >= TAKEOVER_DRIVE_MAX_FAILURES) return "snapshot-failed";
+  if (input.requestPending && input.unchangedMs >= TAKEOVER_DRIVE_UNCHANGED_MS) return "unchanged";
+  if (input.elapsedMs >= TAKEOVER_DRIVE_MAX_MS) return "timeout";
+  return null;
 }
 
 export function relativeAge(stamp: string, t: Translate): string {

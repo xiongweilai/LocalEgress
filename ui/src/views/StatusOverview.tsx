@@ -9,6 +9,8 @@ import {
   formatStamp,
   guardCoveredLeak,
   publicV6Guarded,
+  serviceStoppedHeadline,
+  snapshotClock,
   statusZoneState,
   zoneConclusion,
 } from "../lib/derive";
@@ -43,6 +45,8 @@ export function StatusOverview({
   onOpenLink,
   onRepairAction,
   onTakeover,
+  onStartService,
+  serviceStarting,
   takeoverBusy,
 }: {
   snapshot: SnapshotDto | null;
@@ -56,6 +60,8 @@ export function StatusOverview({
   onOpenLink: () => void;
   onRepairAction: (action: RepairAction) => void;
   onTakeover: (intent: "takeover" | "release") => void;
+  onStartService: () => void;
+  serviceStarting: boolean;
   takeoverBusy: boolean;
 }) {
   const { t } = useI18n();
@@ -71,6 +77,10 @@ export function StatusOverview({
   const egress = status ? egressAdapter(adapters, status) : null;
   const phase = status?.takeover?.phase ?? "";
   const live = status?.live;
+  // v6.1.3: the live SCM answer outranks both the stale `service` word and a stale `audit.state=checking`.
+  const serviceStopped = snapshot !== null && snapshot.serviceRunning === false;
+  const staleHeadline = serviceStoppedHeadline(snapshot, t);
+  const staleClock = snapshotClock(snapshot);
   const serviceDown = !present || !status?.service || status.service !== "running";
   const takenOver = phase === "taken-over" || phase === "entering";
 
@@ -91,7 +101,8 @@ export function StatusOverview({
 
   // ---- headline: one sentence, plain words, no developer vocabulary.
   const head =
-    audit?.state === "checking" || checking
+    staleHeadline ??
+    (audit?.state === "checking" || checking
       ? t("bento.head.checking")
       : serviceDown
         ? t("bento.head.down")
@@ -109,9 +120,14 @@ export function StatusOverview({
                     ? t("bento.head.standbyOther")
                     : present
                       ? t("bento.head.standby")
-                      : t("bento.head.unknown");
+                      : t("bento.head.unknown"));
 
-  const headTone = visibleLeaks.length > 0 || serviceDown || zone.key === "down" ? "bad" : takenOver || zone.key === "safe" ? "ok" : "idle";
+  const headTone =
+    serviceStopped || visibleLeaks.length > 0 || serviceDown || zone.key === "down"
+      ? "bad"
+      : takenOver || zone.key === "safe"
+        ? "ok"
+        : "idle";
   // The hero's corner wash follows the same tone the dot does, so the two can never disagree.
   const heroGlow =
     headTone === "ok"
@@ -120,13 +136,15 @@ export function StatusOverview({
         ? "rgba(229, 72, 77, 0.26)"
         : "rgba(43, 127, 255, 0.16)";
   const kicker =
-    guarded && visibleLeaks.length === 0
-      ? t("bento.kicker.guarded")
-      : visibleLeaks.length > 0 || rivalUp
-        ? t("bento.kicker.leak")
-        : takenOver || zone.key === "safe"
-          ? t("bento.kicker.active")
-          : t("bento.kicker.standby");
+    serviceStopped
+      ? t("bento.kicker.serviceStopped")
+      : guarded && visibleLeaks.length === 0
+        ? t("bento.kicker.guarded")
+        : visibleLeaks.length > 0 || rivalUp
+          ? t("bento.kicker.leak")
+          : takenOver || zone.key === "safe"
+            ? t("bento.kicker.active")
+            : t("bento.kicker.standby");
 
   // 6.0.3: whoever is named first is whoever actually holds the route. A machine with a second TUN up is
   // never badged 独占中 — that was the contradiction the release review caught.
@@ -149,20 +167,22 @@ export function StatusOverview({
   const adviceReason =
     firstLeak && /reason=foreign-fake-ip/.test(firstLeak.evidence) ? "foreign-fake-ip" : "";
   const advice = firstLeak ? repairCardFor(firstLeak.id, status, config, adviceReason) : null;
-  const showAdvice = visibleLeaks.length > 0;
+  const showAdvice = !serviceStopped && visibleLeaks.length > 0;
 
   // The headline already names the count ("发现 1 处泄露"); repeating it under the title said nothing. The
   // sentence under it now says *why* in plain words — the sample address is the evidence a person can check.
   const leakSample = firstLeak?.evidence.match(/(?:foreign-fake|sample=[^;=]+)=([0-9]{1,3}(?:\.[0-9]{1,3}){3})/)?.[1] ?? "";
   const heroDesc =
-    guarded && visibleLeaks.length === 0
-      ? // 6.1.0: the one sentence a user needs after a guarded takeover — what is off, and when it comes back.
-        t("bento.desc.guarded")
-      : firstLeak
-        ? adviceReason === "foreign-fake-ip"
-          ? t("bento.desc.foreignFake", { name: rivalName || t("bento.desc.otherApp"), ip: leakSample || "198.18.x.x" })
-          : t("bento.desc.leak", { n: String(visibleLeaks.length) })
-        : conclusion?.text ?? t("zone.noCheck");
+    serviceStopped
+      ? t("bento.desc.serviceStopped", { time: staleClock })
+      : guarded && visibleLeaks.length === 0
+        ? // 6.1.0: the one sentence a user needs after a guarded takeover — what is off, and when it comes back.
+          t("bento.desc.guarded")
+        : firstLeak
+          ? adviceReason === "foreign-fake-ip"
+            ? t("bento.desc.foreignFake", { name: rivalName || t("bento.desc.otherApp"), ip: leakSample || "198.18.x.x" })
+            : t("bento.desc.leak", { n: String(visibleLeaks.length) })
+          : conclusion?.text ?? t("zone.noCheck");
 
   const proxyOn = (status?.proxyEnable ?? 0) > 0;
   const downRate = live?.ok ? rateOf(live.downBps) : null;
@@ -189,13 +209,24 @@ export function StatusOverview({
             </p>
           </div>
 
-          {/* 主按钮只有一个：接管 / 释放。K1 的 TakeoverControl 仍是唯一控制源。 */}
+          {/* 主按钮只有一个：接管 / 释放。K1 的 TakeoverControl 仍是唯一控制源；服务未运行时换成启动服务。 */}
           <div className="mt-[22px] flex flex-wrap items-center gap-2.5">
-            <TakeoverControl status={status} onTakeover={onTakeover} busy={takeoverBusy} emphasis bare />
+            {serviceStopped ? (
+              <GhostButton
+                onClick={onStartService}
+                disabled={serviceStarting || checking}
+                title={t("ov.startServiceTitle")}
+                className="atlas-cta"
+              >
+                {serviceStarting ? t("ov.serviceStarting") : t("ov.startService")}
+              </GhostButton>
+            ) : (
+              <TakeoverControl status={status} onTakeover={onTakeover} busy={takeoverBusy} emphasis bare />
+            )}
             <button
               type="button"
               onClick={onCheckNow}
-              disabled={checking || !present}
+              disabled={checking || !present || serviceStopped || serviceStarting}
               title={t("zone.checkNow")}
               className="inline-flex h-9 items-center gap-2 rounded-full border border-line bg-[var(--row-hover)] px-[18px] text-[13px] font-semibold text-ink transition-transform duration-150 hover:-translate-y-px hover:shadow-[var(--shadow)] disabled:opacity-50"
             >

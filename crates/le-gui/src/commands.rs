@@ -60,10 +60,36 @@ impl AppState {
 // read-only views
 // ---------------------------------------------------------------------------
 
+/// Seconds since `status.json` was last written. Missing files and clocks that moved backwards simply
+/// return `None`; the view falls back to its existing "no snapshot" wording.
+fn status_age_sec(path: &Path) -> Option<u64> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    SystemTime::now().duration_since(modified).ok().map(|age| age.as_secs())
+}
+
+/// v6.1.3: a request file only works while the service is alive to consume it. Probe the SCM before
+/// writing, and return a plain Chinese error instead of dropping the request into a black hole.
+fn service_gate(probed: Result<service::ServiceState, String>, what: &str) -> Result<(), String> {
+    match probed {
+        Ok(state) if state.is_running() => Ok(()),
+        Ok(state) => Err(format!(
+            "服务未运行（当前状态：{state}），无法{what}。请先在总览点「启动服务」，等状态刷新后再试。"
+        )),
+        Err(err) => Err(format!(
+            "无法确认 LocalEgress 服务状态（{err}），未发送{what}请求。请先在总览点「启动服务」。"
+        )),
+    }
+}
+
+fn require_service_running(what: &str) -> Result<(), String> {
+    service_gate(service::query(SERVICE_NAME).map_err(|err| err.to_string()), what)
+}
+
 #[tauri::command]
 pub fn read_snapshot(state: State<'_, AppState>) -> SnapshotDto {
     let paths = &state.paths;
-    let (status, present, error) = match std::fs::read_to_string(paths.status_file()) {
+    let status_path = paths.status_file();
+    let (status, present, error) = match std::fs::read_to_string(&status_path) {
         Ok(text) => match StatusSnapshot::from_json(&text) {
             Ok(status) => (status, true, String::new()),
             Err(err) => (
@@ -78,12 +104,15 @@ pub fn read_snapshot(state: State<'_, AppState>) -> SnapshotDto {
             format!("status.json could not be read: {err}"),
         ),
     };
+    let service_running = matches!(service::query(SERVICE_NAME), Ok(state) if state.is_running());
     SnapshotDto {
         root: paths.root().display().to_string(),
         version: version::read(paths.root()),
         status,
         status_present: present,
         status_error: error,
+        service_running,
+        status_age_sec: status_age_sec(&status_path),
     }
 }
 
@@ -821,6 +850,7 @@ pub fn open_adapter_settings() -> Result<(), String> {
 /// never show a value the service did not produce.
 #[tauri::command]
 pub fn request_audit(state: State<'_, AppState>) -> Result<RecoveryDto, String> {
+    require_service_running("立即检查")?;
     write_request(&state.paths, "audit-request.json", serde_json::json!({}))
 }
 
@@ -889,6 +919,7 @@ pub fn request_kill(
         // An approval that names no device cannot be matched against the offer the service made (K1.4).
         return Err("a kill decision must name the device it answers".to_string());
     }
+    require_service_running("强杀")?;
     write_request(
         &state.paths,
         "kill-request.json",
@@ -909,6 +940,7 @@ pub fn request_takeover(app: AppHandle, state: State<'_, AppState>, intent: Stri
     if !matches!(intent.as_str(), "takeover" | "release") {
         return Err(format!("unknown takeover intent: {intent}"));
     }
+    require_service_running("接管/释放")?;
     let result = write_request(
         &state.paths,
         "takeover-request.json",
@@ -1098,5 +1130,34 @@ mod tests {
         let (lines, total) = tail_lines("", 5);
         assert!(lines.is_empty());
         assert_eq!(total, 0);
+    }
+
+    #[test]
+    fn v613_service_gate_accepts_only_running_and_explains_refusals_in_chinese() {
+        assert!(service_gate(Ok(service::ServiceState::Running), "立即检查").is_ok());
+        for state in [
+            service::ServiceState::Stopped,
+            service::ServiceState::StartPending,
+            service::ServiceState::NotInstalled,
+            service::ServiceState::Paused,
+        ] {
+            let err = service_gate(Ok(state), "立即检查").unwrap_err();
+            assert!(err.contains("服务未运行"), "{err}");
+            assert!(err.contains("无法立即检查"), "{err}");
+            assert!(err.contains("启动服务"), "{err}");
+        }
+        for what in ["立即检查", "强杀", "接管/释放"] {
+            let err = service_gate(Err("access denied".to_string()), what).unwrap_err();
+            assert!(err.contains("无法确认 LocalEgress 服务状态"), "{err}");
+            assert!(err.contains(&format!("未发送{what}请求")), "{err}");
+            assert!(err.contains("启动服务"), "{err}");
+        }
+    }
+
+    #[test]
+    fn v613_status_age_is_none_when_the_snapshot_is_missing() {
+        let missing = std::env::temp_dir().join("localegress-v613-no-such-status.json");
+        let _ = std::fs::remove_file(&missing);
+        assert_eq!(status_age_sec(&missing), None);
     }
 }

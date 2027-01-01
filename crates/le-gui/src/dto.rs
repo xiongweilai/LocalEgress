@@ -23,6 +23,10 @@ pub struct SnapshotDto {
     pub status_present: bool,
     /// Parse error, shown verbatim; empty when the snapshot loaded.
     pub status_error: String,
+    /// Live answer from the SCM, independent of the `service` word inside an old `status.json`.
+    pub service_running: bool,
+    /// Age of `status.json` in seconds; `None` when the file is missing or its mtime cannot be read.
+    pub status_age_sec: Option<u64>,
 }
 
 /// H2 核心管理: the service-collected fingerprint facts. The window only displays these; it never reads

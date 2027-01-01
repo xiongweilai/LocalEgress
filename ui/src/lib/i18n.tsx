@@ -876,6 +876,21 @@ const en = {
   "repair.card.foreign.rollback": "After a consented kill, use the kill card's restore entry.",
   "repair.card.foreign.chance": "Removing the foreign adapter usually clears p5 and lets Local take over; it disconnects the other VPN and p7 may become a fake IP.",
 
+  // -- v6.1.3 live service state and stale snapshot -----------------------------
+  "bento.head.serviceStopped": "Service is not running · showing the {time} snapshot",
+  "bento.desc.serviceStopped":
+    "The page is still the {time} snapshot. Start the service below — it stays Manual (on demand) and does not grab the network at boot.",
+  "bento.kicker.serviceStopped": "Service stopped",
+  "titlebar.serviceStopped": "Service not running · old snapshot {time}",
+  "ov.serviceNotRunning": "The LocalEgress service is not running. Start it first, then try again.",
+  "ov.serviceStarting": "Starting service…",
+  "drive.serviceStopped":
+    "The service stopped while waiting for the takeover. Waiting was cancelled — start the service and try again.",
+  "drive.snapshotFailed": "Could not read the status snapshot {n} times in a row; stopped waiting: {detail}",
+  "drive.snapshotUnchanged":
+    "The service did not consume the request within {n} s (snapshot unchanged). Check that the service is running and try again.",
+  "drive.timeout": "The service did not enter takeover within 30 s. Check the service state and try again.",
+
 };
 
 export type MessageKey = keyof typeof en;
@@ -1719,6 +1734,19 @@ const zhCN: Record<MessageKey, string> = {
   "repair.card.foreign.act": "打开补位中心强杀申请卡（不自动删设备）。",
   "repair.card.foreign.rollback": "强杀后可用「撤销上一次强杀」。",
   "repair.card.foreign.chance": "点头删设备后接管通常能清 p5；会断开对面 VPN，p7 可能变假地址。",
+
+  // -- v6.1.3 实时服务状态与旧快照 --------------------------------------------
+  "bento.head.serviceStopped": "服务未运行 · 当前显示的是 {time} 的旧快照",
+  "bento.desc.serviceStopped":
+    "页面还是 {time} 的旧快照。点下方「启动服务」按需启动（Manual），不会开机自启抢网。",
+  "bento.kicker.serviceStopped": "服务未运行",
+  "titlebar.serviceStopped": "服务未运行 · 旧快照 {time}",
+  "ov.serviceNotRunning": "LocalEgress 服务未运行，请先点「启动服务」再操作。",
+  "ov.serviceStarting": "正在启动服务…",
+  "drive.serviceStopped": "等待接管时发现服务已停止，已取消本次接管；请先启动服务再试。",
+  "drive.snapshotFailed": "连续 {n} 次读不到状态快照，已停止等待：{detail}",
+  "drive.snapshotUnchanged": "服务在 {n} 秒内没有处理请求（快照无变化），请确认服务正在运行后重试。",
+  "drive.timeout": "30 秒内没有进入接管阶段，请检查服务状态后重试。",
 
 };
 

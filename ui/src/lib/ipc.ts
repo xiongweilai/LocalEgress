@@ -201,6 +201,10 @@ export interface SnapshotDto {
   status: StatusSnapshot;
   statusPresent: boolean;
   statusError: string;
+  /** v6.1.3: live SCM answer; authoritative over the old `status.service` word. */
+  serviceRunning: boolean;
+  /** v6.1.3: age of status.json in seconds; null when the file or its mtime is unavailable. */
+  statusAgeSec: number | null;
 }
 
 export interface VersionDto {

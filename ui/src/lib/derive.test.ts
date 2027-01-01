@@ -52,8 +52,16 @@ import {
   guardCoveredLeak,
   guardCoversLeaks,
   publicV6Guarded,
+  serviceStoppedHeadline,
+  snapshotClock,
+  snapshotDriveSignature,
+  TAKEOVER_DRIVE_MAX_MS,
+  TAKEOVER_DRIVE_UNCHANGED_MS,
+  takeoverDriveExit,
+  takeoverServiceGate,
+  titleOrbTone,
 } from "./derive.ts";
-import type { AuditReport, ConfigDto, ProbeResult, StatusSnapshot } from "./ipc";
+import type { AuditReport, ConfigDto, ProbeResult, SnapshotDto, StatusSnapshot } from "./ipc";
 import type { Translate } from "./i18n";
 
 function snapshot(over: Partial<StatusSnapshot>): StatusSnapshot {
@@ -895,6 +903,127 @@ test("v6.1.2: the standby pill speaks plain words, drops device paths and may wr
   assert.ok(app.includes("gateClear") && app.includes('=== "entering"'), "the driver waits for the gate and stops when entering");
 });
 
+function snapshotDto(over: Partial<SnapshotDto> = {}): SnapshotDto {
+  return {
+    root: "C:/ProgramData/LocalEgress",
+    version: "6.1.3",
+    status: snapshot({}),
+    statusPresent: true,
+    statusError: "",
+    serviceRunning: true,
+    statusAgeSec: 0,
+    ...over,
+  };
+}
+
+function fillT(templates: Record<string, string>): Translate {
+  return ((key: string, vars?: Record<string, string | number>) => {
+    const template = templates[key] ?? key;
+    return vars
+      ? template.replace(/\{(\w+)\}/g, (match, name: string) => (name in vars ? String(vars[name]) : match))
+      : template;
+  }) as unknown as Translate;
+}
+
+test("v6.1.3: a stopped service outranks a stale checking snapshot in the headline and title-bar orb", () => {
+  const t = fillT({
+    "bento.head.serviceStopped": "服务未运行 · 当前显示的是 {time} 的旧快照",
+    "ov.serviceNotRunning": "LocalEgress 服务未运行，请先点「启动服务」再操作。",
+  });
+  const stale = snapshotDto({
+    serviceRunning: false,
+    statusAgeSec: 58_000,
+    status: snapshot({
+      time: "2027-01-01 04:51:35",
+      service: "running",
+      audit: {
+        ...snapshot({}).audit,
+        state: "checking",
+        kill: { state: "offered", device: "SWD\\WINTUN\\{X}", deviceName: "Meta Tunnel" } as never,
+      },
+    }),
+  });
+
+  assert.equal(snapshotClock(stale), "04:51:35");
+  assert.equal(serviceStoppedHeadline(stale, t), "服务未运行 · 当前显示的是 04:51:35 的旧快照");
+  assert.equal(titleOrbTone(stale), "stopped", "a stopped service is grey, never green");
+  assert.equal(takeoverServiceGate(stale, t), "LocalEgress 服务未运行，请先点「启动服务」再操作。");
+
+  const running = snapshotDto({
+    serviceRunning: true,
+    status: stale.status,
+  });
+  assert.equal(serviceStoppedHeadline(running, t), null, "when the service runs, checking may speak again");
+  assert.equal(takeoverServiceGate(running, t), null, "a running service may continue to the kill offer");
+
+  const takenOver = snapshotDto({
+    serviceRunning: false,
+    status: snapshot({ takeover: { phase: "taken-over" } as never }),
+  });
+  assert.equal(titleOrbTone({ ...takenOver, serviceRunning: true }), "safe");
+  assert.equal(titleOrbTone(takenOver), "stopped", "the old taken-over snapshot cannot keep a green orb");
+
+  const app = readFileSync(new URL("../App.tsx", import.meta.url), "utf8");
+  const gateAt = app.indexOf("takeoverServiceGate(snapshot, t)");
+  const killAt = app.indexOf('kill?.state === "offered"');
+  assert.ok(gateAt > 0 && killAt > gateAt, "the service gate runs before the old strong-kill modal");
+  assert.ok(!app.includes("} catch {\n        continue;"), "the driver no longer swallows read failures");
+  const overview = readFileSync(new URL("../views/StatusOverview.tsx", import.meta.url), "utf8");
+  assert.ok(overview.includes("staleHeadline ??") && overview.includes("onStartService"), "overview leads with the stale headline and offers Start service");
+});
+
+test("v6.1.3: the post-kill driver bumps the epoch only when its signature really changes", () => {
+  const base = snapshotDto({
+    status: snapshot({
+      time: "2027-01-01 04:51:35",
+      takeover: { phase: "standby" } as never,
+      audit: { ...snapshot({}).audit, kill: { state: "offered" } as never },
+    }),
+  });
+  const same = snapshotDto({ status: { ...base.status } });
+  assert.equal(snapshotDriveSignature(base), snapshotDriveSignature(same));
+
+  const phaseChanged = snapshotDto({
+    status: { ...base.status, takeover: { phase: "entering" } as never },
+  });
+  const killChanged = snapshotDto({
+    status: { ...base.status, audit: { ...base.status.audit, kill: { state: "done" } as never } },
+  });
+  const timeChanged = snapshotDto({ status: { ...base.status, time: "2027-01-01 04:51:37" } });
+  const stopped = { ...base, serviceRunning: false };
+  for (const other of [phaseChanged, killChanged, timeChanged, stopped]) {
+    assert.notEqual(snapshotDriveSignature(base), snapshotDriveSignature(other));
+  }
+});
+
+test("v6.1.3: the post-kill driver exits early with a reason and keeps the 30 s ceiling", () => {
+  const liveBase = {
+    serviceRunning: true,
+    failures: 0,
+    elapsedMs: 1000,
+    unchangedMs: 1000,
+    requestPending: true,
+  };
+  assert.equal(takeoverDriveExit({ ...liveBase, serviceRunning: false }), "service-stopped");
+  assert.equal(takeoverDriveExit({ ...liveBase, failures: 3 }), "snapshot-failed");
+  assert.equal(takeoverDriveExit({ ...liveBase, failures: 2 }), null);
+  assert.equal(takeoverDriveExit({ ...liveBase, unchangedMs: TAKEOVER_DRIVE_UNCHANGED_MS - 1 }), null);
+  assert.equal(takeoverDriveExit({ ...liveBase, unchangedMs: TAKEOVER_DRIVE_UNCHANGED_MS }), "unchanged");
+  assert.equal(
+    takeoverDriveExit({ ...liveBase, unchangedMs: TAKEOVER_DRIVE_UNCHANGED_MS, requestPending: false }),
+    null,
+    "a frozen snapshot alone is not enough while no request is pending",
+  );
+  assert.equal(
+    takeoverDriveExit({ ...liveBase, unchangedMs: 0, requestPending: false, elapsedMs: TAKEOVER_DRIVE_MAX_MS - 1 }),
+    null,
+  );
+  assert.equal(
+    takeoverDriveExit({ ...liveBase, unchangedMs: 0, requestPending: false, elapsedMs: TAKEOVER_DRIVE_MAX_MS }),
+    "timeout",
+  );
+});
+
 test("L1-L5: per-probe repair cards, three tiers, aligned j numbers, no fix-all switch", () => {
   const status = { audit: { kill: { state: "skipped", skipReason: "no-leak" } } } as never;
   const config = { ipv6: true } as never;
@@ -1218,7 +1347,13 @@ test("v6.1.0: a guarded takeover blocks public IPv6 only, says so, and restores 
   const i18n = readFileSync(new URL("./i18n.tsx", import.meta.url), "utf8");
   assert.ok(overview.includes("publicV6Guarded(status)") && overview.includes('t("bento.head.guarded")'));
   assert.ok(overview.includes('t("bento.desc.guarded")'), "the plain sentence says what is off and when it returns");
-  assert.ok(app.includes("guardCoversLeaks(snapshot?.status") && app.includes("orbGuarded"), "one machine, one colour");
+  const derive = readFileSync(new URL("./derive.ts", import.meta.url), "utf8");
+  assert.ok(
+    app.includes("titleOrbTone(snapshot)") &&
+      derive.includes("guardCoversLeaks(status)") &&
+      derive.includes('if (!snapshot || !snapshot.serviceRunning) return "stopped"'),
+    "one machine, one colour — and a stopped service stays grey",
+  );
   assert.ok(i18n.includes('"bento.head.guarded": "安全接管中 · 公网 IPv6 已临时屏蔽"'));
   assert.ok(i18n.includes('"bento.desc.guarded": "接管期间临时屏蔽公网 IPv6（本机回环、局域网和各类 VPN 内网都不受影响），你一退出就自动恢复。"'));
   // Red line: no machine, no site, no product name may be baked into the guard's production half. The test

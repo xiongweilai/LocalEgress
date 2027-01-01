@@ -14,12 +14,17 @@ import {
   beginConfirm,
   confirmVerdict,
   formatStamp,
-  guardCoversLeaks,
   presetLabel,
   recoveryOutcome,
-  statusZoneState,
+  snapshotClock,
+  snapshotDriveSignature,
+  TAKEOVER_DRIVE_MAX_MS,
+  TAKEOVER_DRIVE_UNCHANGED_MS,
+  takeoverDriveExit,
   takeoverJustLanded,
+  takeoverServiceGate,
   takeoverStageKey,
+  titleOrbTone,
   type TakeoverConfirm,
 } from "./lib/derive";
 import { useI18n } from "./lib/i18n";
@@ -30,6 +35,7 @@ import * as ipc from "./lib/ipc";
 import type {
   DiagDto,
   SettingsEditDto,
+  SnapshotDto,
   UpstreamEditDto,
   WriteReportDto,
 } from "./lib/ipc";
@@ -75,6 +81,32 @@ export function feedbackOf(report: WriteReportDto, t: Translate): Feedback {
     text: `${summary}${verified}${pending}`,
     detail: report.liveDetail || undefined,
   };
+}
+
+/** v6.1.3: one snapshot read with a deadline, so a hung IPC call cannot defeat the 30 s ceiling. */
+function readSnapshotBounded(ms: number): Promise<SnapshotDto> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(`snapshot read timed out after ${ms} ms`));
+    }, ms);
+    ipc.readSnapshot().then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
 }
 
 /**
@@ -137,6 +169,12 @@ export default function App() {
 
   const snapshotReader = useCallback(() => ipc.readSnapshot(), [epoch]);
   const { value: snapshot, error: snapshotError } = usePolled(snapshotReader, 1500);
+  const liveServiceRunning = snapshot?.serviceRunning === true;
+
+  // A modal opened over a live service must not stay up after the service stops or its snapshot goes stale.
+  useEffect(() => {
+    if (!liveServiceRunning) setKillConsent(false);
+  }, [liveServiceRunning]);
 
   const adaptersReader = useCallback(() => ipc.listAdapters(), [epoch]);
   const { value: adapters, error: adaptersError } = usePolled(adaptersReader, 5000);
@@ -295,6 +333,12 @@ export default function App() {
    */
   const onTakeover = useCallback(
     (intent: "takeover" | "release") => {
+      const blocked = takeoverServiceGate(snapshot, t);
+      if (blocked) {
+        setKillConsent(false);
+        setFeedback({ tone: "bad", text: blocked });
+        return;
+      }
       const kill = snapshot?.status.audit?.kill;
       if (intent === "takeover" && kill?.state === "offered" && kill.device) {
         setKillConsent(true);
@@ -302,7 +346,7 @@ export default function App() {
       }
       void requestStageTakeover(intent);
     },
-    [requestStageTakeover, snapshot],
+    [requestStageTakeover, snapshot, t],
   );
 
   /**
@@ -310,45 +354,118 @@ export default function App() {
    * before or after any fixed timer. One 3.2 s timer used to land early now and then: the takeover request
    * met the still-open gate, the service stayed in 待机, and the operator had to click 接管流量 a second
    * time. So watch the snapshot instead: refresh it every second, and the moment the gate has cleared and
-   * the service is still 待机, send the takeover once; stop as soon as the phase says entering / taken-over
-   * (or after 30 s, which leaves the reason on screen as before).
+   * the service is still 待机, send the takeover once; stop as soon as the phase says entering / taken-over.
+   *
+   * v6.1.3 — the driver must never hammer the IPC surface or swallow failures. It bumps the shared epoch
+   * only when the snapshot signature really changed, counts consecutive read failures, and exits with a
+   * visible error when the service is stopped, reads keep failing, the snapshot stays frozen for 7 s while
+   * a request is pending, or the 30 s hard ceiling is reached.
    */
   const killDriveToken = useRef(0);
-  const driveTakeoverAfterKill = useCallback(async () => {
+  const driveTakeoverAfterKill = useCallback(async (initialSignature: string) => {
     const token = ++killDriveToken.current;
     const startedAt = Date.now();
+    let lastSig = initialSignature;
+    let lastChangeAt = startedAt;
     let lastSentAt = 0;
-    while (killDriveToken.current === token && Date.now() - startedAt < 30000) {
-      await new Promise((resolve) => window.setTimeout(resolve, 1000));
+    let failures = 0;
+    let lastFailure = "";
+    const say = (exit: string, detail = "") => {
+      if (exit === "service-stopped") {
+        setFeedback({ tone: "bad", text: t("drive.serviceStopped") });
+      } else if (exit === "snapshot-failed") {
+        setFeedback({
+          tone: "bad",
+          text: t("drive.snapshotFailed", { n: failures, detail: detail || "—" }),
+        });
+      } else if (exit === "unchanged") {
+        setFeedback({
+          tone: "bad",
+          text: t("drive.snapshotUnchanged", { n: Math.round(TAKEOVER_DRIVE_UNCHANGED_MS / 1000) }),
+        });
+      } else if (exit === "timeout") {
+        setFeedback({ tone: "bad", text: t("drive.timeout") });
+      }
+    };
+
+    while (killDriveToken.current === token) {
+      const beforeWait = Date.now();
+      const remaining = TAKEOVER_DRIVE_MAX_MS - (beforeWait - startedAt);
+      if (remaining <= 0) {
+        say("timeout");
+        return;
+      }
+      await new Promise((resolve) => window.setTimeout(resolve, Math.min(1000, remaining)));
       if (killDriveToken.current !== token) return;
-      let snap: Awaited<ReturnType<typeof ipc.readSnapshot>>;
+
+      let snap: SnapshotDto;
       try {
-        snap = await ipc.readSnapshot();
-      } catch {
+        snap = await readSnapshotBounded(2000);
+        failures = 0;
+      } catch (err) {
+        failures += 1;
+        lastFailure = ipc.errorText(err);
+        const exit = takeoverDriveExit({
+          serviceRunning: true,
+          failures,
+          elapsedMs: Date.now() - startedAt,
+          unchangedMs: 0,
+          requestPending: false,
+        });
+        if (exit === "snapshot-failed" || exit === "timeout") {
+          say(exit, lastFailure);
+          return;
+        }
         continue;
       }
-      setEpoch((value) => value + 1);
+
+      if (!snap.serviceRunning) {
+        say("service-stopped");
+        return;
+      }
+
+      const now = Date.now();
+      const sig = snapshotDriveSignature(snap);
+      if (sig !== lastSig) {
+        lastSig = sig;
+        lastChangeAt = now;
+        setEpoch((value) => value + 1);
+      }
       const phase = snap.status.takeover?.phase ?? "";
       if (phase === "entering" || phase === "taken-over") return;
       const gate = snap.status.audit?.kill?.state ?? "";
       const gateClear = gate !== "offered" && gate !== "executing";
-      if (phase === "standby" && gateClear && Date.now() - lastSentAt > 6000) {
-        lastSentAt = Date.now();
+      if (phase === "standby" && gateClear && now - lastSentAt > 6000) {
+        lastSentAt = now;
         void requestStageTakeover("takeover");
       }
+      const requestPending =
+        gate === "offered" || gate === "executing" || (lastSentAt > 0 && phase === "standby");
+      const exit = takeoverDriveExit({
+        serviceRunning: true,
+        failures,
+        elapsedMs: now - startedAt,
+        unchangedMs: now - lastChangeAt,
+        requestPending,
+      });
+      if (exit) {
+        say(exit, lastFailure);
+        return;
+      }
     }
-  }, [requestStageTakeover]);
+  }, [requestStageTakeover, t]);
 
   /** The consent the band asks for: remove the offered device, then start the takeover this click wanted. */
   const approveKillAndTakeOver = useCallback(async () => {
     const kill = snapshot?.status.audit?.kill;
     if (!kill?.device) return;
+    const signatureAtClick = snapshotDriveSignature(snapshot);
     setKillConsentBusy(true);
     try {
       await ipc.requestKill("approved", kill.device, kill.deviceName);
       setKillConsent(false);
       setEpoch((value) => value + 1);
-      void driveTakeoverAfterKill();
+      void driveTakeoverAfterKill(signatureAtClick);
     } catch (err) {
       setFeedback({ tone: "bad", text: ipc.errorText(err) });
     } finally {
@@ -642,6 +759,10 @@ export default function App() {
     try {
       const answer = await ipc.startService();
       setEpoch((value) => value + 1);
+      if (answer === "running") {
+        // The SCM has just flipped to Running; give the supervisor a beat to publish the fresh status.json.
+        window.setTimeout(() => setEpoch((value) => value + 1), 1200);
+      }
       setFeedback(
         answer === "running"
           ? { tone: "ok", text: t("ov.serviceRunning") }
@@ -669,28 +790,19 @@ export default function App() {
 
   const version = snapshot?.version ?? null;
   // v6.0 B3: the title-bar orb reports the machine, not the page: mint = carried, rose = conflict/leak,
-  // grey = standby. It reads the same status.json the overview does, so the two can never disagree.
-  const orbZone = statusZoneState(snapshot?.status ?? null);
-  // 6.1.0: a guarded takeover blocks the public IPv6 path itself, so the single `p2` row it explains must not
-  // keep the orb rose while the overview already says 安全接管中 — one machine, one colour.
-  const orbGuarded = guardCoversLeaks(snapshot?.status ?? null);
-  const orbTone: "safe" | "bad" | "idle" = orbGuarded
-    ? "safe"
-    : orbZone.key === "leak" || orbZone.key === "down"
-      ? "bad"
-      : snapshot?.status?.takeover?.phase === "taken-over"
-        ? "safe"
-        : orbZone.key === "safe"
-          ? "safe"
-          : "idle";
+  // grey = standby. v6.1.3: a stopped service is always grey, regardless of what the old snapshot claims.
+  const orbTone = titleOrbTone(snapshot);
   const orbBusy =
     takeoverBusyState || switchBusy || checkBusy || busyAction !== "" || exitStage === "releasing";
 
-  const subtitle = snapshot?.status.time
-    ? formatStamp(snapshot.status.time)
-    : snapshotError
-      ? t("app.ipcUnavailable")
-      : "";
+  const subtitle =
+    snapshot && !snapshot.serviceRunning
+      ? t("titlebar.serviceStopped", { time: snapshotClock(snapshot) })
+      : snapshot?.status.time
+        ? formatStamp(snapshot.status.time)
+        : snapshotError
+          ? t("app.ipcUnavailable")
+          : "";
 
   /**
    * The one full-width stage band under the zone nav. Only long, user-initiated jobs raise it, and each job
@@ -788,7 +900,7 @@ export default function App() {
         <ConfirmDialog request={confirm} busy={switchBusy} onCancel={() => setConfirm(null)} />
       ) : null}
       {/* 6.0.3: the strong-kill consent the takeover needs, asked where the operator already is. */}
-      {killConsent && killOffer ? (
+      {killConsent && killOffer && liveServiceRunning ? (
         <ConfirmDialog
           busy={killConsentBusy}
           onCancel={() => setKillConsent(false)}
@@ -835,6 +947,8 @@ export default function App() {
                   onOpenLink={() => setZone("link")}
                   onRepairAction={(action) => void onRepairAction(action)}
                   onTakeover={(intent) => void onTakeover(intent)}
+                  onStartService={() => void onStartService()}
+                  serviceStarting={busyAction === "service"}
                   takeoverBusy={takeoverBusyState}
                 />
               </>
@@ -860,28 +974,34 @@ export default function App() {
             ) : null}
 
             {zone === "repair" ? (
-              <RepairZone
-                tab={repairTab}
-                onTab={setRepairTab}
-                snapshot={snapshot}
-                config={config}
-                checks={checks ?? []}
-                checksError={checksError}
-                onRepairAction={(action) => void onRepairAction(action)}
-                onRecheck={() => void onCheckNow()}
-                onRetry={() => setEpoch((value) => value + 1)}
-                busy={takeoverBusyState || checkBusy}
-                onFeedback={setFeedback}
-                onTakeover={(intent) => void onTakeover(intent)}
-                takeoverBusy={takeoverBusyState}
-                onOpenSettings={() => {
-                  setZone("system");
-                  setSystemTab("basics");
-                }}
-                onRetryRecovery={() => void onRecovery()}
-                recovering={recovering}
-                recoveryNote={recoveryNote}
-              />
+              <>
+                {/* v6.1.3: blocked takeover / repair refusals must be visible in Relay center too. */}
+                <div className="mb-3">
+                  <FeedbackBar feedback={feedback} onDismiss={() => setFeedback(null)} />
+                </div>
+                <RepairZone
+                  tab={repairTab}
+                  onTab={setRepairTab}
+                  snapshot={snapshot}
+                  config={config}
+                  checks={checks ?? []}
+                  checksError={checksError}
+                  onRepairAction={(action) => void onRepairAction(action)}
+                  onRecheck={() => void onCheckNow()}
+                  onRetry={() => setEpoch((value) => value + 1)}
+                  busy={takeoverBusyState || checkBusy}
+                  onFeedback={setFeedback}
+                  onTakeover={(intent) => void onTakeover(intent)}
+                  takeoverBusy={takeoverBusyState}
+                  onOpenSettings={() => {
+                    setZone("system");
+                    setSystemTab("basics");
+                  }}
+                  onRetryRecovery={() => void onRecovery()}
+                  recovering={recovering}
+                  recoveryNote={recoveryNote}
+                />
+              </>
             ) : null}
 
             {zone === "system" ? (
